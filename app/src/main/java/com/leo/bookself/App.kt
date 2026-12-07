@@ -21,6 +21,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -55,7 +56,15 @@ fun BookselfRoot(
     appearanceMode: String,
     onAppearanceMode: (String) -> Unit,
 ) {
+    val context = LocalContext.current
+    val prefs = remember { context.getSharedPreferences("bookself", android.content.Context.MODE_PRIVATE) }
     val nav = rememberNavController()
+    // 与 iOS `bookself.selectedTab` 同键：重开 App 停在上次的 Tab，而不是每次都回首页。
+    val startRoute = remember {
+        prefs.getString("bookself.selectedTab", null)
+            ?.takeIf { saved -> Tabs.any { it.route == saved } }
+            ?: "home"
+    }
     val scope = rememberCoroutineScope()
     val backStack by nav.currentBackStackEntryAsState()
     val route = backStack?.destination?.route
@@ -70,9 +79,10 @@ fun BookselfRoot(
                         NavigationBarItem(
                             selected = route == tab.route,
                             onClick = {
+                                prefs.edit().putString("bookself.selectedTab", tab.route).apply()
                                 if (route != tab.route) {
                                     nav.navigate(tab.route) {
-                                        popUpTo("home") { saveState = true }
+                                        popUpTo(startRoute) { saveState = true }
                                         launchSingleTop = true
                                         restoreState = true
                                     }
@@ -87,7 +97,7 @@ fun BookselfRoot(
         },
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding)) {
-            NavHost(navController = nav, startDestination = "home") {
+            NavHost(navController = nav, startDestination = startRoute) {
                 composable("home") {
                     HomeScreen(
                         library = repository,

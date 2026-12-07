@@ -152,7 +152,9 @@ class SmbClient {
         withShare(settings, password) { share ->
             val entries = share.list(path.trim('/').ifEmpty { "" })
             entries
-                .filter { it.fileName != "." && it.fileName != ".." }
+                // iOS 跳过所有点开头项（.bookself / .DS_Store / Spotlight 索引目录），
+                // 否则用户能在文件夹浏览器里点进隐藏的记录目录。
+                .filter { it.fileName != "." && !it.fileName.startsWith(".") }
                 .map { entry ->
                     val childPath = normalizePath(
                         if (path == "/" || path.isEmpty()) entry.fileName

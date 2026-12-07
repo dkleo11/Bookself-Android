@@ -1,0 +1,81 @@
+# Bookself iOS ↔ Android 对齐规范
+
+iOS 是功能与界面的唯一事实源：`/Users/leo/Desktop/Bookself`（SwiftUI，iOS 17+）。
+Android 是同一产品的 Material 3 移植：`/Users/leo/Desktop/Bookself-Android`（Kotlin + Compose，minSdk 26）。
+
+> **硬规则：每次修改 iOS 版后，必须同步修改 Android 版的同一问题。**
+> 同步时先读 iOS 的 diff，再按下表定位 Android 文件；两端都构建通过、Android 模拟器截图核对后，才算完成。
+
+## 文件映射
+
+| iOS（事实源） | Android（对应实现） | 备注 |
+|---|---|---|
+| `Models/Book.swift` | `model/Book.kt` | 字段/日期编码/id 派生完全对齐 |
+| `Models/LibraryStore.swift` | `data/LibraryRepository.kt` | 书架、排序、刷新合并、样书播种 |
+| `Models/ServerSettings.swift` | `model/ServerSettings.kt` | Keychain → EncryptedSharedPreferences |
+| `Models/ReadingPlan.swift` | `model/ReadingPlan.kt` | 同 key、同按日累计 |
+| `Services/SMBClient.swift` | `services/SmbClient.kt` | AMSMB2 → smbj；路径/错误语义对齐 |
+| `Services/RemoteLibrary.swift` | `services/RemoteLibrary.kt` | 列表 + 下载进缓存 |
+| `Services/SidecarStore.swift` | `services/SidecarStore.kt` | 跨端记录格式（必须逐字段一致） |
+| `Services/LocalRecordStore.swift` | `services/LocalRecordStore.kt` | 本机书记录 + 旧 UserDefaults 种子 |
+| `Services/BookCache.swift` | `services/BookCache.kt` | 同布局、同 LRU+60 秒保护 |
+| `Services/BookPaginator.swift` | `services/BookPaginator.kt` | TextKit → StaticLayout 分页 |
+| `Services/ImportService.swift` | `services/ImportService.kt` + `EpubParser.kt` / `PdfParser.kt` | ZIP/OPF、PDFBox、封面 |
+| `DesignSystem/BooksTheme.swift` | `design/Tokens.kt` + `design/Theme.kt` | 尺寸/颜色 token 1:1 |
+| `Features/Home/HomeView.swift` | `ui/screens/HomeScreen.kt` | |
+| `Features/Library/LibraryView.swift` | `ui/screens/LibraryScreen.kt` | 含「+ → 从文件导入」 |
+| `Features/Search/SearchView.swift` | `ui/screens/SearchScreen.kt` | 搜索折叠 + 最近搜索 |
+| `Features/Detail/BookDetailView.swift` | `ui/screens/DetailScreen.kt` | 含「下载到本机」 |
+| `Features/Settings/SettingsView.swift` | `ui/screens/SettingsScreen.kt` | |
+| `Features/Settings/FolderBrowserView.swift` | `ui/screens/FolderBrowserScreen.kt` | |
+| `Features/Reader/ReaderView.swift` | `ui/screens/ReaderScreen.kt` | 分页、手势、书签、记录 |
+| `Features/Reader/SelectableReaderText.swift` | `ReaderScreen.kt` 内 TextView 选区层 | Android 用原生 ActionMode 菜单 |
+| `Features/Reader/ReaderCustomThemeView.swift` | `ReaderScreen.kt` 的 CustomThemeSheet | |
+
+## 跨端共享契约（两端必须逐字一致）
+
+1. **书 id**
+   - 本机导入：`UUID(SHA256("local|<原文件名>|<字节数>") 前 16 字节)`
+   - 服务器书：`UUID(SHA256(<remotePath>) 前 16 字节)`
+   - 同名书靠 id 区分，不靠标题。
+2. **记录 sidecar**
+   - 路径：`<图书文件夹>/.bookself/records/<bookKey>.json`
+   - `bookKey = SHA256(relativePath.trim()) 前 24 个 hex`
+   - 日期：ISO-8601，`yyyy-MM-dd'T'HH:mm:ss'Z'`（无小数秒）
+   - 字段：`bookKey/relativePath/title/progress/locator/page/bookmarks/notes/highlights/updatedAt/deviceName`
+   - 冲突：整体以 `updatedAt` 更新的一方为底；书签/笔记/标注按 `id` 并集，同 id 取时间更晚者
+   - 删除书签仅在本地版本更新时传播（无墓碑）；`deleteRecord` 用空文件当墓碑
+   - 页面口径：`page` 从 1 开始；`locator = "page:<0 基页号>:<start>:<length>"`（UTF-16）
+3. **缓存布局**：`BookCache/{Books,Covers}/<SHA256(key) 前 32 hex>.<小写扩展名>`；LRU 按 mtime，60 秒内文件不淘汰；改上限立即淘汰。
+4. **书架刷新**：服务器组整体替换，本机组保留；0 本且文件夹与上次成功不同 → 保留旧书架并提示；样书只播种一次。
+5. **正文定位**：本机书 → `filesDir/Books/<fileName>`；服务器书 → 缓存命中才读；未缓存必须明确提示，不得用示例文本冒充（历史本机样书才允许示例文本 + 提示）。
+
+## Material 3 适配（允许的差异）
+
+- 不做液态玻璃；导航用 `NavigationBar`，圆钮用 `Surface(CircleShape) + IconButton`。
+- SF Symbol → Material Icons；中文文案不变。
+- 搜索框为 40dp `BasicTextField` 包 Surface（M3 `TextField` 最小 56dp）；不放无功能麦克风。
+- 阅读器选区菜单用 Android `ActionMode`，条目保持：重点标示 / 加入笔记 / 复制 / 搜索 / 共享。
+- 字体映射：系统→sans、宋体→serif、苹方/圆体→sans（Android 无对应字体）；字距（kerning）暂不支持。
+
+## 已知差距（待补）
+
+- 平板横屏双页跨页阅读未实现（当前单栏）；iOS 为左页偶数 + 中缝。
+- EPUB 内部链接/锚点跳转未实现。
+- 阅读器「逐行导读」未实现（iOS 该入口也依赖后续能力）。
+- 下载进度只显示「正在下载…」，没有百分比。
+
+## 验收清单（每次同步后跑）
+
+```bash
+cd /Users/leo/Desktop/Bookself-Android
+export JAVA_HOME=$(cat ~/.android-java-home-x64)   # 必须 x86_64 JDK 21，见 README
+export ANDROID_HOME=$HOME/Library/Android/sdk
+./gradlew :app:assembleDebug
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+adb shell am start -n com.leo.bookself/.MainActivity
+```
+
+- 首页/书库/搜索/详情/设置/阅读页各截一张图；
+- 检查：无崩溃（`adb logcat | grep AndroidRuntime`）、无死按钮、错误就地显示、底部导航不遮内容；
+- 记录联调：同一 SMB 文件夹放一本书，iOS/Android 各改一次进度，另一端能读到。

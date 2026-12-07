@@ -1,0 +1,308 @@
+package com.leo.bookself.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.ChevronLeft
+import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.leo.bookself.data.LibraryRepository
+import com.leo.bookself.design.BooksTheme
+import com.leo.bookself.design.RefDate
+import com.leo.bookself.model.Book
+import com.leo.bookself.model.BookFormat
+import com.leo.bookself.model.BookOrigin
+import com.leo.bookself.ui.components.BookCover
+import com.leo.bookself.ui.components.HeaderCircleButton
+import com.leo.bookself.ui.components.isWideLayout
+import kotlinx.coroutines.launch
+
+/**
+ * 详情 — cover over a cover-tinted gradient, centred title, filled capsule
+ * read button, blurb, metadata card, back + finished toggle header buttons.
+ */
+@Composable
+fun DetailScreen(
+    book: Book,
+    library: LibraryRepository,
+    onBack: () -> Unit,
+    onRead: (Book) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val uiState by library.state.collectAsState()
+    val current = uiState.books.firstOrNull { it.id == book.id } ?: book
+    val isWide = isWideLayout()
+    val padding = BooksTheme.padding(isWide)
+    val dark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+
+    val tint = BooksTheme.cardTint(current.title)
+    val background = MaterialTheme.colorScheme.background
+    val coverWidth = if (isWide) 232.dp else 196.dp
+    val coverHeight = coverWidth * 1.5f
+    val actionTitle = when {
+        current.isFinished -> "重新阅读"
+        current.progress > 0.0 -> "继续阅读"
+        else -> "阅读"
+    }
+    val scope = rememberCoroutineScope()
+    var downloading by remember { mutableStateOf(false) }
+    var downloadError by remember { mutableStateOf<String?>(null) }
+    val needsDownload = current.originResolved == BookOrigin.server && library.parser.fileFor(current) == null
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(background)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.verticalGradient(
+                        0f to tint.copy(alpha = if (dark) 0.50f else 0.32f),
+                        0.42f to background.copy(alpha = 0f),
+                        1f to background.copy(alpha = 0f),
+                    )
+                )
+        )
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(bottom = 24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Column(
+                modifier = Modifier
+                    .widthIn(max = 560.dp)
+                    .fillMaxWidth()
+                    .padding(horizontal = padding),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                Box(modifier = Modifier.padding(top = 96.dp)) {
+                    BookCover(
+                        book = current,
+                        modifier = Modifier
+                            .width(coverWidth)
+                            .height(coverHeight),
+                    )
+                }
+
+                Column(
+                    modifier = Modifier.padding(horizontal = 28.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                    Text(
+                        text = current.title,
+                        fontSize = 26.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onBackground,
+                        textAlign = TextAlign.Center,
+                    )
+                    Text(
+                        text = current.authorText,
+                        fontSize = 15.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+
+                Button(
+                    onClick = {
+                        if (needsDownload) {
+                            if (downloading) return@Button
+                            downloading = true
+                            downloadError = null
+                            scope.launch {
+                                library.downloadBook(current)
+                                    .onFailure { downloadError = "下载失败：${it.message ?: it.javaClass.simpleName}" }
+                                downloading = false
+                            }
+                        } else {
+                            library.markOpened(current)
+                            onRead(current)
+                        }
+                    },
+                    enabled = !downloading,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp),
+                    shape = CircleShape,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = BooksTheme.accent,
+                        contentColor = Color.White,
+                    ),
+                    contentPadding = PaddingValues(horizontal = 24.dp),
+                ) {
+                    Text(
+                        text = when {
+                            downloading -> "正在下载…"
+                            needsDownload -> "下载到本机"
+                            else -> actionTitle
+                        },
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                downloadError?.let { message ->
+                    Text(
+                        text = message,
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.error,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+
+                if (current.blurb.isNotEmpty()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "简介",
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onBackground,
+                        )
+                        Text(
+                            text = current.blurb,
+                            fontSize = 15.sp,
+                            lineHeight = 22.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+
+                MetaCard(book = current)
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(top = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            HeaderCircleButton(
+                icon = Icons.Filled.ChevronLeft,
+                contentDescription = "返回",
+                onClick = onBack,
+            )
+            Spacer(Modifier.weight(1f))
+            val checkIcon = if (current.isFinished) {
+                Icons.Filled.CheckCircle
+            } else {
+                Icons.Outlined.CheckCircle
+            }
+            HeaderCircleButton(
+                icon = checkIcon,
+                contentDescription = if (current.isFinished) "标记为未读" else "标记已读完",
+                onClick = { library.toggleFinished(current) },
+                tint = if (current.isFinished) {
+                    BooksTheme.accent
+                } else {
+                    MaterialTheme.colorScheme.onBackground
+                },
+            )
+        }
+    }
+}
+
+// MARK: - Metadata card
+
+@Composable
+private fun MetaCard(book: Book) {
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 6.dp),
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceVariant,
+        ),
+        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
+    ) {
+        Column {
+            MetaRow(
+                label = "格式",
+                value = if (book.format == BookFormat.epub) "EPUB" else "PDF",
+            )
+            HorizontalDivider(
+                modifier = Modifier.padding(start = 16.dp),
+                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f),
+            )
+            MetaRow(label = "进度", value = book.progressText)
+            HorizontalDivider(
+                modifier = Modifier.padding(start = 16.dp),
+                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f),
+            )
+            MetaRow(label = "加入日期", value = RefDate.formatDate(book.dateAdded))
+        }
+    }
+}
+
+@Composable
+private fun MetaRow(label: String, value: String) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = label,
+            fontSize = 15.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.weight(1f))
+        Text(
+            text = value,
+            fontSize = 15.sp,
+            color = MaterialTheme.colorScheme.onSurface,
+        )
+    }
+}

@@ -127,6 +127,13 @@ fun SettingsScreen(
     var isTesting by remember { mutableStateOf(false) }
     var testStatus by remember { mutableStateOf<String?>(null) }
     var testFailed by remember { mutableStateOf(false) }
+    // 与 iOS 的 CFBundleShortVersionString 对齐。构建未开启 buildConfig（AGP 8 默认关闭，
+    // 构建文件不在本次改动范围），因此从 PackageManager 读同一个 versionName。
+    val versionName = remember(context) {
+        runCatching {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName
+        }.getOrNull() ?: "1.0"
+    }
 
     fun applySettings(next: ServerSettings) {
         settings = next
@@ -620,6 +627,39 @@ fun SettingsScreen(
                 )
             }
             SettingsFooter("只缓存已打开的书；超过上限会按最近最少使用自动清理，不影响服务器上的文件和阅读记录。")
+
+            // 关于
+            SettingsSection(title = "关于", cardColor = cardColor) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "版本",
+                        fontSize = 16.sp,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Spacer(Modifier.weight(1f))
+                    Text(
+                        text = versionName,
+                        fontSize = 16.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                HorizontalDivider(
+                    modifier = Modifier.padding(start = 16.dp),
+                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f),
+                )
+                Text(
+                    text = "Bookself 只读取你自己服务器上的图书，不包含书店与有声书。",
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(16.dp),
+                )
+            }
         }
 
         if (showClearConfirm) {

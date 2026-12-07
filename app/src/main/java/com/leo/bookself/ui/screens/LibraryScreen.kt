@@ -84,6 +84,9 @@ import kotlin.math.floor
 
 private const val LIST_MODE_KEY = "bookself.library.listMode"
 
+/** 导入结束后按成功 / 失败数拼出的结果对话框内容（标题与正文都与 iOS 对齐）。 */
+private data class ImportNotice(val title: String, val message: String)
+
 /**
  * 书库 — large title, two 48dp header buttons (视图/排序 menu + 藏书 sheet),
  * an adaptive 2…6 column cover grid or a list mode.
@@ -110,21 +113,38 @@ fun LibraryScreen(
     }
     var showCollections by remember { mutableStateOf(false) }
     var showImportMenu by remember { mutableStateOf(false) }
-    var importMessage by remember { mutableStateOf<String?>(null) }
+    var importNotice by remember { mutableStateOf<ImportNotice?>(null) }
+    var isImporting by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val importLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
-        if (uris.isNotEmpty()) {
+        if (uris.isNotEmpty() && !isImporting) {
+            isImporting = true
             scope.launch {
-                val result = library.importer.importUris(uris)
-                library.upsertImported(result.imported)
-                importMessage = buildString {
-                    append("成功导入 ${result.imported.size} 本。")
-                    if (result.failures.isNotEmpty()) {
-                        append("\n\n失败 ${result.failures.size} 本：\n")
-                        append(result.failures.joinToString("\n"))
+                try {
+                    val result = library.importer.importUris(uris)
+                    library.upsertImported(result.imported)
+                    val title = when {
+                        result.failures.isEmpty() -> "导入完成"
+                        result.imported.isNotEmpty() -> "已导入 ${result.imported.size} 本，部分文件失败"
+                        else -> "导入失败"
                     }
+                    importNotice = ImportNotice(
+                        title = title,
+                        message = buildString {
+                            if (result.imported.isNotEmpty()) {
+                                append("成功导入 ${result.imported.size} 本。")
+                            }
+                            if (result.failures.isNotEmpty()) {
+                                if (isNotEmpty()) append("\n\n")
+                                append("失败 ${result.failures.size} 本：\n")
+                                append(result.failures.joinToString("\n"))
+                            }
+                        },
+                    )
+                } finally {
+                    isImporting = false
                 }
             }
         }
@@ -184,11 +204,17 @@ fun LibraryScreen(
                                 )
                                 DropdownMenu(expanded = showImportMenu, onDismissRequest = { showImportMenu = false }) {
                                     DropdownMenuItem(
-                                        text = { Text("从「文件」导入", fontSize = 15.sp) },
+                                        text = {
+                                            Text(
+                                                if (isImporting) "正在导入…" else "从「文件」导入",
+                                                fontSize = 15.sp,
+                                            )
+                                        },
+                                        enabled = !isImporting,
                                         onClick = {
                                             showImportMenu = false
                                             importLauncher.launch(
-                                                arrayOf("application/epub+zip", "application/pdf", "*/*")
+                                                arrayOf("application/epub+zip", "application/pdf")
                                             )
                                         },
                                     )
@@ -332,13 +358,13 @@ fun LibraryScreen(
         }
     }
 
-    importMessage?.let { message ->
+    importNotice?.let { notice ->
         AlertDialog(
-            onDismissRequest = { importMessage = null },
-            title = { Text("导入完成") },
-            text = { Text(message) },
+            onDismissRequest = { importNotice = null },
+            title = { Text(notice.title) },
+            text = { Text(notice.message) },
             confirmButton = {
-                TextButton(onClick = { importMessage = null }) { Text("好") }
+                TextButton(onClick = { importNotice = null }) { Text("好") }
             },
         )
     }
@@ -662,11 +688,17 @@ private fun CollectionsSheet(
             color = MaterialTheme.colorScheme.onBackground,
             modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
         )
-        Text(
-            text = "还没有合集",
-            fontSize = 15.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
+        CollectionsRow(
+            icon = Icons.Filled.BookmarkBorder,
+            title = "2026 未读",
+            count = readingCount,
+            onClick = { onSelect(LibraryFilter.UNREAD) },
+        )
+        CollectionsRow(
+            icon = Icons.Filled.Book,
+            title = "我的图书",
+            count = bookCount,
+            onClick = { onSelect(LibraryFilter.ALL) },
         )
     }
 }

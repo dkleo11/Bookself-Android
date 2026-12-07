@@ -4,6 +4,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -31,6 +32,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -42,6 +44,7 @@ import com.leo.bookself.model.ServerSettingsStore
 import com.leo.bookself.services.RemoteEntry
 import com.leo.bookself.services.SmbClient
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
@@ -60,8 +63,11 @@ fun FolderBrowserScreen(
     var entries by remember { mutableStateOf<List<RemoteEntry>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
+    // 双击 / 连点「选择」只算一次（否则会并发跑两遍建目录 + 刷新书库）。
+    var didSelect by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
 
-    LaunchedEffect(path, settings.host, settings.share) {
+    suspend fun load() {
         loading = true
         error = null
         try {
@@ -75,6 +81,10 @@ fun FolderBrowserScreen(
         } finally {
             loading = false
         }
+    }
+
+    LaunchedEffect(path, settings.host, settings.share) {
+        load()
     }
 
     Column(
@@ -93,7 +103,14 @@ fun FolderBrowserScreen(
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier.weight(1f),
             )
-            TextButton(onClick = { onSelect(path) }) {
+            TextButton(
+                onClick = {
+                    if (didSelect) return@TextButton
+                    didSelect = true
+                    onSelect(path)
+                },
+                enabled = !loading && error == null && !didSelect,
+            ) {
                 Text("选择", fontWeight = FontWeight.SemiBold)
             }
         }
@@ -133,12 +150,24 @@ fun FolderBrowserScreen(
                         CircularProgressIndicator()
                     }
                 } else if (error != null) {
-                    Text(
-                        text = error!!,
-                        color = MaterialTheme.colorScheme.error,
-                        fontSize = 14.sp,
-                        modifier = Modifier.padding(16.dp),
-                    )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = error!!,
+                            color = MaterialTheme.colorScheme.error,
+                            fontSize = 14.sp,
+                        )
+                        TextButton(
+                            onClick = { scope.launch { load() } },
+                            contentPadding = PaddingValues(horizontal = 0.dp, vertical = 4.dp),
+                        ) {
+                            Text("重试", fontWeight = FontWeight.SemiBold)
+                        }
+                    }
                 } else {
                     LazyColumn {
                         items(entries) { entry ->

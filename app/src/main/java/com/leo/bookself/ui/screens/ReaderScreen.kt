@@ -317,22 +317,24 @@ fun ReaderScreen(
             }
         } else {
             BoxWithConstraints(Modifier.fillMaxSize()) {
-                val gutterPx = with(density) { 56.dp.toPx() }
-                val sidePadPx = with(density) { 28.dp.toPx() }
+                val gutterPx = with(density) { 56.dp.roundToPx() }
+                val marginAdjustmentPx = constraints.maxWidth * pageMargin
+                val spreadSidePadding = with(density) { 28.dp + marginAdjustmentPx.toDp() }
+                val sidePadPx = with(density) { spreadSidePadding.roundToPx() }
                 val spread = constraints.maxWidth >= with(density) { 840.dp.toPx() } &&
                     constraints.maxWidth > constraints.maxHeight * 1.2f
                 val horizontalPad = if (spread) {
-                    with(density) { 16.dp.toPx() }
+                    with(density) { 16.dp.roundToPx() }
                 } else {
-                    with(density) { (48.dp * (1f + pageMargin)).toPx() }
+                    with(density) { (48.dp + marginAdjustmentPx.toDp()).roundToPx() }
                 }
                 val topPad = with(density) { 52.dp.toPx() }
                 val bottomPad = with(density) { 64.dp.toPx() }
                 val textWidthPx = if (spread) {
-                    ((constraints.maxWidth - sidePadPx * 2 - gutterPx) / 2f - horizontalPad * 2)
-                        .toInt().coerceAtLeast(1)
+                    ((constraints.maxWidth - sidePadPx * 2 - gutterPx) / 2 - horizontalPad * 2)
+                        .coerceAtLeast(1)
                 } else {
-                    (constraints.maxWidth - horizontalPad * 2).toInt().coerceAtLeast(1)
+                    (constraints.maxWidth - horizontalPad * 2).coerceAtLeast(1)
                 }
                 val textHeightPx = (constraints.maxHeight - topPad - bottomPad).toInt().coerceAtLeast(1)
                 val fontPx = with(density) { fontSize.sp.toPx() }
@@ -372,7 +374,7 @@ fun ReaderScreen(
                 val displayIndex = if (spread) pageIndex - pageIndex % 2 else pageIndex
                 val page = pages.getOrNull(displayIndex)
 
-                val renderPage: @Composable (Int, Float, () -> Unit, () -> Unit) -> Unit =
+                val renderPage: @Composable (Int, Int, () -> Unit, () -> Unit) -> Unit =
                     { idx, hPad, onLeft, onRight ->
                         PageText(
                             page = pages.getOrNull(idx),
@@ -428,7 +430,7 @@ fun ReaderScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .padding(horizontal = 28.dp),
+                                .padding(horizontal = spreadSidePadding),
                             horizontalArrangement = Arrangement.spacedBy(56.dp),
                         ) {
                             Box(Modifier.weight(1f)) {
@@ -542,7 +544,7 @@ fun ReaderScreen(
                         }
 
                         Box(
-                            modifier = Modifier.align(Alignment.BottomEnd).padding(18.dp),
+                            modifier = Modifier.align(Alignment.BottomEnd).padding(end = 18.dp, bottom = 12.dp),
                         ) {
                             ReaderCircle(Icons.Filled.MoreVert, "更多", background, textColor) { showMenu = true }
                             DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
@@ -820,7 +822,7 @@ private fun PageText(
     alignment: String,
     allowJustify: Boolean,
     color: Color,
-    horizontalPadPx: Float,
+    horizontalPadPx: Int,
     topPadPx: Float,
     bottomPadPx: Float,
     onTapLeft: () -> Unit,
@@ -845,7 +847,7 @@ private fun PageText(
             .padding(top = with(density) { topPadPx.toDp() }, bottom = with(density) { bottomPadPx.toDp() }),
         factory = { ctx -> TextView(ctx).apply { setTextIsSelectable(true) } },
         update = { view ->
-            view.setPadding(horizontalPadPx.toInt(), 0, horizontalPadPx.toInt(), 0)
+            view.setPadding(horizontalPadPx, 0, horizontalPadPx, 0)
             view.setTextColor(color.toArgb())
             view.setTextSize(TypedValue.COMPLEX_UNIT_SP, fontSize)
             view.setLineSpacing(0f, lineMultiplier)
@@ -1145,7 +1147,7 @@ private fun CustomThemeSheet(
         Slider(value = lineMultiplier, onValueChange = onLine, valueRange = 1f..3f)
         Text("字符间距 ${"%.1f".format(charSpacing)}", fontSize = 12.sp)
         Slider(value = charSpacing, onValueChange = onSpacing, valueRange = 0f..10f)
-        Text("页边 ${"%.2f".format(pageMargin)}", fontSize = 12.sp)
+        Text("左右页边距 ${"%.0f".format(pageMargin * 100)}%", fontSize = 12.sp)
         Slider(value = pageMargin, onValueChange = onMargin, valueRange = 0f..0.10f)
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("粗体文字", fontSize = 14.sp, modifier = Modifier.weight(1f))

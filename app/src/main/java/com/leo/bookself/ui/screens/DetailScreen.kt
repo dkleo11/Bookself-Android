@@ -1,5 +1,6 @@
 package com.leo.bookself.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -21,13 +22,16 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -85,7 +89,25 @@ fun DetailScreen(
     val scope = rememberCoroutineScope()
     var downloading by remember { mutableStateOf(false) }
     var downloadError by remember { mutableStateOf<String?>(null) }
-    val needsDownload = current.originResolved == BookOrigin.server && library.parser.fileFor(current) == null
+    var showDownloadPrompt by remember { mutableStateOf(false) }
+    // 下载成功后本地立即放行阅读，不依赖 library 状态流是否恰好发射（封面未变时
+    // StateFlow 会合并相等值，needsDownload 就永远不会重算）。
+    var downloadedNow by remember(book.id) { mutableStateOf(false) }
+    val needsDownload = !downloadedNow &&
+        current.originResolved == BookOrigin.server &&
+        library.parser.fileFor(current) == null
+
+    fun startDownload() {
+        if (downloading) return
+        downloading = true
+        downloadError = null
+        scope.launch {
+            library.downloadBook(current)
+                .onSuccess { downloadedNow = true }
+                .onFailure { downloadError = "下载失败：${it.message ?: it.javaClass.simpleName}" }
+            downloading = false
+        }
+    }
 
     Box(
         modifier = modifier
@@ -151,14 +173,7 @@ fun DetailScreen(
                 Button(
                     onClick = {
                         if (needsDownload) {
-                            if (downloading) return@Button
-                            downloading = true
-                            downloadError = null
-                            scope.launch {
-                                library.downloadBook(current)
-                                    .onFailure { downloadError = "下载失败：${it.message ?: it.javaClass.simpleName}" }
-                                downloading = false
-                            }
+                            if (!downloading) showDownloadPrompt = true
                         } else {
                             library.markOpened(current)
                             onRead(current)
@@ -176,14 +191,31 @@ fun DetailScreen(
                     contentPadding = PaddingValues(horizontal = 24.dp),
                 ) {
                     Text(
-                        text = when {
-                            downloading -> "正在下载…"
-                            needsDownload -> "下载到本机"
-                            else -> actionTitle
-                        },
+                        text = actionTitle,
                         fontSize = 17.sp,
                         fontWeight = FontWeight.SemiBold,
                     )
+                }
+                if (needsDownload) {
+                    OutlinedButton(
+                        onClick = { startDownload() },
+                        enabled = !downloading,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(46.dp),
+                        shape = CircleShape,
+                        border = BorderStroke(1.dp, BooksTheme.accent.copy(alpha = 0.7f)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = BooksTheme.accent,
+                        ),
+                        contentPadding = PaddingValues(horizontal = 24.dp),
+                    ) {
+                        Text(
+                            text = if (downloading) "正在下载…" else "下载到本机",
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
                 }
                 downloadError?.let { message ->
                     Text(
@@ -249,6 +281,34 @@ fun DetailScreen(
                 },
             )
         }
+    }
+
+    if (showDownloadPrompt) {
+        AlertDialog(
+            onDismissRequest = { showDownloadPrompt = false },
+            title = { Text("尚未下载到本机") },
+            text = {
+                Text(
+                    "《${current.title}》还没有下载到本机。点「下载到本机」保存离线副本，" +
+                        "之后就能离线阅读；阅读记录仍然写在服务器上，多台设备共享。"
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showDownloadPrompt = false
+                        startDownload()
+                    }
+                ) {
+                    Text("下载到本机", color = BooksTheme.accent)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDownloadPrompt = false }) {
+                    Text("取消")
+                }
+            },
+        )
     }
 }
 

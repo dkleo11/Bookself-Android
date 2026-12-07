@@ -1,13 +1,36 @@
 package com.leo.bookself.services
 
+import android.graphics.Paint
 import android.graphics.Typeface
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
+import android.util.TypedValue
+import android.widget.TextView
 import com.leo.bookself.model.BookFormat
 import java.io.File
 
-data class ParsedChapter(val title: String, val text: String)
+data class ParsedLink(
+    val start: Int,
+    val length: Int,
+    val targetChapter: Int,   // -1 = 目标不在本书内（点击时明确提示）
+    val anchor: String? = null,
+)
+
+data class ParsedChapter(
+    val title: String,
+    val text: String,
+    val links: List<ParsedLink> = emptyList(),
+    val anchors: Map<String, Int> = emptyMap(),
+)
+
+/** 页内链接：range 是本页文本的 UTF-16 偏移，targetPage 是全书 0 基页号。 */
+data class PageLink(
+    val start: Int,
+    val length: Int,
+    val targetPage: Int,
+    val anchorOffsetInPage: Int? = null,
+)
 
 data class ReaderPage(
     val chapterIndex: Int,
@@ -15,6 +38,7 @@ data class ReaderPage(
     val pageInChapter: Int,
     val pagesInChapter: Int,
     val text: String,
+    val links: List<PageLink> = emptyList(),
 )
 
 /**
@@ -23,47 +47,154 @@ data class ReaderPage(
  * paint must match the TextView's typeface/size/spacing exactly.
  */
 object BookPaginator {
+    /**
+     * 正文排版参数。分页的 StaticLayout 与显示的 TextView 必须逐项使用同一份：
+     * textSize / typeface / letterSpacing / 行距 / includeFontPadding / breakStrategy /
+     * hyphenationFrequency / justificationMode / 宽度（px）。
+     * 任何一项单边改动都会让「刚好 N 行」变成 N+1 行，页底最后一行被裁掉。
+     */
+    data class PageTextStyle(
+        val textSizePx: Float,
+        val typeface: Typeface,
+        val letterSpacingEm: Float,
+        val lineSpacingMultiplier: Float,
+        val justify: Boolean,
+        val breakStrategy: Int = Layout.BREAK_STRATEGY_HIGH_QUALITY,
+        val hyphenationFrequency: Int = Layout.HYPHENATION_FREQUENCY_NONE,
+    ) {
+        fun newPaint(): TextPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            textSize = textSizePx
+            letterSpacing = letterSpacingEm
+            typeface = typeface
+        }
+
+        /** 分页专用 layout：参数必须与 [applyTo] 写入 TextView 的完全一致。 */
+        fun buildLayout(text: String, widthPx: Int): StaticLayout =
+            StaticLayout.Builder.obtain(text, 0, text.length, newPaint(), widthPx.coerceAtLeast(1))
+                .setIncludePad(false)
+                .setLineSpacing(0f, lineSpacingMultiplier)
+                .setBreakStrategy(breakStrategy)
+                .setHyphenationFrequency(hyphenationFrequency)
+                .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                .setJustificationMode(
+                    if (justify) Layout.JUSTIFICATION_MODE_INTER_WORD else Layout.JUSTIFICATION_MODE_NONE
+                )
+                .build()
+
+        /** 把同一组参数落到正文 TextView（调用方只负责 padding 与颜色）。 */
+        fun applyTo(view: TextView) {
+            view.setTextSize(TypedValue.COMPLEX_UNIT_PX, textSizePx)
+            view.typeface = typeface
+            view.letterSpacing = letterSpacingEm
+            view.setLineSpacing(0f, lineSpacingMultiplier)
+            view.includeFontPadding = false
+            view.breakStrategy = breakStrategy
+            view.hyphenationFrequency = hyphenationFrequency
+            view.justificationMode =
+                if (justify) Layout.JUSTIFICATION_MODE_INTER_WORD else Layout.JUSTIFICATION_MODE_NONE
+        }
+
+        /**
+         * 用 StaticLayout 实测行高（不是 fontPx*mult，两者差约 15%）：
+         * 两行探针的 getLineBottom(1) - getLineBottom(0) 就是真实行高。
+         */
+        fun lineHeightPx(widthPx: Int): Float {
+            val probe = buildLayout("国\n国", widthPx.coerceAtLeast(1))
+            if (probe.lineCount < 2) return textSizePx * lineSpacingMultiplier
+            return (probe.getLineBottom(1) - probe.getLineBottom(0)).toFloat().coerceAtLeast(1f)
+        }
+    }
+
     data class Result(
         val pages: List<ReaderPage>,
         val chapterStartPage: List<Int>,
+        val lineHeightPx: Float = 0f,
     )
 
+    /**
+     * [heightPx] 传正文可视高度；内部会先实测行高，再保留 2 行余量给页底，
+     * 保证翻 30 页时每页最后一行墨迹底边距可视区底边仍有 ≥ 2 行（远大于 8px）。
+     */
     fun paginate(
         chapters: List<ParsedChapter>,
         widthPx: Int,
         heightPx: Int,
-        paint: TextPaint,
-        lineSpacingMultiplier: Float = 1f,
+        style: PageTextStyle,
     ): Result {
         val safeWidth = widthPx.coerceAtLeast(1)
         val safeHeight = heightPx.coerceAtLeast(1)
+        val lineHeight = style.lineHeightPx(safeWidth)
+        // 宁可页尾多一行空白，也不能掉字：再留 2 行（iOS 只留 1 行时也出现过页底裁字）。
+        val paginateHeight = (safeHeight - lineHeight * 2f).toInt().coerceAtLeast(1)
         val pages = ArrayList<ReaderPage>()
         val chapterStartPage = ArrayList<Int>()
+
+        // 先逐章测量。链接要把 anchor 偏移解析成全书页号，所以页范围必须先全部算好。
+        val chapterRanges = ArrayList<List<Pair<Int, Int>>>(chapters.size)
+        for (chapter in chapters) {
+            val ranges = pageRanges(chapter.text, style, safeWidth, paginateHeight)
+            chapterRanges.add(ranges.ifEmpty { listOf(0 to chapter.text.length) })
+        }
+        var running = 0
+        for (ranges in chapterRanges) {
+            chapterStartPage.add(running)
+            running += ranges.size
+        }
+
+        fun pageIndexFor(chapter: Int, offset: Int): Pair<Int, Int>? {
+            if (chapter !in chapterRanges.indices) return null
+            return pageForChapterOffset(chapterRanges[chapter], chapterStartPage[chapter], offset)
+        }
+
         for ((chapterIndex, chapter) in chapters.withIndex()) {
-            val ranges = pageRanges(chapter.text, paint, safeWidth, safeHeight, lineSpacingMultiplier)
-            chapterStartPage.add(pages.size)
+            val ranges = chapterRanges[chapterIndex]
             val count = ranges.size.coerceAtLeast(1)
-            if (ranges.isEmpty()) {
-                pages.add(ReaderPage(chapterIndex, chapter.title, 0, 1, chapter.text))
-            } else {
-                for ((pageInChapter, range) in ranges.withIndex()) {
-                    pages.add(
-                        ReaderPage(
-                            chapterIndex = chapterIndex,
-                            chapterTitle = chapter.title,
-                            pageInChapter = pageInChapter,
-                            pagesInChapter = count,
-                            text = chapter.text.substring(range.first, range.second),
+            for ((pageInChapter, range) in ranges.withIndex()) {
+                val pageLinks = ArrayList<PageLink>()
+                for (link in chapter.links) {
+                    val clippedStart = maxOf(link.start, range.first)
+                    val clippedEnd = minOf(link.start + link.length, range.second)
+                    if (clippedStart >= clippedEnd) continue
+                    val targetChapter = link.targetChapter
+                    var targetPage = if (targetChapter in chapters.indices) chapterStartPage[targetChapter] else -1
+                    var anchorOffset: Int? = null
+                    val anchor = link.anchor
+                    if (targetChapter in chapters.indices && anchor != null) {
+                        val offset = chapters[targetChapter].anchors[anchor]
+                        if (offset != null) {
+                            val resolved = pageIndexFor(targetChapter, offset)
+                            if (resolved != null) {
+                                targetPage = resolved.first
+                                anchorOffset = resolved.second
+                            }
+                        }
+                    }
+                    pageLinks.add(
+                        PageLink(
+                            start = clippedStart - range.first,
+                            length = clippedEnd - clippedStart,
+                            targetPage = targetPage,
+                            anchorOffsetInPage = anchorOffset,
                         )
                     )
                 }
+                pages.add(
+                    ReaderPage(
+                        chapterIndex = chapterIndex,
+                        chapterTitle = chapter.title,
+                        pageInChapter = pageInChapter,
+                        pagesInChapter = count,
+                        text = chapter.text.substring(range.first, range.second),
+                        links = pageLinks,
+                    )
+                )
             }
         }
-        return Result(pages, chapterStartPage)
+        return Result(pages, chapterStartPage, lineHeight)
     }
 
     /** Half-open [start, end) ranges of chapter text that fit one page. */
-    private fun pageRanges(text: String, paint: TextPaint, width: Int, height: Int, lineMult: Float): List<Pair<Int, Int>> {
+    private fun pageRanges(text: String, style: PageTextStyle, width: Int, height: Int): List<Pair<Int, Int>> {
         if (text.isEmpty()) return emptyList()
         val ranges = ArrayList<Pair<Int, Int>>()
         var consumed = 0
@@ -75,7 +206,7 @@ object BookPaginator {
             var layout: StaticLayout
             while (true) {
                 val chunk = text.substring(consumed, consumed + window)
-                layout = buildLayout(chunk, paint, width, lineMult)
+                layout = style.buildLayout(chunk, width)
                 lastLine = lastFittingLine(layout, height)
                 val fitsWholeWindow = lastLine == layout.lineCount - 1
                 if (fitsWholeWindow && consumed + window < text.length) {
@@ -93,15 +224,6 @@ object BookPaginator {
         return ranges
     }
 
-    private fun buildLayout(text: String, paint: TextPaint, width: Int, lineMult: Float): StaticLayout =
-        StaticLayout.Builder.obtain(text, 0, text.length, paint, width)
-            .setIncludePad(false)
-            .setLineSpacing(0f, lineMult)
-            .setBreakStrategy(Layout.BREAK_STRATEGY_HIGH_QUALITY)
-            .setHyphenationFrequency(Layout.HYPHENATION_FREQUENCY_NONE)
-            .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-            .build()
-
     private fun lastFittingLine(layout: StaticLayout, height: Int): Int {
         var last = 0
         for (line in 0 until layout.lineCount) {
@@ -112,7 +234,16 @@ object BookPaginator {
 
     /** Chapters for the reader: EPUB spine items (titled), PDF pages as 第 N 页. */
     fun chaptersFor(file: File, format: BookFormat): List<ParsedChapter> = when (format) {
-        BookFormat.epub -> EpubParser.chapters(file).map { ParsedChapter(it.title, it.text) }
+        BookFormat.epub -> EpubParser.chapters(file).map { chapter ->
+            ParsedChapter(
+                title = chapter.title,
+                text = chapter.text,
+                links = chapter.links.map { link ->
+                    ParsedLink(link.start, link.length, link.targetChapter, link.anchor)
+                },
+                anchors = chapter.anchors,
+            )
+        }
         BookFormat.pdf -> PdfParser.pageTexts(file).mapIndexed { index, text ->
             ParsedChapter("第 ${index + 1} 页", text)
         }
@@ -122,4 +253,21 @@ object BookPaginator {
         "songti", "serif" -> Typeface.SERIF
         else -> Typeface.SANS_SERIF
     }
+}
+
+/**
+ * 章内字符偏移 → (全书页号, 页内偏移)。落在章末之后归最后一页（与 iOS 一致）。
+ * 独立成纯函数，便于 JVM 单元测试锚点跳转的页号解析。
+ */
+internal fun pageForChapterOffset(
+    ranges: List<Pair<Int, Int>>,
+    chapterStartPage: Int,
+    offset: Int,
+): Pair<Int, Int>? {
+    val first = ranges.firstOrNull() ?: return null
+    if (offset <= first.first) return chapterStartPage to 0
+    val index = ranges.indexOfFirst { offset >= it.first && offset < it.second }
+    if (index >= 0) return (chapterStartPage + index) to (offset - ranges[index].first)
+    val last = ranges.lastIndex
+    return (chapterStartPage + last) to maxOf(0, offset - ranges[last].first)
 }

@@ -322,6 +322,9 @@ class LibraryRepository(val context: Context) {
             }
 
             val previousServer = _state.value.books.filter { it.originResolved == BookOrigin.server }
+            // iOS 用 Dictionary(uniquingKeysWith: first) 建索引：重复 remotePath 保留先出现
+            // 的一条。Kotlin 里 firstOrNull 不会抛，但统一成同一规则可避免重复 key 条目。
+            val previousByPath = indexServerBooksByPath(previousServer)
             if (entries.isEmpty() && prefs.getString(KEY_LAST_REMOTE_FOLDER, null) != folder) {
                 _state.value = _state.value.copy(
                     remote = RemoteState.Failed("「${settings.folderDisplay}」里没有找到 EPUB/PDF 文件，书架保持上次的内容")
@@ -332,7 +335,7 @@ class LibraryRepository(val context: Context) {
             val localBooks = _state.value.books.filter { it.originResolved == BookOrigin.local }
             val serverBooks = entries.map { entry ->
                 val id = Book.stableRemoteID(entry.path)
-                val old = previousServer.firstOrNull { it.id == id }
+                val old = previousByPath[entry.path]
                 Book(
                     id = id,
                     title = old?.title ?: entry.name.substringBeforeLast('.'),
@@ -346,7 +349,8 @@ class LibraryRepository(val context: Context) {
                     pageCount = old?.pageCount ?: 0,
                     currentPage = old?.currentPage ?: 0,
                     lastOpened = old?.lastOpened,
-                    dateAdded = old?.dateAdded ?: RefDate.now(),
+                    // P2-20：新书用服务器文件的最后写入时间，已有书保留原 dateAdded。
+                    dateAdded = serverDateAdded(old, entry.modified),
                     isFinished = old?.isFinished ?: false,
                     collection = old?.collection,
                     blurb = old?.blurb ?: "",
@@ -444,3 +448,39 @@ class LibraryRepository(val context: Context) {
         private const val KEY_SORT_ORDER = "bookself.sortOrder"
     }
 }
+
+/**
+ * 服务器书架按 `remotePath` 建索引，重复路径保留**先出现**的一条，对齐 iOS
+ * `Dictionary(_:uniquingKeysWith:)`。Kotlin 的 firstOrNull 本来不会崩，但统一成
+ * 同一规则后，重复路径不会在刷新结果里产生两条同 id 的服务器书。
+ */
+internal fun indexServerBooksByPath(books: List<Book>): Map<String, Book> {
+    val byPath = LinkedHashMap<String, Book>()
+    for (book in books) {
+        val path = book.remotePath ?: continue
+        if (!byPath.containsKey(path)) byPath[path] = book
+    }
+    return byPath
+}
+
+/**
+ * P2-20：把 SMB 服务器文件的最后写入时间（epoch 毫秒）转换成 iOS 的 RefDate
+ * 编码（2001-01-01 起的秒数）。偏移量从 [RefDate.toMillis] 取，不硬编码常量。
+ * `modified` 为 null（服务器没返回时间）时回退到当前时间，不崩。
+ */
+internal fun refDateFromServerModified(
+    modifiedEpochMillis: Long?,
+    nowRefSeconds: Double = RefDate.now(),
+): Double {
+    if (modifiedEpochMillis == null) return nowRefSeconds
+    val offsetSeconds = RefDate.toMillis(0.0) / 1000.0
+    return modifiedEpochMillis / 1000.0 - offsetSeconds
+}
+
+/**
+ * 服务器书 dateAdded 的口径（对齐 iOS `LibraryStore`）：只有**新书**且 mtime
+ * 非 nil 时才用文件时间；已有书一律保留旧 dateAdded，避免每次刷新把
+ * 「加入日期」改成文件修改时间。
+ */
+internal fun serverDateAdded(previous: Book?, modifiedEpochMillis: Long?): Double =
+    previous?.dateAdded ?: refDateFromServerModified(modifiedEpochMillis)

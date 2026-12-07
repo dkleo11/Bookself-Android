@@ -1,6 +1,9 @@
 package com.leo.bookself.services
 
 import android.content.Context
+import com.leo.bookself.model.CacheLimitOption
+import com.leo.bookself.model.ServerSettings
+import kotlinx.serialization.json.Json
 import java.io.File
 
 /**
@@ -22,8 +25,12 @@ class BookCache(context: Context) {
     private val root = File(context.cacheDir, "BookCache")
     private val booksDir = File(root, "Books").apply { mkdirs() }
     private val coversDir = File(root, "Covers").apply { mkdirs() }
+    private val prefs = context.getSharedPreferences("bookself", Context.MODE_PRIVATE)
 
-    var limitBytes: Long = 300L * 1024 * 1024
+    /** 冷启动就按用户上次在设置里选的档位，而不是写死 300 MB（iOS `persistedLimit`）。 */
+    var limitBytes: Long = cacheLimitFromStoredSettings(
+        prefs.getString("bookself.serverSettings", null)
+    )
         private set
 
     private val coverExtensions = setOf("jpg", "jpeg", "png", "heic", "heif", "webp", "gif", "bmp", "tif", "tiff")
@@ -90,4 +97,18 @@ class BookCache(context: Context) {
             if (file.delete()) total -= length
         }
     }
+}
+
+private val storedSettingsJson = Json { ignoreUnknownKeys = true }
+
+/**
+ * 从持久化的 `bookself.serverSettings` JSON 解析缓存上限，语义对齐 iOS
+ * `BookCache.persistedLimit`：没存过 / 解析失败 / 非正数都退回默认 300 MB。
+ */
+internal fun cacheLimitFromStoredSettings(raw: String?): Long {
+    if (raw.isNullOrBlank()) return CacheLimitOption.DEFAULT.bytes
+    val stored = runCatching {
+        storedSettingsJson.decodeFromString<ServerSettings>(raw)
+    }.getOrNull() ?: return CacheLimitOption.DEFAULT.bytes
+    return stored.cacheLimitBytes.takeIf { it > 0 } ?: CacheLimitOption.DEFAULT.bytes
 }

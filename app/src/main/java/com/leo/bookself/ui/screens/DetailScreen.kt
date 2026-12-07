@@ -225,6 +225,18 @@ fun DetailScreen(
                         textAlign = TextAlign.Center,
                     )
                 }
+                // P2-23：服务器书在未配置服务器时会退回本机记录，这里常驻一行说明，
+                // 不新增任何入口（iOS 在阅读页首次 toast 同义）。
+                if (current.originResolved == BookOrigin.server &&
+                    !library.settingsStore.settings.isConfigured
+                ) {
+                    Text(
+                        text = "服务器未配置，阅读记录暂存在本机",
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                    )
+                }
 
                 if (current.blurb.isNotEmpty()) {
                     Column(

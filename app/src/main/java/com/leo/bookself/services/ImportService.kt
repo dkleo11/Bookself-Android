@@ -39,14 +39,20 @@ class ImportService(
         if (ext != "epub" && ext != "pdf") throw IllegalArgumentException("只支持 EPUB 或 PDF")
         val format = if (ext == "pdf") BookFormat.pdf else BookFormat.epub
 
-        val temp = File(booksDir, "import-$name")
+        // 固定临时名：原名可能带路径分隔符 / 非法字符，直接拼进路径会失败（iOS 同款）。
+        val temp = File(booksDir, "import.tmp")
         val bytes = context.contentResolver.openInputStream(uri)?.use { input ->
             FileOutputStream(temp).use { output -> input.copyTo(output) }
             temp.length()
         } ?: throw java.io.IOException("无法读取文件")
+        // 0 字节文件明确失败并计入 failures，不再建一条打不开的书（iOS `byteCount > 0`）。
+        if (bytes <= 0) {
+            temp.delete()
+            throw IllegalArgumentException("「$name」是空文件")
+        }
 
         val id = Book.localFileID(name, bytes)
-        val storedName = "${id.take(12)}-$name"
+        val storedName = "${id.take(12)}-${storableName(name)}"
         val destination = File(booksDir, storedName)
         if (destination.exists()) destination.delete()
         if (!temp.renameTo(destination)) {
@@ -79,4 +85,21 @@ class ImportService(
         }
         return uri.lastPathSegment?.substringAfterLast('/')
     }
+}
+
+/**
+ * 目标文件名清洗（对齐 iOS `ImportService.storableName`）：`/ \ :` 换成 `-`，
+ * 去首尾空白，base 最多 80 字符，保留扩展名；空名回退 "book"。
+ * 注意 id 仍用原文件名派生，清洗只影响落盘文件名。
+ */
+internal fun storableName(name: String): String {
+    var cleaned = buildString {
+        for (ch in name) append(if (ch == '/' || ch == '\\' || ch == ':') '-' else ch)
+    }.trim()
+    if (cleaned.isEmpty()) cleaned = "book"
+
+    val ext = cleaned.substringAfterLast('.', "")
+    var base = cleaned.substringBeforeLast('.', cleaned).take(80)
+    if (base.isEmpty()) base = "book"
+    return if (ext.isEmpty()) base else "$base.$ext"
 }

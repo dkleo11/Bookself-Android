@@ -26,6 +26,9 @@ data class RemoteEntry(
     val path: String,
     val isDirectory: Boolean,
     val size: Long,
+    /** 服务器文件的最后写入时间（epoch 毫秒）；服务器未提供时为 null。
+     *  对应 iOS `RemoteEntry.modified`（contentModificationDate），P2-20 用作新书 dateAdded。 */
+    val modified: Long? = null,
 ) {
     val fileExtension: String get() = name.substringAfterLast('.', "").lowercase()
     val isBookFile: Boolean get() = !isDirectory && (fileExtension == "epub" || fileExtension == "pdf")
@@ -160,6 +163,9 @@ class SmbClient {
                         path = childPath,
                         isDirectory = fileAttributesOf(entry),
                         size = entry.endOfFile,
+                        // P2-20：iOS 用 contentModificationDate（≈ 最后写入时间）作新书 dateAdded；
+                        // smbj 对应 FileIdBothDirectoryInformation.lastWriteTime。
+                        modified = entry.lastWriteTime?.toEpochMillis(),
                     )
                 }
         }

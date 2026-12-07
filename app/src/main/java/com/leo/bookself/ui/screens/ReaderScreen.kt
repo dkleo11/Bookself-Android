@@ -10,12 +10,14 @@ import android.text.Spannable
 import android.text.SpannableString
 import android.text.TextPaint
 import android.text.style.BackgroundColorSpan
+import android.text.style.ClickableSpan
 import android.text.style.UnderlineSpan
 import android.util.TypedValue
 import android.view.ActionMode
 import android.view.Menu
 import android.view.MenuItem
 import android.view.MotionEvent
+import android.view.View
 import android.widget.TextView
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
@@ -35,14 +37,18 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.Close
@@ -58,6 +64,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
@@ -77,12 +84,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.leo.bookself.data.LibraryRepository
 import com.leo.bookself.model.BookRecord
 import com.leo.bookself.model.BookHighlight
@@ -90,6 +100,7 @@ import com.leo.bookself.model.BookNote
 import com.leo.bookself.model.BookBookmark
 import com.leo.bookself.model.iso8601Now
 import com.leo.bookself.services.BookPaginator
+import com.leo.bookself.services.PageLink
 import com.leo.bookself.services.ReaderPage
 import com.leo.bookself.services.SidecarStore
 import kotlinx.coroutines.Dispatchers
@@ -127,6 +138,9 @@ private val HighlightPalette = listOf(
     "#A8E6A1" to "绿色",
     "#D5B8FF" to "紫色",
 )
+
+/** 选区快照：必须记住所在页号——横屏双页时右页 idx ≠ 外层 pageIndex，locator 才能写对页。 */
+private data class SelectionMark(val pageIndex: Int, val start: Int, val end: Int, val quote: String)
 
 /** 与 iOS 一致的示例正文（历史样书没有真实文件时使用，页首标明示例）。 */
 private val SAMPLE_READER_TEXT = """桃花源记
@@ -185,6 +199,7 @@ fun ReaderScreen(
     var chapters by remember { mutableStateOf<List<com.leo.bookself.services.ParsedChapter>?>(null) }
     var pages by remember { mutableStateOf<List<ReaderPage>>(emptyList()) }
     var pageIndex by remember { mutableStateOf(0) }
+    var initialPageIndex by remember { mutableStateOf(0) }
     var record by remember { mutableStateOf<BookRecord?>(null) }
     var preparing by remember { mutableStateOf(true) }
     var fallbackNotified by remember { mutableStateOf(false) }
@@ -196,10 +211,11 @@ fun ReaderScreen(
     var showContents by remember { mutableStateOf(false) }
     var showSearch by remember { mutableStateOf(false) }
     var searchDraft by remember { mutableStateOf("") }
-    var colorDialog by remember { mutableStateOf<Triple<Int, Int, String>?>(null) }
-    var noteDialog by remember { mutableStateOf<Triple<Int, Int, String>?>(null) }
+    var colorDialog by remember { mutableStateOf<SelectionMark?>(null) }
+    var noteDialog by remember { mutableStateOf<SelectionMark?>(null) }
     var noteDraft by remember { mutableStateOf("") }
     var toast by remember { mutableStateOf<String?>(null) }
+    var jumpBackStack by remember { mutableStateOf<List<Int>>(emptyList()) }
     val recordMutex = remember { Mutex() }
 
     val serverBook = repo.records.isServerBook(book)
@@ -235,6 +251,27 @@ fun ReaderScreen(
         record?.let { repo.saveRecordAsync(book, it) }
     }
 
+    /**
+     * 内部链接跳转（P2-28）：目标页在分页阶段已按 anchor 解析好；
+     * 跳转前记下来路，支持「返回上一处」。目标缺失时明确提示，不静默。
+     */
+    fun openInternalLink(targetPage: Int, anchorOffset: Int?) {
+        if (pages.isEmpty()) return
+        if (targetPage !in pages.indices) {
+            showToast("找不到链接目标，链接可能指向本书之外")
+            return
+        }
+        if (targetPage == pageIndex) return
+        if (jumpBackStack.lastOrNull() != pageIndex) jumpBackStack = jumpBackStack + pageIndex
+        pageIndex = targetPage
+    }
+
+    fun jumpBack() {
+        val previous = jumpBackStack.lastOrNull() ?: return
+        jumpBackStack = jumpBackStack.dropLast(1)
+        pageIndex = previous.coerceIn(0, (pages.size - 1).coerceAtLeast(0))
+    }
+
     // Load record then parse/paginate content.
     LaunchedEffect(book.id) {
         if (repo.consumeSyncFailedFlag(book.id)) {
@@ -251,8 +288,7 @@ fun ReaderScreen(
             relativePath = book.remotePath.orEmpty(),
             title = book.title,
         )
-        val loadedIndex = (record?.page ?: 1) - 1
-        pageIndex = loadedIndex.coerceAtLeast(0)
+        initialPageIndex = ((record?.page ?: 1) - 1).coerceAtLeast(0)
         val file = repo.parser.fileFor(book)
         if (file == null) {
             if (serverBook) {
@@ -273,15 +309,34 @@ fun ReaderScreen(
 
     // Repaginate is driven by the measured page box inside BoxWithConstraints below.
 
-    // Reading session + brightness restore.
-    var readingStartedAt by remember { mutableStateOf(System.currentTimeMillis()) }
+    // Reading session + brightness restore. 与 iOS 一致按秒累计：
+    // 退到后台（ON_STOP）先结算再停表，回前台（ON_START）重新起表，避免后台虚增时长。
+    var readingStartedAt by remember { mutableStateOf<Long?>(System.currentTimeMillis()) }
     val activity = remember(context) { context.findActivity() }
+    val activityLifecycle = remember(activity) { activity as? androidx.lifecycle.LifecycleOwner }
     val originalBrightness = remember { activity?.window?.attributes?.screenBrightness ?: -1f }
+
+    fun settleReadingTime() {
+        val started = readingStartedAt ?: return
+        val seconds = (System.currentTimeMillis() - started) / 1000
+        if (seconds > 0) repo.readingPlan.addSeconds(seconds)
+        readingStartedAt = null
+    }
+
     DisposableEffect(Unit) {
-        readingStartedAt = System.currentTimeMillis()
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_STOP -> settleReadingTime()
+                Lifecycle.Event.ON_START -> if (readingStartedAt == null) {
+                    readingStartedAt = System.currentTimeMillis()
+                }
+                else -> Unit
+            }
+        }
+        activityLifecycle?.lifecycle?.addObserver(observer)
         onDispose {
-            val seconds = (System.currentTimeMillis() - readingStartedAt) / 1000
-            if (seconds > 0) repo.readingPlan.addSeconds(seconds)
+            activityLifecycle?.lifecycle?.removeObserver(observer)
+            settleReadingTime()
             persistRecordNow()
             activity?.window?.attributes?.screenBrightness = originalBrightness
             activity?.window?.attributes = activity?.window?.attributes
@@ -321,41 +376,47 @@ fun ReaderScreen(
                 val marginAdjustmentPx = constraints.maxWidth * pageMargin
                 val spreadSidePadding = with(density) { 28.dp + marginAdjustmentPx.toDp() }
                 val sidePadPx = with(density) { spreadSidePadding.roundToPx() }
-                val spread = constraints.maxWidth >= with(density) { 840.dp.toPx() } &&
-                    constraints.maxWidth > constraints.maxHeight * 1.2f
+                // 双页只在「平板 + 横屏」出现（iOS 是 regular size class）：
+                // Pixel 6 横屏宽 914dp 也会命中旧的 840dp 阈值，导致手机上双页。
+                val isTablet = LocalConfiguration.current.smallestScreenWidthDp >= 600
+                val spread = isTablet && constraints.maxWidth > constraints.maxHeight * 1.2f
                 val horizontalPad = if (spread) {
                     with(density) { 16.dp.roundToPx() }
                 } else {
                     with(density) { (48.dp + marginAdjustmentPx.toDp()).roundToPx() }
                 }
-                val topPad = with(density) { 52.dp.toPx() }
-                val bottomPad = with(density) { 64.dp.toPx() }
+                // 上下留白统一用 px 计算；AndroidView 内也用同一组 px 当 padding，
+                // 避免 dp↔px 两次取整后与分页高度差 1~2px。
+                val topPadPx = with(density) { 52.dp.roundToPx() }
+                val bottomPadPx = with(density) { 64.dp.roundToPx() }
                 val textWidthPx = if (spread) {
                     ((constraints.maxWidth - sidePadPx * 2 - gutterPx) / 2 - horizontalPad * 2)
                         .coerceAtLeast(1)
                 } else {
                     (constraints.maxWidth - horizontalPad * 2).coerceAtLeast(1)
                 }
-                val textHeightPx = (constraints.maxHeight - topPad - bottomPad).toInt().coerceAtLeast(1)
+                val textHeightPx = (constraints.maxHeight - topPadPx - bottomPadPx).coerceAtLeast(1)
                 val fontPx = with(density) { fontSize.sp.toPx() }
+                val textStyle = BookPaginator.PageTextStyle(
+                    textSizePx = fontPx,
+                    typeface = Typeface.create(
+                        BookPaginator.typefaceFor(customFont),
+                        if (isBold) Typeface.BOLD else Typeface.NORMAL,
+                    ),
+                    letterSpacingEm = charSpacing / fontSize,
+                    lineSpacingMultiplier = lineMultiplier,
+                    justify = allowJustify && customAlignment == "justified",
+                )
 
                 LaunchedEffect(
                     chapters, textWidthPx, textHeightPx, fontSize, lineMultiplier,
-                    charSpacing, customFont, isBold,
+                    charSpacing, customFont, isBold, allowJustify, customAlignment,
                 ) {
                     val source = chapters ?: return@LaunchedEffect
-                    val paint = TextPaint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-                        textSize = fontPx
-                        letterSpacing = charSpacing / fontSize
-                        typeface = Typeface.create(
-                            BookPaginator.typefaceFor(customFont),
-                            if (isBold) Typeface.BOLD else Typeface.NORMAL,
-                        )
-                    }
-                    // iOS reserves one extra line height in the pagination height.
-                    val paginateHeight = (textHeightPx - fontPx * lineMultiplier).toInt().coerceAtLeast(1)
+                    // 分页高度在 paginate 内按 StaticLayout 实测行高再留 2 行，
+                    // 与 TextView 同参（见 PageTextStyle），保证页底不裁字。
                     val result = withContext(Dispatchers.Default) {
-                        BookPaginator.paginate(source, textWidthPx, paginateHeight, paint, lineMultiplier)
+                        BookPaginator.paginate(source, textWidthPx, textHeightPx, textStyle)
                     }
                     if (result.pages.isNotEmpty()) {
                         val old = pages
@@ -366,7 +427,7 @@ fun ReaderScreen(
                                 it.chapterIndex == oldPage.chapterIndex && it.pageInChapter == oldPage.pageInChapter
                             }.takeIf { it >= 0 } ?: pageIndex.coerceIn(0, result.pages.size - 1)
                         } else {
-                            pageIndex.coerceIn(0, result.pages.size - 1)
+                            initialPageIndex.coerceIn(0, result.pages.size - 1)
                         }
                     }
                 }
@@ -380,25 +441,20 @@ fun ReaderScreen(
                             page = pages.getOrNull(idx),
                             pageIndex = idx,
                             record = record,
-                            fontSize = fontSize,
-                            lineMultiplier = lineMultiplier,
-                            charSpacing = charSpacing,
-                            bold = isBold,
-                            fontFamily = customFont,
-                            alignment = customAlignment,
-                            allowJustify = allowJustify,
+                            style = textStyle,
                             color = textColor,
                             horizontalPadPx = hPad,
-                            topPadPx = topPad,
-                            bottomPadPx = bottomPad,
+                            topPadPx = topPadPx,
+                            bottomPadPx = bottomPadPx,
                             onTapLeft = onLeft,
                             onTapRight = onRight,
                             onTapCenter = { chromeVisible = !chromeVisible },
-                            onHighlight = { start, end, quote -> colorDialog = Triple(start, end, quote) },
+                            onOpenLink = { targetPage, anchorOffset -> openInternalLink(targetPage, anchorOffset) },
+                            onHighlight = { start, end, quote -> colorDialog = SelectionMark(idx, start, end, quote) },
                             onNote = { start, end, quote ->
                                 val locator = "page:$idx:$start:${end - start}"
                                 noteDraft = record?.notes?.firstOrNull { it.locator == locator }?.text.orEmpty()
-                                noteDialog = Triple(start, end, quote)
+                                noteDialog = SelectionMark(idx, start, end, quote)
                             },
                             onRemoveHighlights = { updated ->
                                 record = updated
@@ -411,7 +467,7 @@ fun ReaderScreen(
                         )
                     }
 
-                if (spread) {
+                if (pages.isNotEmpty() && spread) {
                     AnimatedContent(
                         targetState = displayIndex,
                         transitionSpec = {
@@ -455,7 +511,7 @@ fun ReaderScreen(
                             }
                         }
                     }
-                } else {
+                } else if (pages.isNotEmpty()) {
                     AnimatedContent(
                         targetState = pageIndex,
                         transitionSpec = {
@@ -494,7 +550,10 @@ fun ReaderScreen(
 
                 if (page != null && chromeVisible) {
                     Text(
-                        text = if (spread) book.title else "${page.chapterTitle} · ${page.pageInChapter + 1}/${page.pagesInChapter}",                        fontSize = 13.sp,
+                        // 与 iOS `chromeCenterLabel` 同口径；横屏双页也用同一句，
+                        // 页码信息全部由页眉承担（竖屏页脚另有 x / 总页数）。
+                        text = "${page.chapterTitle} · ${page.pageInChapter + 1}/${page.pagesInChapter}",
+                        fontSize = 13.sp,
                         color = textColor.copy(alpha = 0.55f),
                         maxLines = 1,
                         modifier = Modifier
@@ -503,7 +562,8 @@ fun ReaderScreen(
                     )
                 }
 
-                if (!chromeVisible && pages.isNotEmpty()) {
+                // iOS：页脚页码与进度条只在单页模式绘制，横屏双页不画页脚。
+                if (!chromeVisible && pages.isNotEmpty() && !spread) {
                     Text(
                         text = "${pageIndex + 1} / ${pages.size}",
                         fontSize = 12.sp,
@@ -514,13 +574,20 @@ fun ReaderScreen(
                     )
                 }
 
-                androidx.compose.animation.AnimatedVisibility(visible = chromeVisible, modifier = Modifier.fillMaxSize()) {
+                androidx.compose.animation.AnimatedVisibility(visible = chromeVisible && page != null, modifier = Modifier.fillMaxSize()) {
                     Box(Modifier.fillMaxSize()) {
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             ReaderCircle(Icons.Filled.Close, "关闭", background, textColor, onClose)
+                            // 内部链接跳转后的来路入口（iOS arrow.uturn.backward 同位置）。
+                            if (jumpBackStack.isNotEmpty()) {
+                                Spacer(Modifier.width(8.dp))
+                                ReaderCircle(Icons.AutoMirrored.Filled.ArrowBack, "返回上一处", background, textColor) {
+                                    jumpBack()
+                                }
+                            }
                             Spacer(Modifier.weight(1f))
                             ReaderCircle(
                                 if (record?.bookmarks?.any { it.page == pageIndex + 1 } == true) Icons.Filled.Bookmark else Icons.Filled.BookmarkBorder,
@@ -563,12 +630,14 @@ fun ReaderScreen(
                             }
                         }
 
-                        LinearProgressIndicator(
-                            progress = { if (pages.isEmpty()) 0f else (pageIndex + 1f) / pages.size },
-                            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 14.dp).width(210.dp).height(3.dp),
-                            color = textColor.copy(alpha = 0.65f),
-                            trackColor = textColor.copy(alpha = 0.12f),
-                        )
+                        if (!spread) {
+                            LinearProgressIndicator(
+                                progress = { if (pages.isEmpty()) 0f else (pageIndex + 1f) / pages.size },
+                                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 14.dp).width(210.dp).height(3.dp),
+                                color = textColor.copy(alpha = 0.65f),
+                                trackColor = textColor.copy(alpha = 0.12f),
+                            )
+                        }
                     }
                 }
 
@@ -597,8 +666,14 @@ fun ReaderScreen(
     }
 
     // Dialogs and panels live outside the page Box but inside the composable.
+    // 设置面板直接展开到内容高度：默认半展开会把六色主题和「自订主题」压在屏幕底边以下。
+    val settingsSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     if (showSettings) {
-        ModalBottomSheet(onDismissRequest = { showSettings = false }, containerColor = MaterialTheme.colorScheme.surface) {
+        ModalBottomSheet(
+            onDismissRequest = { showSettings = false },
+            containerColor = MaterialTheme.colorScheme.surface,
+            sheetState = settingsSheetState,
+        ) {
             ReaderSettingsSheet(
                 theme = theme,
                 themes = ReaderThemes,
@@ -630,6 +705,8 @@ fun ReaderScreen(
     if (showCustomTheme) {
         ModalBottomSheet(onDismissRequest = { showCustomTheme = false }, containerColor = MaterialTheme.colorScheme.surface) {
             CustomThemeSheet(
+                previewText = pages.getOrNull(pageIndex)?.text.orEmpty().lineSequence()
+                    .map(String::trim).firstOrNull(String::isNotEmpty).orEmpty(),
                 fontSize = fontSize,
                 lineMultiplier = lineMultiplier,
                 charSpacing = charSpacing,
@@ -671,8 +748,8 @@ fun ReaderScreen(
             text = {
                 LazyColumn(Modifier.height(420.dp)) {
                     val chapterList = chapters.orEmpty()
-                    items(chapterList) { chapter ->
-                        val chapterIndex = chapterList.indexOf(chapter)
+                    // P2-11：用下标定位，标题+正文相同的重复短章不会跳错。
+                    itemsIndexed(chapterList) { chapterIndex, chapter ->
                         val start = pages.indexOfFirst { it.chapterIndex == chapterIndex }
                         Row(
                             modifier = Modifier
@@ -722,7 +799,7 @@ fun ReaderScreen(
         )
     }
 
-    colorDialog?.let { (start, end, quote) ->
+    colorDialog?.let { mark ->
         AlertDialog(
             onDismissRequest = { colorDialog = null },
             title = { Text("重点标示") },
@@ -735,15 +812,17 @@ fun ReaderScreen(
                                 .background(parseHex(hex), CircleShape)
                                 .clickable {
                                     val current = record ?: return@clickable
-                                    val locator = "page:$pageIndex:$start:${end - start}"
+                                    // 页号取选区所在页，不能取外层 pageIndex：横屏双页时右页 idx ≠ pageIndex。
+                                    val locator = "page:${mark.pageIndex}:${mark.start}:${mark.end - mark.start}"
                                     val highlights = if (current.highlights.any { it.locator == locator }) {
                                         current.highlights.map { if (it.locator == locator) it.copy(colorHex = hex) else it }
                                     } else {
-                                        current.highlights + BookHighlight(locator = locator, text = quote, colorHex = hex)
+                                        current.highlights + BookHighlight(locator = locator, text = mark.quote, colorHex = hex)
                                     }
                                     record = current.copy(highlights = highlights, updatedAt = iso8601Now())
                                     persistRecordNow()
                                     colorDialog = null
+                                    showToast("已标示")
                                 },
                         )
                     }
@@ -753,13 +832,13 @@ fun ReaderScreen(
         )
     }
 
-    noteDialog?.let { (start, end, quote) ->
+    noteDialog?.let { mark ->
         AlertDialog(
             onDismissRequest = { noteDialog = null },
             title = { Text("加入笔记") },
             text = {
                 Column {
-                    Text(quote.take(120), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(mark.quote.take(120), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Spacer(Modifier.height(8.dp))
                     OutlinedTextField(value = noteDraft, onValueChange = { noteDraft = it }, minLines = 4)
                 }
@@ -770,13 +849,13 @@ fun ReaderScreen(
                     if (trimmed.isNotEmpty()) {
                         val current = record
                         if (current != null) {
-                            val locator = "page:$pageIndex:$start:${end - start}"
+                            val locator = "page:${mark.pageIndex}:${mark.start}:${mark.end - mark.start}"
                             val notes = if (current.notes.any { it.locator == locator }) {
                                 current.notes.map {
-                                    if (it.locator == locator) it.copy(text = trimmed, quote = quote, updatedAt = iso8601Now()) else it
+                                    if (it.locator == locator) it.copy(text = trimmed, quote = mark.quote, updatedAt = iso8601Now()) else it
                                 }
                             } else {
-                                current.notes + BookNote(locator = locator, text = trimmed, quote = quote)
+                                current.notes + BookNote(locator = locator, text = trimmed, quote = mark.quote)
                             }
                             record = current.copy(notes = notes, updatedAt = iso8601Now())
                             persistRecordNow()
@@ -814,20 +893,15 @@ private fun PageText(
     page: ReaderPage?,
     pageIndex: Int,
     record: BookRecord?,
-    fontSize: Float,
-    lineMultiplier: Float,
-    charSpacing: Float,
-    bold: Boolean,
-    fontFamily: String,
-    alignment: String,
-    allowJustify: Boolean,
+    style: BookPaginator.PageTextStyle,
     color: Color,
     horizontalPadPx: Int,
-    topPadPx: Float,
-    bottomPadPx: Float,
+    topPadPx: Int,
+    bottomPadPx: Int,
     onTapLeft: () -> Unit,
     onTapRight: () -> Unit,
     onTapCenter: () -> Unit,
+    onOpenLink: (Int, Int?) -> Unit,
     onHighlight: (Int, Int, String) -> Unit,
     onNote: (Int, Int, String) -> Unit,
     onRemoveHighlights: (BookRecord) -> Unit,
@@ -836,37 +910,26 @@ private fun PageText(
     val context = LocalContext.current
     val density = LocalDensity.current
     val pageText = page?.text.orEmpty()
+    val pageLinks = page?.links.orEmpty()
+    // 与 iOS 对齐：正文内部链接固定 systemBlue，不跟主题 accent 走。
+    val linkColor = Color(0xFF007AFF)
 
-    val spannable = remember(pageText, record?.highlights, record?.notes, pageIndex) {
-        buildSpannable(pageText, record, pageIndex)
+    val spannable = remember(pageText, record?.highlights, record?.notes, pageIndex, pageLinks, linkColor) {
+        buildSpannable(pageText, record, pageIndex, pageLinks, linkColor.toArgb(), onOpenLink)
     }
 
     AndroidView(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(top = with(density) { topPadPx.toDp() }, bottom = with(density) { bottomPadPx.toDp() }),
+        modifier = Modifier.fillMaxSize(),
         factory = { ctx -> TextView(ctx).apply { setTextIsSelectable(true) } },
         update = { view ->
-            view.setPadding(horizontalPadPx, 0, horizontalPadPx, 0)
+            // 上下留白用与分页完全相同的 px 作为 TextView padding，
+            // 文本区高度 = textHeightPx，和 BookPaginator 的测量坐标系一致。
+            view.setPadding(horizontalPadPx, topPadPx, horizontalPadPx, bottomPadPx)
             view.setTextColor(color.toArgb())
-            view.setTextSize(TypedValue.COMPLEX_UNIT_SP, fontSize)
-            view.setLineSpacing(0f, lineMultiplier)
-            view.letterSpacing = charSpacing / fontSize
-            // Must match BookPaginator's StaticLayout exactly, or the last line
-            // gets clipped: no extra font padding, same break strategy.
-            view.includeFontPadding = false
-            view.breakStrategy = android.text.Layout.BREAK_STRATEGY_HIGH_QUALITY
-            view.hyphenationFrequency = android.text.Layout.HYPHENATION_FREQUENCY_NONE
-            view.typeface = Typeface.create(
-                BookPaginator.typefaceFor(fontFamily),
-                if (bold) Typeface.BOLD else Typeface.NORMAL,
-            )
             view.gravity = android.view.Gravity.TOP or android.view.Gravity.START
-            if (allowJustify && alignment == "justified") {
-                view.justificationMode = android.text.Layout.JUSTIFICATION_MODE_INTER_WORD
-            } else {
-                view.justificationMode = android.text.Layout.JUSTIFICATION_MODE_NONE
-            }
+            // textSize / typeface / letterSpacing / 行距 / includeFontPadding /
+            // breakStrategy / hyphenation / justificationMode 与分页逐项同参。
+            style.applyTo(view)
             view.setText(spannable, TextView.BufferType.SPANNABLE)
 
             val touchSlop = android.view.ViewConfiguration.get(context).scaledTouchSlop
@@ -884,13 +947,21 @@ private fun PageText(
                         val dx = event.x - downX
                         val dy = event.y - downY
                         val hasSelection = view.selectionStart != view.selectionEnd
+                        val isTap = !hasSelection && abs(dx) < touchSlop && abs(dy) < touchSlop &&
+                            System.currentTimeMillis() - downAt < 300
+                        if (isTap) {
+                            // 链接优先于 1/6 翻页点击区；长按选区仍交给 TextView 自己处理。
+                            val span = linkAt(view, event.x, event.y)
+                            if (span != null) {
+                                span.onClick(view)
+                                return@setOnTouchListener true
+                            }
+                        }
                         if (!hasSelection && abs(dx) > 60 * density.density && abs(dx) > abs(dy)) {
                             if (dx < 0) onTapRight() else onTapLeft()
                             return@setOnTouchListener true
                         }
-                        if (!hasSelection && abs(dx) < touchSlop && abs(dy) < touchSlop &&
-                            System.currentTimeMillis() - downAt < 300
-                        ) {
+                        if (isTap) {
                             val width = view.width.coerceAtLeast(1)
                             when {
                                 event.x < width / 6f -> onTapLeft()
@@ -981,8 +1052,25 @@ private fun PageText(
     )
 }
 
-private fun buildSpannable(text: String, record: BookRecord?, pageIndex: Int): SpannableString {
+private fun buildSpannable(
+    text: String,
+    record: BookRecord?,
+    pageIndex: Int,
+    links: List<PageLink>,
+    linkColor: Int,
+    onOpenLink: (Int, Int?) -> Unit,
+): SpannableString {
     val spannable = SpannableString(text)
+    // 内部链接：iOS 的 systemBlue（#007AFF），无下划线。
+    for (link in links) {
+        val start = link.start.coerceIn(0, text.length)
+        val end = (link.start + link.length).coerceIn(0, text.length)
+        if (start >= end) continue
+        spannable.setSpan(
+            ReaderLinkSpan(link.targetPage, link.anchorOffsetInPage, linkColor, onOpenLink),
+            start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
+        )
+    }
     record ?: return spannable
     for (highlight in record.highlights) {
         val parts = highlight.locator.split(":")
@@ -1009,6 +1097,42 @@ private fun buildSpannable(text: String, record: BookRecord?, pageIndex: Int): S
         spannable.setSpan(UnderlineSpan(), start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
     }
     return spannable
+}
+
+/** 正文内部链接：点击后跳到分页阶段解析好的目标页（targetPage = -1 时由上层提示）。 */
+private class ReaderLinkSpan(
+    private val targetPage: Int,
+    private val anchorOffset: Int?,
+    private val linkColor: Int,
+    private val onOpen: (Int, Int?) -> Unit,
+) : ClickableSpan() {
+    override fun updateDrawState(ds: TextPaint) {
+        super.updateDrawState(ds)
+        ds.color = linkColor
+        // iOS 的 linkTextAttributes 只有 systemBlue，没有下划线。
+        ds.isUnderlineText = false
+    }
+
+    override fun onClick(widget: View) {
+        onOpen(targetPage, anchorOffset)
+    }
+}
+
+/**
+ * TextView 开着 setTextIsSelectable(true) 时用的是 ArrowKeyMovementMethod，
+ * ClickableSpan 不会自动收到点击，所以在 OnTouchListener 里手动命中检测。
+ * 返回 null 时不消费事件，长按选区不受影响。
+ */
+private fun linkAt(view: TextView, x: Float, y: Float): ClickableSpan? {
+    val text = view.text as? Spannable ?: return null
+    if (text.isEmpty()) return null
+    val offset = view.getOffsetForPosition(x, y).coerceIn(0, text.length - 1)
+    for (span in text.getSpans(offset, offset, ClickableSpan::class.java)) {
+        val start = text.getSpanStart(span)
+        val end = text.getSpanEnd(span)
+        if (offset in start until end) return span
+    }
+    return null
 }
 
 private fun parseHex(hex: String): Color {
@@ -1043,7 +1167,14 @@ private fun ReaderSettingsSheet(
     onCustomize: () -> Unit,
     onClose: () -> Unit,
 ) {
-    Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp)) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            // 内容整体可滚动，底部再让出系统手势条，避免六色主题与「自订主题」被面板底边切掉。
+            .verticalScroll(rememberScrollState())
+            .navigationBarsPadding()
+            .padding(horizontal = 20.dp, vertical = 8.dp),
+    ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onClose) { Icon(Icons.Filled.Close, contentDescription = "关闭") }
             Text("主题与设定", fontSize = 20.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
@@ -1120,6 +1251,7 @@ private fun ThemeTile(theme: ReaderThemeSpec, selected: Boolean, dark: Boolean, 
 
 @Composable
 private fun CustomThemeSheet(
+    previewText: String,
     fontSize: Float,
     lineMultiplier: Float,
     charSpacing: Float,
@@ -1138,9 +1270,35 @@ private fun CustomThemeSheet(
     onJustify: (Boolean) -> Unit,
     onReset: () -> Unit,
 ) {
-    Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .navigationBarsPadding()
+            .padding(horizontal = 20.dp),
+    ) {
         Text("自订主题", fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
         Spacer(Modifier.height(12.dp))
+        Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
+            val previewColor = MaterialTheme.colorScheme.onSurfaceVariant.toArgb()
+            AndroidView(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                factory = { TextView(it) },
+                update = { view ->
+                    view.text = previewText
+                    view.maxLines = 3
+                    view.ellipsize = android.text.TextUtils.TruncateAt.END
+                    view.setTextColor(previewColor)
+                    view.setTextSize(TypedValue.COMPLEX_UNIT_SP, fontSize)
+                    view.setLineSpacing(0f, lineMultiplier)
+                    view.letterSpacing = charSpacing / fontSize
+                    view.typeface = Typeface.create(
+                        BookPaginator.typefaceFor(fontFamily),
+                        if (bold) Typeface.BOLD else Typeface.NORMAL,
+                    )
+                },
+            )
+        }
         Text("字号 ${fontSize.toInt()}", fontSize = 12.sp)
         Slider(value = fontSize, onValueChange = onFontSize, valueRange = 14f..32f, steps = 17)
         Text("行距 ${"%.2f".format(lineMultiplier)}", fontSize = 12.sp)

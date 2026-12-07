@@ -2,7 +2,6 @@ package com.leo.bookself.services
 
 import com.leo.bookself.model.BookRecord
 import com.leo.bookself.model.ServerSettings
-import com.leo.bookself.model.cleanRecord
 import com.leo.bookself.model.iso8601Now
 import com.leo.bookself.model.mergeRecords
 import kotlinx.serialization.json.Json
@@ -85,16 +84,19 @@ class SidecarStore(
         var record = input
         if (record.bookKey.isEmpty()) record.bookKey = bookKeyForRelativePath(record.relativePath)
         if (record.deviceName.isEmpty()) record.deviceName = deviceName()
-        record = cleanRecord(record)
+        record = cleanRecordForWrite(record)
 
         ensureContainer()
 
         val remote = runCatching { loadRecord(record.bookKey) }.getOrNull()
-        if (remote != null && remote.updatedAt > record.updatedAt) {
-            record = mergeRecords(record, remote)
+        if (remote != null) {
+            // 服务器上另一台设备可能刚写了书签/笔记/标注。无条件按字段合并：
+            // 标量取较新一方，集合按 id 并集，避免本地更新时把对方的集合整条覆盖掉。
+            record = mergeSidecarRecordForSave(record, remote)
         }
 
-        record = record.copy(updatedAt = iso8601Now(), deviceName = deviceName())
+        // 合并后的最终记录再清洗一次（较新一方可能自带 NaN 进度 / 负页码）。
+        record = cleanRecordForWrite(record).copy(updatedAt = iso8601Now(), deviceName = deviceName())
         smb.writeFile(settings, password, recordPath(record.bookKey), json.encodeToString(record).toByteArray())
     }
 
@@ -121,3 +123,16 @@ class SidecarStore(
         return false
     }
 }
+
+/**
+ * Sidecar 保存前的合并（BUGFIX 报告第 2 条）：本地与服务器两份记录都存在时
+ * **无条件**按字段合并，避免本地 updatedAt 更新或相等时把另一台设备新加的
+ * 书签/笔记/标注整条覆盖。`mergeRecords(local, remote)` 以第二个参数为底，
+ * 所以把较新的一方放第二位，标量（progress/page/locator）取较新一方。
+ */
+internal fun mergeSidecarRecordForSave(local: BookRecord, remote: BookRecord): BookRecord =
+    if (isRecordNewer(remote.updatedAt, local.updatedAt)) {
+        mergeRecords(local, remote)
+    } else {
+        mergeRecords(remote, local)
+    }

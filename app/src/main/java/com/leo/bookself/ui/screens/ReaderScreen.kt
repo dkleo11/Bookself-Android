@@ -317,10 +317,23 @@ fun ReaderScreen(
             }
         } else {
             BoxWithConstraints(Modifier.fillMaxSize()) {
-                val horizontalPad = with(density) { (48.dp * (1f + pageMargin)).toPx() }
+                val gutterPx = with(density) { 56.dp.toPx() }
+                val sidePadPx = with(density) { 28.dp.toPx() }
+                val spread = constraints.maxWidth >= with(density) { 840.dp.toPx() } &&
+                    constraints.maxWidth > constraints.maxHeight * 1.2f
+                val horizontalPad = if (spread) {
+                    with(density) { 16.dp.toPx() }
+                } else {
+                    with(density) { (48.dp * (1f + pageMargin)).toPx() }
+                }
                 val topPad = with(density) { 52.dp.toPx() }
                 val bottomPad = with(density) { 64.dp.toPx() }
-                val textWidthPx = (constraints.maxWidth - horizontalPad * 2).toInt().coerceAtLeast(1)
+                val textWidthPx = if (spread) {
+                    ((constraints.maxWidth - sidePadPx * 2 - gutterPx) / 2f - horizontalPad * 2)
+                        .toInt().coerceAtLeast(1)
+                } else {
+                    (constraints.maxWidth - horizontalPad * 2).toInt().coerceAtLeast(1)
+                }
                 val textHeightPx = (constraints.maxHeight - topPad - bottomPad).toInt().coerceAtLeast(1)
                 val fontPx = with(density) { fontSize.sp.toPx() }
 
@@ -356,55 +369,113 @@ fun ReaderScreen(
                     }
                 }
 
-                val page = pages.getOrNull(pageIndex)
-                AnimatedContent(
-                    targetState = pageIndex,
-                    transitionSpec = {
-                        val forward = targetState > initialState
-                        if (pageTurn == "fade") {
-                            fadeIn() togetherWith fadeOut()
-                        } else {
-                            val dir = if (forward) 1 else -1
-                            (slideInHorizontally { it * dir } + fadeIn()) togetherWith
-                                (slideOutHorizontally { -it * dir } + fadeOut())
+                val displayIndex = if (spread) pageIndex - pageIndex % 2 else pageIndex
+                val page = pages.getOrNull(displayIndex)
+
+                val renderPage: @Composable (Int, Float, () -> Unit, () -> Unit) -> Unit =
+                    { idx, hPad, onLeft, onRight ->
+                        PageText(
+                            page = pages.getOrNull(idx),
+                            pageIndex = idx,
+                            record = record,
+                            fontSize = fontSize,
+                            lineMultiplier = lineMultiplier,
+                            charSpacing = charSpacing,
+                            bold = isBold,
+                            fontFamily = customFont,
+                            alignment = customAlignment,
+                            allowJustify = allowJustify,
+                            color = textColor,
+                            horizontalPadPx = hPad,
+                            topPadPx = topPad,
+                            bottomPadPx = bottomPad,
+                            onTapLeft = onLeft,
+                            onTapRight = onRight,
+                            onTapCenter = { chromeVisible = !chromeVisible },
+                            onHighlight = { start, end, quote -> colorDialog = Triple(start, end, quote) },
+                            onNote = { start, end, quote ->
+                                val locator = "page:$idx:$start:${end - start}"
+                                noteDraft = record?.notes?.firstOrNull { it.locator == locator }?.text.orEmpty()
+                                noteDialog = Triple(start, end, quote)
+                            },
+                            onRemoveHighlights = { updated ->
+                                record = updated
+                                persistRecordNow()
+                            },
+                            onSearchInBook = { text ->
+                                searchDraft = text
+                                showSearch = true
+                            },
+                        )
+                    }
+
+                if (spread) {
+                    AnimatedContent(
+                        targetState = displayIndex,
+                        transitionSpec = {
+                            val forward = targetState > initialState
+                            if (pageTurn == "fade") {
+                                fadeIn() togetherWith fadeOut()
+                            } else {
+                                val dir = if (forward) 1 else -1
+                                (slideInHorizontally { it * dir } + fadeIn()) togetherWith
+                                    (slideOutHorizontally { -it * dir } + fadeOut())
+                            }
+                        },
+                        label = "spreadTurn",
+                        modifier = Modifier.fillMaxSize(),
+                    ) { left ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 28.dp),
+                            horizontalArrangement = Arrangement.spacedBy(56.dp),
+                        ) {
+                            Box(Modifier.weight(1f)) {
+                                renderPage(
+                                    left,
+                                    horizontalPad,
+                                    { pageIndex = (left - 2).coerceAtLeast(0) },
+                                    { pageIndex = (left + 2).coerceAtMost(pages.size - 1) },
+                                )
+                            }
+                            Box(Modifier.weight(1f)) {
+                                if (left + 1 < pages.size) {
+                                    renderPage(
+                                        left + 1,
+                                        horizontalPad,
+                                        { pageIndex = (left - 2).coerceAtLeast(0) },
+                                        { pageIndex = (left + 2).coerceAtMost(pages.size - 1) },
+                                    )
+                                } else {
+                                    Spacer(Modifier.fillMaxSize())
+                                }
+                            }
                         }
-                    },
-                    label = "pageTurn",
-                    modifier = Modifier.fillMaxSize(),
-                ) { index ->
-                    PageText(
-                        page = pages.getOrNull(index),
-                        pageIndex = index,
-                        record = record,
-                        fontSize = fontSize,
-                        lineMultiplier = lineMultiplier,
-                        charSpacing = charSpacing,
-                        bold = isBold,
-                        fontFamily = customFont,
-                        alignment = customAlignment,
-                        allowJustify = allowJustify,
-                        color = textColor,
-                        horizontalPadPx = horizontalPad,
-                        topPadPx = topPad,
-                        bottomPadPx = bottomPad,
-                        onTapLeft = { if (index > 0) pageIndex = index - 1 },
-                        onTapRight = { if (index < pages.size - 1) pageIndex = index + 1 },
-                        onTapCenter = { chromeVisible = !chromeVisible },
-                        onHighlight = { start, end, quote -> colorDialog = Triple(start, end, quote) },
-                        onNote = { start, end, quote ->
-                            val locator = "page:$index:$start:${end - start}"
-                            noteDraft = record?.notes?.firstOrNull { it.locator == locator }?.text.orEmpty()
-                            noteDialog = Triple(start, end, quote)
+                    }
+                } else {
+                    AnimatedContent(
+                        targetState = pageIndex,
+                        transitionSpec = {
+                            val forward = targetState > initialState
+                            if (pageTurn == "fade") {
+                                fadeIn() togetherWith fadeOut()
+                            } else {
+                                val dir = if (forward) 1 else -1
+                                (slideInHorizontally { it * dir } + fadeIn()) togetherWith
+                                    (slideOutHorizontally { -it * dir } + fadeOut())
+                            }
                         },
-                        onRemoveHighlights = { updated ->
-                            record = updated
-                            persistRecordNow()
-                        },
-                        onSearchInBook = { text ->
-                            searchDraft = text
-                            showSearch = true
-                        },
-                    )
+                        label = "pageTurn",
+                        modifier = Modifier.fillMaxSize(),
+                    ) { index ->
+                        renderPage(
+                            index,
+                            horizontalPad,
+                            { if (index > 0) pageIndex = index - 1 },
+                            { if (index < pages.size - 1) pageIndex = index + 1 },
+                        )
+                    }
                 }
 
                 if (pages.isEmpty() && unavailable == null) {
@@ -421,7 +492,7 @@ fun ReaderScreen(
 
                 if (page != null && chromeVisible) {
                     Text(
-                        text = "${page.chapterTitle} · ${page.pageInChapter + 1}/${page.pagesInChapter}",                        fontSize = 13.sp,
+                        text = if (spread) book.title else "${page.chapterTitle} · ${page.pageInChapter + 1}/${page.pagesInChapter}",                        fontSize = 13.sp,
                         color = textColor.copy(alpha = 0.55f),
                         maxLines = 1,
                         modifier = Modifier

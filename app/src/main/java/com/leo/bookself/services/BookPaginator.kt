@@ -68,14 +68,25 @@ object BookPaginator {
         val ranges = ArrayList<Pair<Int, Int>>()
         var consumed = 0
         while (consumed < text.length) {
-            // Keep the measuring window bounded; long chapters are cut page by page.
-            val remainingTail = text.length - consumed
-            val windowLength = minOf(remainingTail, 20000)
-            val window = text.substring(consumed, consumed + windowLength)
-            val layout = buildLayout(window, paint, width, lineMult)
-            val lastLine = lastFittingLine(layout, height)
+            // Adaptive window: normally one page needs a few hundred chars, so
+            // don't lay out 20k chars per page (O(n²) for a whole novel).
+            var window = minOf(text.length - consumed, 1200)
+            var lastLine: Int
+            var layout: StaticLayout
+            while (true) {
+                val chunk = text.substring(consumed, consumed + window)
+                layout = buildLayout(chunk, paint, width, lineMult)
+                lastLine = lastFittingLine(layout, height)
+                val fitsWholeWindow = lastLine == layout.lineCount - 1
+                if (fitsWholeWindow && consumed + window < text.length) {
+                    window = minOf(text.length - consumed, window * 2)
+                    continue
+                }
+                break
+            }
             var end = layout.getLineEnd(lastLine)
-            if (end <= 0) end = minOf(windowLength, 1)
+            if (end <= 0) end = 1
+            end = end.coerceAtMost(text.length - consumed)
             ranges.add(consumed to consumed + end)
             consumed += end
         }

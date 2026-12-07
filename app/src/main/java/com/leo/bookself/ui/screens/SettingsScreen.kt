@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Remove
+import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -123,6 +124,9 @@ fun SettingsScreen(
     var usage by remember { mutableStateOf<BookCache.Usage?>(null) }
     var showClearConfirm by remember { mutableStateOf(false) }
     var cacheMenuExpanded by remember { mutableStateOf(false) }
+    var isTesting by remember { mutableStateOf(false) }
+    var testStatus by remember { mutableStateOf<String?>(null) }
+    var testFailed by remember { mutableStateOf(false) }
 
     fun applySettings(next: ServerSettings) {
         settings = next
@@ -311,6 +315,59 @@ fun SettingsScreen(
                     modifier = Modifier.padding(top = 6.dp),
                     color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f),
                 )
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(enabled = settings.isConfigured && !isTesting) {
+                            isTesting = true
+                            testStatus = null
+                            testFailed = false
+                            scope.launch {
+                                val result = runCatching {
+                                    library.smb.list(settings, password, settings.normalizedFolderPath())
+                                }
+                                testFailed = result.isFailure
+                                testStatus = result.fold(
+                                    onSuccess = { "连接成功，共 ${it.size} 个文件/文件夹。" },
+                                    onFailure = { "连接失败：${it.message ?: it.javaClass.simpleName}" },
+                                )
+                                isTesting = false
+                            }
+                        }
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (isTesting) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = BooksTheme.accent,
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Filled.Wifi,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    Text(
+                        text = if (isTesting) "正在连接…" else "测试连接",
+                        fontSize = 16.sp,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                testStatus?.let { status ->
+                    Text(
+                        text = status,
+                        fontSize = 13.sp,
+                        color = if (testFailed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                    )
+                }
 
                 Row(
                     modifier = Modifier

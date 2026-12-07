@@ -386,10 +386,21 @@ fun ReaderScreen(
                     )
                 }
 
+                if (pages.isEmpty() && unavailable == null) {
+                    Column(
+                        modifier = Modifier.fillMaxSize(),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                    ) {
+                        androidx.compose.material3.CircularProgressIndicator(color = textColor.copy(alpha = 0.6f))
+                        Spacer(Modifier.height(14.dp))
+                        Text("正在排版…", fontSize = 15.sp, color = textColor.copy(alpha = 0.6f))
+                    }
+                }
+
                 if (page != null) {
                     Text(
-                        text = "${page.chapterTitle} · ${page.pageInChapter + 1}/${page.pagesInChapter}",
-                        fontSize = 13.sp,
+                        text = "${page.chapterTitle} · ${page.pageInChapter + 1}/${page.pagesInChapter}",                        fontSize = 13.sp,
                         color = textColor.copy(alpha = 0.55f),
                         maxLines = 1,
                         modifier = Modifier
@@ -720,13 +731,19 @@ private fun PageText(
     AndroidView(
         modifier = Modifier
             .fillMaxSize()
-            .padding(start = with(density) { horizontalPadPx.toDp() }, end = with(density) { horizontalPadPx.toDp() }, top = with(density) { topPadPx.toDp() }, bottom = with(density) { bottomPadPx.toDp() }),
+            .padding(top = with(density) { topPadPx.toDp() }, bottom = with(density) { bottomPadPx.toDp() }),
         factory = { ctx -> TextView(ctx).apply { setTextIsSelectable(true) } },
         update = { view ->
+            view.setPadding(horizontalPadPx.toInt(), 0, horizontalPadPx.toInt(), 0)
             view.setTextColor(color.toArgb())
             view.setTextSize(TypedValue.COMPLEX_UNIT_SP, fontSize)
             view.setLineSpacing(0f, lineMultiplier)
             view.letterSpacing = charSpacing / fontSize
+            // Must match BookPaginator's StaticLayout exactly, or the last line
+            // gets clipped: no extra font padding, same break strategy.
+            view.includeFontPadding = false
+            view.breakStrategy = android.text.Layout.BREAK_STRATEGY_HIGH_QUALITY
+            view.hyphenationFrequency = android.text.Layout.HYPHENATION_FREQUENCY_NONE
             view.typeface = Typeface.create(
                 BookPaginator.typefaceFor(fontFamily),
                 if (bold) Typeface.BOLD else Typeface.NORMAL,

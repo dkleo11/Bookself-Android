@@ -32,9 +32,12 @@ class LocalRecordStore(context: Context) {
 
     fun saveRecord(record: BookRecord) {
         runCatching {
-            val file = fileFor(record.bookKey)
+            val cleaned = cleanRecord(record).copy(
+                deviceName = record.deviceName.ifBlank { android.os.Build.MODEL ?: "Android" }
+            )
+            val file = fileFor(cleaned.bookKey)
             val temp = File(dir, file.name + ".tmp")
-            temp.writeText(json.encodeToString(cleanRecord(record)))
+            temp.writeText(json.encodeToString(cleaned))
             if (file.exists() && !file.delete()) throw java.io.IOException("无法替换旧记录")
             if (!temp.renameTo(file)) throw java.io.IOException("无法写入记录")
         }.onFailure {

@@ -44,12 +44,14 @@ enum class BookSortOrder(val key: String, val label: String) {
     ADDED("added", "添加日期"),
 }
 
-/** 藏书分组的真实口径：想读 = 读过一点但未读完；图书/PDF 按格式。 */
+/** 藏书分组的真实口径（对齐 iOS）：想读=一本没开始；阅读中=读过但没读完。 */
 enum class LibraryFilter(val label: String) {
     ALL("全部"),
-    READING("想读"),
+    UNREAD("想读"),
+    READING("阅读中"),
     FINISHED("已读完"),
-    EPUB("图书"),
+    LOCAL("本机"),
+    SERVER("服务器"),
     PDF("PDF"),
 }
 
@@ -92,6 +94,7 @@ class LibraryRepository(val context: Context) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val refreshMutex = Mutex()
+    private val recordSaveMutex = Mutex()
 
     private val _state = MutableStateFlow(LibraryUiState())
     val state: StateFlow<LibraryUiState> = _state.asStateFlow()
@@ -125,6 +128,15 @@ class LibraryRepository(val context: Context) {
         }
 
         var shelf = books
+        // Migrate pre-normalization server paths: `/书.epub` vs `书.epub`
+        // produced different cross-device bookKeys.
+        shelf = shelf.map { book ->
+            val path = book.remotePath
+            if (book.originResolved == BookOrigin.server && path != null && !path.startsWith("/")) {
+                val normalized = SmbClient.normalizePath(path)
+                book.copy(remotePath = normalized, id = Book.stableRemoteID(normalized))
+            } else book
+        }
         if (shelf.isEmpty() && !prefs.getBoolean(KEY_SAMPLES_SEEDED, false)) {
             shelf = SampleBooks
             prefs.edit().putBoolean(KEY_SAMPLES_SEEDED, true).apply()
@@ -137,8 +149,20 @@ class LibraryRepository(val context: Context) {
         try {
             val temp = File(context.filesDir, "library.json.tmp")
             temp.writeText(json.encodeToString(listSerializer, _state.value.books))
-            if (libraryFile.exists() && !libraryFile.delete()) Log.e("Bookself", "旧 library.json 无法删除")
-            if (!temp.renameTo(libraryFile)) Log.e("Bookself", "library.json 写入失败")
+            val target = libraryFile.toPath()
+            runCatching {
+                java.nio.file.Files.move(
+                    temp.toPath(), target,
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                )
+            }.onFailure {
+                // ATOMIC_MOVE 不被文件系统支持时退回普通替换，绝不先删目标。
+                java.nio.file.Files.move(
+                    temp.toPath(), target,
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                )
+            }
         } catch (e: Exception) {
             Log.e("Bookself", "library.json 写入失败", e)
         }
@@ -169,7 +193,7 @@ class LibraryRepository(val context: Context) {
         val textComparator = Comparator<String> { a, b -> collator.compare(a, b) }
         return when (order) {
             BookSortOrder.RECENT -> books.sortedWith(
-                compareByDescending<Book> { it.lastOpened ?: it.dateAdded }.thenBy { it.id }
+                compareByDescending<Book> { it.lastOpened ?: Double.NEGATIVE_INFINITY }.thenBy { it.id }
             )
             BookSortOrder.TITLE -> books.sortedWith(
                 compareBy<Book, String>(textComparator) { it.title }.thenBy { it.id }
@@ -198,9 +222,11 @@ class LibraryRepository(val context: Context) {
     fun filtered(books: List<Book> = _state.value.books, filter: LibraryFilter = _state.value.filter): List<Book> =
         when (filter) {
             LibraryFilter.ALL -> books
+            LibraryFilter.UNREAD -> books.filter { !it.isFinished && it.progress <= 0.0 }
             LibraryFilter.READING -> books.filter { !it.isFinished && it.progress > 0.0 }
             LibraryFilter.FINISHED -> books.filter { it.isFinished }
-            LibraryFilter.EPUB -> books.filter { it.format == BookFormat.epub }
+            LibraryFilter.LOCAL -> books.filter { it.originResolved == BookOrigin.local }
+            LibraryFilter.SERVER -> books.filter { it.originResolved == BookOrigin.server }
             LibraryFilter.PDF -> books.filter { it.format == BookFormat.pdf }
         }
 
@@ -211,11 +237,13 @@ class LibraryRepository(val context: Context) {
     fun update(book: Book) {
         val current = _state.value.books
         val index = current.indexOfFirst { it.id == book.id }
-        val next = if (index >= 0) {
-            current.toMutableList().also { it[index] = book }
-        } else {
-            current + book
+        if (index < 0) {
+            // A book removed by a server refresh must not be resurrected by
+            // markOpened/toggleFinished from a stale detail page (iOS parity).
+            android.util.Log.w("Bookself", "忽略对已不在书库中的书的更新：${book.title}")
+            return
         }
+        val next = current.toMutableList().also { it[index] = book }
         _state.value = _state.value.copy(books = sorted(next))
         save()
     }
@@ -241,7 +269,7 @@ class LibraryRepository(val context: Context) {
             existing.copy(
                 isFinished = true,
                 progressBeforeFinish = existing.progress,
-                progress = max(existing.progress, 0.0),
+                progress = 1.0,
             )
         }
         update(updated)
@@ -308,7 +336,7 @@ class LibraryRepository(val context: Context) {
                 Book(
                     id = id,
                     title = old?.title ?: entry.name.substringBeforeLast('.'),
-                    author = old?.author ?: "",
+                    author = old?.author ?: "家庭服务器",
                     format = if (entry.fileExtension == "pdf") BookFormat.pdf else BookFormat.epub,
                     fileName = old?.fileName,
                     remotePath = entry.path,
@@ -354,7 +382,9 @@ class LibraryRepository(val context: Context) {
             )
             val file = library.download(entry, cache)
             parser.invalidate(book)
-            val cover = CoverStore.makeCover(context, book, parser)
+            val cover = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                CoverStore.makeCover(context, book, parser)
+            }
             update(book.copy(coverName = cover ?: book.coverName))
             Result.success(file)
         } catch (e: Exception) {
@@ -382,6 +412,31 @@ class LibraryRepository(val context: Context) {
     suspend fun loadRecord(book: Book): BookRecord? = records.load(book).record
 
     suspend fun saveRecord(book: Book, record: BookRecord): Boolean = records.save(book, record)
+
+    /**
+     * Fire-and-forget save on the repository's long-lived scope. The reader's
+     * composition scope dies with `onDispose`, so using it there silently drops
+     * server progress; this one survives (P0 parity bug).
+     */
+    fun saveRecordAsync(book: Book, record: BookRecord) {
+        scope.launch {
+            recordSaveMutex.withLock {
+                val ok = runCatching { records.save(book, record) }.getOrDefault(false)
+                if (!ok && records.isServerBook(book)) {
+                    prefs.edit()
+                        .putBoolean("bookself.reader.syncFailed.${book.id}", true)
+                        .apply()
+                }
+            }
+        }
+    }
+
+    fun consumeSyncFailedFlag(bookId: String): Boolean {
+        val key = "bookself.reader.syncFailed.$bookId"
+        val failed = prefs.getBoolean(key, false)
+        if (failed) prefs.edit().putBoolean(key, false).apply()
+        return failed
+    }
 
     companion object {
         private const val KEY_SAMPLES_SEEDED = "bookself.samplesSeeded"

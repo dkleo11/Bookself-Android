@@ -134,7 +134,7 @@ fun SettingsScreen(
     }
 
     fun changeGoal(delta: Int) {
-        val next = (goalMinutes + delta).coerceIn(5, 240)
+        val next = (goalMinutes + delta).coerceIn(5, 180)
         if (next != goalMinutes) {
             goalMinutes = next
             readingPlan.dailyGoalMinutes = next
@@ -498,7 +498,7 @@ fun SettingsScreen(
                     StepButton(
                         icon = Icons.Filled.Add,
                         contentDescription = "增加阅读目标",
-                        enabled = goalMinutes < 240,
+                        enabled = goalMinutes < 180,
                         onClick = { changeGoal(5) },
                     )
                 }

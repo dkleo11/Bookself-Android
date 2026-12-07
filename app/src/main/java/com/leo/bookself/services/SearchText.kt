@@ -15,6 +15,6 @@ object SearchText {
         }
         text = Normalizer.normalize(text, Normalizer.Form.NFD)
             .replace(Regex("\\p{M}+"), "")
-        return text.trim()
+        return text.replace(" ", "").replace("\u3000", "").trim()
     }
 }

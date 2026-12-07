@@ -187,6 +187,7 @@ fun ReaderScreen(
     var pageIndex by remember { mutableStateOf(0) }
     var record by remember { mutableStateOf<BookRecord?>(null) }
     var preparing by remember { mutableStateOf(true) }
+    var fallbackNotified by remember { mutableStateOf(false) }
     var unavailable by remember { mutableStateOf<String?>(null) }
     var chromeVisible by remember { mutableStateOf(true) }
     var showSettings by remember { mutableStateOf(false) }
@@ -194,6 +195,7 @@ fun ReaderScreen(
     var showMenu by remember { mutableStateOf(false) }
     var showContents by remember { mutableStateOf(false) }
     var showSearch by remember { mutableStateOf(false) }
+    var searchDraft by remember { mutableStateOf("") }
     var colorDialog by remember { mutableStateOf<Triple<Int, Int, String>?>(null) }
     var noteDialog by remember { mutableStateOf<Triple<Int, Int, String>?>(null) }
     var noteDraft by remember { mutableStateOf("") }
@@ -222,19 +224,28 @@ fun ReaderScreen(
             updatedAt = iso8601Now(),
         )
         record = updated
+        // Local books persist every page (offline-safe); server books flush on
+        // exit/background to avoid one SMB round-trip per page (iOS parity).
         if (!serverBook) {
-            scope.launch { recordMutex.withLock { repo.saveRecord(book, record ?: updated) } }
+            repo.saveRecordAsync(book, updated)
         }
     }
 
     fun persistRecordNow() {
-        val snapshot = record ?: return
-        scope.launch { recordMutex.withLock { repo.saveRecord(book, snapshot) } }
+        record?.let { repo.saveRecordAsync(book, it) }
     }
 
     // Load record then parse/paginate content.
     LaunchedEffect(book.id) {
-        val loaded = repo.loadRecord(book)
+        if (repo.consumeSyncFailedFlag(book.id)) {
+            showToast("上次的阅读进度未能同步到服务器，已保存在本机")
+        }
+        val loadResult = repo.records.load(book)
+        if (loadResult.usedLocalFallback && serverBook && !fallbackNotified) {
+            fallbackNotified = true
+            showToast("服务器未配置，阅读记录暂存在本机")
+        }
+        val loaded = loadResult.record
         record = loaded ?: BookRecord(
             bookKey = if (serverBook) SidecarStore.bookKeyForRelativePath(book.remotePath.orEmpty()) else book.id,
             relativePath = book.remotePath.orEmpty(),
@@ -269,8 +280,8 @@ fun ReaderScreen(
     DisposableEffect(Unit) {
         readingStartedAt = System.currentTimeMillis()
         onDispose {
-            val minutes = ((System.currentTimeMillis() - readingStartedAt) / 60000.0).toInt()
-            if (minutes > 0) repo.readingPlan.addMinutes(minutes)
+            val seconds = (System.currentTimeMillis() - readingStartedAt) / 1000
+            if (seconds > 0) repo.readingPlan.addSeconds(seconds)
             persistRecordNow()
             activity?.window?.attributes?.screenBrightness = originalBrightness
             activity?.window?.attributes = activity?.window?.attributes
@@ -307,8 +318,8 @@ fun ReaderScreen(
         } else {
             BoxWithConstraints(Modifier.fillMaxSize()) {
                 val horizontalPad = with(density) { (48.dp * (1f + pageMargin)).toPx() }
-                val topPad = with(density) { 84.dp.toPx() }
-                val bottomPad = with(density) { 112.dp.toPx() }
+                val topPad = with(density) { 52.dp.toPx() }
+                val bottomPad = with(density) { 64.dp.toPx() }
                 val textWidthPx = (constraints.maxWidth - horizontalPad * 2).toInt().coerceAtLeast(1)
                 val textHeightPx = (constraints.maxHeight - topPad - bottomPad).toInt().coerceAtLeast(1)
                 val fontPx = with(density) { fontSize.sp.toPx() }
@@ -326,8 +337,10 @@ fun ReaderScreen(
                             if (isBold) Typeface.BOLD else Typeface.NORMAL,
                         )
                     }
+                    // iOS reserves one extra line height in the pagination height.
+                    val paginateHeight = (textHeightPx - fontPx * lineMultiplier).toInt().coerceAtLeast(1)
                     val result = withContext(Dispatchers.Default) {
-                        BookPaginator.paginate(source, textWidthPx, textHeightPx, paint, lineMultiplier)
+                        BookPaginator.paginate(source, textWidthPx, paginateHeight, paint, lineMultiplier)
                     }
                     if (result.pages.isNotEmpty()) {
                         val old = pages
@@ -383,6 +396,14 @@ fun ReaderScreen(
                             noteDraft = record?.notes?.firstOrNull { it.locator == locator }?.text.orEmpty()
                             noteDialog = Triple(start, end, quote)
                         },
+                        onRemoveHighlights = { updated ->
+                            record = updated
+                            persistRecordNow()
+                        },
+                        onSearchInBook = { text ->
+                            searchDraft = text
+                            showSearch = true
+                        },
                     )
                 }
 
@@ -398,14 +419,25 @@ fun ReaderScreen(
                     }
                 }
 
-                if (page != null) {
+                if (page != null && chromeVisible) {
                     Text(
                         text = "${page.chapterTitle} · ${page.pageInChapter + 1}/${page.pagesInChapter}",                        fontSize = 13.sp,
                         color = textColor.copy(alpha = 0.55f),
                         maxLines = 1,
                         modifier = Modifier
                             .align(Alignment.TopCenter)
-                            .padding(top = 46.dp),
+                            .padding(top = 22.dp),
+                    )
+                }
+
+                if (!chromeVisible && pages.isNotEmpty()) {
+                    Text(
+                        text = "${pageIndex + 1} / ${pages.size}",
+                        fontSize = 12.sp,
+                        color = textColor.copy(alpha = 0.55f),
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 14.dp),
                     )
                 }
 
@@ -500,6 +532,7 @@ fun ReaderScreen(
                 fontSize = fontSize,
                 dark = dark,
                 pageTurn = pageTurn,
+                appearance = readerAppearance,
                 brightness = activity?.window?.attributes?.screenBrightness ?: -1f,
                 onTheme = { themeRaw = it; prefs.edit().putString("bookself.reader.theme", it).apply() },
                 onFontSize = { fontSize = it; prefs.edit().putFloat("bookself.reader.fontSize", it).apply() },
@@ -511,6 +544,10 @@ fun ReaderScreen(
                     }
                 },
                 onPageTurn = { pageTurn = it; prefs.edit().putString("bookself.reader.pageTurn", it).apply() },
+                onAppearance = {
+                    readerAppearance = it
+                    prefs.edit().putString("bookself.reader.appearance", it).apply()
+                },
                 onCustomize = { showSettings = false; showCustomTheme = true },
                 onClose = { showSettings = false },
             )
@@ -580,7 +617,7 @@ fun ReaderScreen(
     }
 
     if (showSearch) {
-        var query by remember { mutableStateOf("") }
+        var query by remember { mutableStateOf(searchDraft) }
         AlertDialog(
             onDismissRequest = { showSearch = false },
             title = { Text("搜索书籍", fontWeight = FontWeight.Bold) },
@@ -633,6 +670,7 @@ fun ReaderScreen(
                                     }
                                     record = current.copy(highlights = highlights, updatedAt = iso8601Now())
                                     persistRecordNow()
+                                    colorDialog = null
                                 },
                         )
                     }
@@ -719,6 +757,8 @@ private fun PageText(
     onTapCenter: () -> Unit,
     onHighlight: (Int, Int, String) -> Unit,
     onNote: (Int, Int, String) -> Unit,
+    onRemoveHighlights: (BookRecord) -> Unit,
+    onSearchInBook: (String) -> Unit,
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
@@ -796,9 +836,20 @@ private fun PageText(
                     menu?.clear()
                     menu?.add(0, 1, 1, "重点标示")
                     menu?.add(0, 2, 2, "加入笔记")
-                    menu?.add(0, 3, 3, "复制")
-                    menu?.add(0, 4, 4, "搜索")
-                    menu?.add(0, 5, 5, "共享…")
+                    val start = minOf(view.selectionStart, view.selectionEnd).coerceAtLeast(0)
+                    val end = maxOf(view.selectionStart, view.selectionEnd).coerceAtLeast(0)
+                    val overlapping = record?.highlights?.any { highlight ->
+                        val parts = highlight.locator.split(":")
+                        if (parts.size < 4 || parts[0] != "page") return@any false
+                        if ((parts[1].toIntOrNull() ?: -1) != pageIndex) return@any false
+                        val hs = parts[2].toIntOrNull() ?: return@any false
+                        val he = hs + (parts[3].toIntOrNull() ?: 0)
+                        hs < end && he > start
+                    } == true
+                    if (overlapping) menu?.add(0, 6, 3, "移除重点标示")
+                    menu?.add(0, 3, 4, "复制")
+                    menu?.add(0, 4, 5, "搜索")
+                    menu?.add(0, 5, 6, "共享…")
                     return true
                 }
 
@@ -811,14 +862,32 @@ private fun PageText(
                     when (item?.itemId) {
                         1 -> onHighlight(start, end, quote)
                         2 -> onNote(start, end, quote)
+                        6 -> {
+                            val current = record ?: return false
+                            val locatorsToRemove = current.highlights.filter { highlight ->
+                                val parts = highlight.locator.split(":")
+                                if (parts.size < 4 || parts[0] != "page") return@filter false
+                                if ((parts[1].toIntOrNull() ?: -1) != pageIndex) return@filter false
+                                val hs = parts[2].toIntOrNull() ?: return@filter false
+                                val he = hs + (parts[3].toIntOrNull() ?: 0)
+                                hs < end && he > start
+                            }.map { it.locator }.toSet()
+                            if (locatorsToRemove.isNotEmpty()) {
+                                val next = current.copy(
+                                    highlights = current.highlights.filterNot { it.locator in locatorsToRemove },
+                                    updatedAt = iso8601Now(),
+                                )
+                                onRemoveHighlights(next)
+                            }
+                            mode?.finish()
+                        }
                         3 -> {
                             val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                             clipboard.setPrimaryClip(ClipData.newPlainText("Bookself", quote))
                             mode?.finish()
                         }
                         4 -> {
-                            val intent = Intent(Intent.ACTION_SEARCH).putExtra(android.app.SearchManager.QUERY, quote.take(60))
-                            runCatching { context.startActivity(intent) }
+                            onSearchInBook(quote.take(60))
                             mode?.finish()
                         }
                         5 -> {
@@ -891,11 +960,13 @@ private fun ReaderSettingsSheet(
     fontSize: Float,
     dark: Boolean,
     pageTurn: String,
+    appearance: String,
     brightness: Float,
     onTheme: (String) -> Unit,
     onFontSize: (Float) -> Unit,
     onBrightness: (Float) -> Unit,
     onPageTurn: (String) -> Unit,
+    onAppearance: (String) -> Unit,
     onCustomize: () -> Unit,
     onClose: () -> Unit,
 ) {
@@ -913,6 +984,16 @@ private fun ReaderSettingsSheet(
             onValueChange = onBrightness,
             valueRange = 0.05f..1f,
         )
+        Text("深浅", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf("system" to "跟随系统", "light" to "浅色", "dark" to "深色").forEach { (key, label) ->
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (appearance == key) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                    modifier = Modifier.clickable { onAppearance(key) },
+                ) { Text(label, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) }
+            }
+        }
         Text("翻页方式", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             listOf("slide" to "卡片滑动（轻扫）", "fade" to "快速淡化（渐变）").forEach { (key, label) ->

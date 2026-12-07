@@ -3,6 +3,7 @@ package com.leo.bookself.ui.components
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -59,11 +60,14 @@ fun BookCover(book: Book, modifier: Modifier = Modifier) {
 @Composable
 fun GeneratedCover(title: String, author: String, modifier: Modifier = Modifier) {
     val (start, end) = BooksTheme.palette(title)
-    Box(
+    BoxWithConstraints(
         modifier = modifier
             .clip(RoundedCornerShape(BooksTheme.coverCornerRadius))
             .background(Brush.linearGradient(listOf(start, end))),
     ) {
+        val widthDp = maxWidth.value.takeIf { it.isFinite() && it > 1f } ?: 100f
+        val titleSize = (widthDp * 0.115f).coerceAtLeast(11f)
+        val authorSize = (widthDp * 0.072f).coerceAtLeast(8f)
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -74,8 +78,8 @@ fun GeneratedCover(title: String, author: String, modifier: Modifier = Modifier)
             Text(
                 text = title,
                 color = Color.White,
-                fontSize = 15.sp,
-                lineHeight = 19.sp,
+                fontSize = titleSize.sp,
+                lineHeight = (titleSize * 1.3f).sp,
                 fontWeight = FontWeight.SemiBold,
                 textAlign = TextAlign.Center,
                 maxLines = 5,
@@ -92,7 +96,7 @@ fun GeneratedCover(title: String, author: String, modifier: Modifier = Modifier)
             Text(
                 text = author,
                 color = Color.White.copy(alpha = 0.85f),
-                fontSize = 10.sp,
+                fontSize = authorSize.sp,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
                 textAlign = TextAlign.Center,

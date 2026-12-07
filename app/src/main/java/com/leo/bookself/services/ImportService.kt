@@ -19,7 +19,7 @@ class ImportService(
 
     private val booksDir = File(context.filesDir, "Books").apply { mkdirs() }
 
-    suspend fun importUris(uris: List<Uri>): ImportResult {
+    suspend fun importUris(uris: List<Uri>): ImportResult = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
         val imported = ArrayList<Book>()
         val failures = ArrayList<String>()
         for (uri in uris) {
@@ -30,7 +30,7 @@ class ImportService(
                 failures.add("「$name」导入失败：${e.message ?: e.javaClass.simpleName}")
             }
         }
-        return ImportResult(imported, failures)
+        ImportResult(imported, failures)
     }
 
     private fun importOne(uri: Uri): Book {

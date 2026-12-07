@@ -4,6 +4,7 @@
 - 事实源：`/Users/leo/Desktop/Bookself`（SwiftUI，iOS 17+）
 - 移植端：`/Users/leo/Desktop/Bookself-Android`（Kotlin + Compose + M3）
 - 方法：只读源码逐文件对照（Home / Library / Search / Detail / Settings / FolderBrowser / Reader / LibraryStore / SidecarStore / BookPaginator / ImportService / Tokens），未修改任何源码，未运行 Gradle / adb / 模拟器。
+- 行号说明：以下 `文件:行` 以审计时的文件快照为准；如果两端源码在本轮之后被继续修改，行号可能漂移几行，按函数/常量名定位即可。
 - 允许差异：不做液态玻璃；Android 用 Material 3；SF Symbol → Material Icons。其余功能、口径、文案应一致。
 - 严重度：**P0** 数据错误 / 打不开书 / 崩溃；**P1** 用户会用到但缺失或明显错误；**P2** 视觉 / 文案 / 次要行为偏差；**P3** 可忽略的差异。
 
@@ -12,7 +13,7 @@
 | 级别 | 条数 |
 |---|---|
 | P0 | 2 |
-| P1 | 13 |
+| P1 | 14 |
 | P2 | 28 |
 | P3 | 20 |
 
@@ -136,7 +137,7 @@
 
 ## P1-11 分页版心与 iOS 不同（页码、进度、高亮跨端错位）
 
-1. **iOS**：版心上下留白固定 `readerTopInset = 52`、`readerBottomInset = 64`（`ReaderView.swift:83-84`）；分页高度额外让出一整行 `size.height - 52 - 64 - style.lineHeight`（`ReaderView.swift:564-566`），正文显示高度为 `proxy.height - 52 - 64`（`1024-1030`）。
+1. **iOS**：版心上下留白固定 `readerTopInset = 52`、`readerBottomInset = 64`（`ReaderView.swift:83-84`）；分页高度额外让出一整行 `size.height - 52 - 64 - style.lineHeight`（`ReaderView.swift:562`），正文显示高度为 `proxy.height - 52 - 64`（`1024`、`1029`）。
 2. **Android**：`topPad = 84.dp`、`bottomPad = 112.dp`，分页高度 `maxHeight - 84 - 112`，不减行高（`ui/screens/ReaderScreen.kt:313-317`）；`PageText` 用同样的 84/112 内边距（`740-746`）。
 3. **后果**：同一本书两端每页行数 / 断页位置不同 → 页数不同 → `progress = (page+1)/pages.size` 不同；`locator = page:<0基页号>:<start>:<length>` 的页码指向不同文本，**跨端书签 / 高亮落在别的段**（而 sidecar 是共享的）。Android 正文起点比 iOS 低 32dp，且末行没有 iOS 那一行余量，存在最后一行贴边 / 被裁的风险。
 4. **修法**：把 Android 的上下留白改成与 iOS 同源的常量（52 / 64 dp，或按状态栏做显式补偿后再对齐），分页高度再减一行 `lineHeight`（`BookPaginator` 的 `paint.fontMetrics` 行高）；`PageText` 的 padding 必须与分页同值。改完在两端各截同一本书同字号的第 1 页核对断行。**具体差几行待实机核对（见“待核”）。**
@@ -154,6 +155,13 @@
 2. **Android**：`save()` 先写 `library.json.tmp`，然后 `if (libraryFile.exists() && !libraryFile.delete())`，再 `temp.renameTo(libraryFile)`（`data/LibraryRepository.kt:136-145`）。删除与重命名之间进程被杀 / 磁盘满 → `library.json` 不存在，`load()` 得到空表且 `samplesSeeded == true`，不会重播种。`LocalRecordStore.saveRecord` 同样 delete→rename（`services/LocalRecordStore.kt:33-43`）。
 3. **后果**：概率低但不可恢复：整库书目消失（正文文件还在，但书不在书架，阅读记录 key 也找不到入口）。Android 解析失败分支有归档（`110-125`），但“写坏”不会被归档。
 4. **修法**：改用 `File.renameTo` 前不删除目标（Java 在同目录 `renameTo` 会覆盖，但不可靠）——推荐 `java.nio.file.Files.move(tmp, target, REPLACE_EXISTING, ATOMIC_MOVE)`，或写 `library.json.new` 再用 `Files.move`；记录文件同理。启动时若 `library.json` 缺失而 `library.json.tmp` 存在，尝试恢复。
+
+## P1-14 导入 / 下载后的解析与封面提取跑在主线程，大文件会 ANR
+
+1. **iOS**：导入的元数据解析放在 `Task.detached(priority: .userInitiated)`（`ImportService.swift:165-174`），封面提取也是 `await`（`LibraryStore.swift:263-273`、`BookDetailView.swift:335-337`）。
+2. **Android**：`LibraryScreen` 用 `rememberCoroutineScope()`（主线程）调用 `library.importer.importUris(uris)`（`LibraryScreen.kt:114-128`）；`ImportService.importOne` 里文件拷贝、`parser.metadata(destination, format)`（EPUB/PDF 解析）与 `CoverStore.makeCover(...)` 全是同步阻塞调用，没有 `withContext(Dispatchers.IO)`（`services/ImportService.kt:36-71`）。`DetailScreen` 的下载完成后也在 `rememberCoroutineScope()` 里同步调用 `library.downloadBook` → `CoverStore.makeCover`（`DetailScreen.kt:157-161`、`LibraryRepository.kt:355-358`）。
+3. **用户可见后果**：导入一本几十 MB 的 PDF / 带大量图片的 EPUB 时界面卡死数秒，系统可能弹「应用无响应」；下载大书后封面提取同样卡住。
+4. **修法**：`ImportService.importUris` 整体 `withContext(Dispatchers.IO)`；`importOne` 内的 `metadata` / `makeCover` 保持在该 IO 上下文；`downloadBook` 内的 `CoverStore.makeCover` 也 `withContext(Dispatchers.IO)`。UI 只接收进度与结果。
 
 ---
 
@@ -247,14 +255,16 @@
 
 # P3 — 可忽略差异（记录备查）
 
+> P3 只记录差异与文件定位，不建议本轮投入；若用户要求“像素级完全一致”再逐条处理。每条的“后果”就是观感/文案差异，“修法”即按 iOS 侧参数对齐。
+
 1. **首页卡片 ellipsis 可点**：iOS 是装饰性 `Image(systemName: "ellipsis")`（`HomeView.swift:180-184`），Android 是真实菜单（`HomeScreen.kt:314-323`）。按“无死按钮”原则可保留，但视觉上 iOS 不可点。
 2. **首页空态上边距** 40dp vs iOS 72pt（`HomeScreen.kt:156` / `HomeView.swift:30`）。
 3. **设置字段文案**「共享名」vs iOS「共享」（`SettingsScreen.kt:285` / `SettingsView.swift:118`）。
 4. **设置刷新行有 chevron**，iOS 无（`SettingsScreen.kt:384-391` / `SettingsView.swift:210-223`）。
 5. **设置页 800ms 轮询** `settingsStore.settings`（`SettingsScreen.kt:156-167`），iOS 是 `@ObservedObject`。
 6. **藏书行图标** iOS `arrow.right.circle / checkmark.circle / book / doc.text`，Android `BookmarkBorder / CheckCircle / Book / PictureAsPdf`（`LibraryView.swift:515-526` / `LibraryScreen.kt:587-610`）。
-7. **翻页动画** iOS 是卡片滑动（圆角、投影、令牌收尾，`ReaderView.swift:896-960`），Android 是整页 `slideInHorizontally + fadeIn`（`ReaderScreen.kt:356-369`）。
-8. **阅读器菜单** iOS 有「逐行导读」「共享」（共享提示先选文字），Android 是「目录 / 搜索书籍 / 主题与设定 / 共享（整页文字）」（`ReaderView.swift:1620-1680` / `ReaderScreen.kt:454-467`）。
+7. **翻页动画 / 手势**：iOS 是卡片滑动（圆角、投影、令牌收尾，`ReaderView.swift:896-960`），提交阈值 1/4 屏宽（`ReaderView.swift:1275-1284`）；Android 是整页 `slideInHorizontally + fadeIn`（`ReaderScreen.kt:356-369`），横向 60dp 即翻页（`ReaderScreen.kt:783-786`）。手感明显不同。
+8. **阅读器菜单** iOS 是 250×250 右下浮层，含「逐行导读」「共享」（共享提示先选文字）；Android 是从按钮弹出的 `DropdownMenu`，含「目录 / 搜索书籍 / 主题与设定 / 共享（整页文字）」（`ReaderView.swift:1620-1680` / `ReaderScreen.kt:454-467`）。
 9. **阅读器目录 / 搜索用 AlertDialog**、搜索结果无上下文片段高亮（`ReaderScreen.kt:566-622`）。
 10. **阅读器圆钮 48dp vs iOS 44pt**、进度条 bottom 14 vs 8（`ReaderScreen.kt:699-707`、`470-475` / `ReaderView.swift:1194-1204`、`226-244`）。
 11. **选区菜单缺「翻译」**（iOS 有，`SelectableReaderText.swift:291-293`）；其余五项一致。

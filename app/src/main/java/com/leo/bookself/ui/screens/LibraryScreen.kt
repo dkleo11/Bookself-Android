@@ -41,6 +41,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -191,6 +192,28 @@ fun LibraryScreen(
                                             )
                                         },
                                     )
+                                    DropdownMenuItem(
+                                        text = { Text("从服务器刷新书库", fontSize = 15.sp) },
+                                        enabled = library.settingsStore.settings.isConfigured &&
+                                            uiState.remote !is RemoteState.Loading,
+                                        onClick = {
+                                            showImportMenu = false
+                                            scope.launch { library.refreshRemoteLibrary() }
+                                        },
+                                    )
+                                    if (!library.settingsStore.settings.isConfigured) {
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    "先在「设置」里配置服务器",
+                                                    fontSize = 12.sp,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            },
+                                            enabled = false,
+                                            onClick = {},
+                                        )
+                                    }
                                 }
                             }
                             SortViewMenu(
@@ -206,7 +229,25 @@ fun LibraryScreen(
                             )
                         },
                     )
-                    if (uiState.filter != LibraryFilter.ALL) {
+                    Spacer(Modifier.height(12.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        listOf(
+                            LibraryFilter.ALL,
+                            LibraryFilter.LOCAL,
+                            LibraryFilter.SERVER,
+                            LibraryFilter.PDF,
+                        ).forEach { filter ->
+                            FilterChip(
+                                selected = uiState.filter == filter,
+                                onClick = { library.setFilter(filter) },
+                                label = { Text(filter.label, fontSize = 13.sp) },
+                            )
+                        }
+                    }
+                    if (uiState.filter in listOf(LibraryFilter.UNREAD, LibraryFilter.READING, LibraryFilter.FINISHED)) {
                         Spacer(Modifier.height(16.dp))
                         ActiveFilterChip(
                             label = uiState.filter.label,
@@ -277,9 +318,9 @@ fun LibraryScreen(
                 containerColor = MaterialTheme.colorScheme.background,
             ) {
                 CollectionsSheet(
-                    readingCount = visibleCount(library, uiState.books, LibraryFilter.READING),
+                    readingCount = visibleCount(library, uiState.books, LibraryFilter.UNREAD),
                     finishedCount = visibleCount(library, uiState.books, LibraryFilter.FINISHED),
-                    bookCount = visibleCount(library, uiState.books, LibraryFilter.EPUB),
+                    bookCount = uiState.books.size,
                     pdfCount = visibleCount(library, uiState.books, LibraryFilter.PDF),
                     onSelect = { filter ->
                         library.setFilter(filter)
@@ -588,7 +629,7 @@ private fun CollectionsSheet(
             icon = Icons.Filled.BookmarkBorder,
             title = "想读",
             count = readingCount,
-            onClick = { onSelect(LibraryFilter.READING) },
+            onClick = { onSelect(LibraryFilter.UNREAD) },
         )
         CollectionsRow(
             icon = Icons.Filled.CheckCircle,
@@ -600,7 +641,7 @@ private fun CollectionsSheet(
             icon = Icons.Filled.Book,
             title = "图书",
             count = bookCount,
-            onClick = { onSelect(LibraryFilter.EPUB) },
+            onClick = { onSelect(LibraryFilter.ALL) },
         )
         CollectionsRow(
             icon = Icons.Filled.PictureAsPdf,

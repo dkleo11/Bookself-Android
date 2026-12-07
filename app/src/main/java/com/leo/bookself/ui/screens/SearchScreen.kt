@@ -61,7 +61,7 @@ import com.leo.bookself.ui.components.isWideLayout
 import org.json.JSONArray
 
 private const val RECENTS_KEY = "bookself.search.recents"
-private const val RECENTS_LIMIT = 4
+private const val RECENTS_LIMIT = 6
 
 /**
  * 搜索 — local-only search over the library. 40dp rounded field, 最近搜索

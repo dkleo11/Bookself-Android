@@ -46,6 +46,23 @@ class SmbClient {
 
     private fun smbPath(path: String): String = path.trim('/').replace('/', '\\')
 
+    companion object {
+        /** Mirrors iOS SMBClient.normalizedPath: backslashes → slashes, one
+         *  leading slash, collapse . / .. / duplicates, no trailing slash. */
+        fun normalizePath(raw: String): String {
+            val replaced = raw.trim().replace('\\', '/')
+            val parts = ArrayDeque<String>()
+            for (part in replaced.split('/')) {
+                when (part) {
+                    "", "." -> Unit
+                    ".." -> if (parts.isNotEmpty()) parts.removeLast()
+                    else -> parts.add(part)
+                }
+            }
+            return "/" + parts.joinToString("/")
+        }
+    }
+
     private fun fileAttributesOf(entry: FileIdBothDirectoryInformation): Boolean =
         (entry.fileAttributes and FileAttributes.FILE_ATTRIBUTE_DIRECTORY.value) != 0L
 
@@ -134,7 +151,10 @@ class SmbClient {
             entries
                 .filter { it.fileName != "." && it.fileName != ".." }
                 .map { entry ->
-                    val childPath = if (path == "/" || path.isEmpty()) entry.fileName else path.trimEnd('/') + "/" + entry.fileName
+                    val childPath = normalizePath(
+                        if (path == "/" || path.isEmpty()) entry.fileName
+                        else path.trimEnd('/') + "/" + entry.fileName
+                    )
                     RemoteEntry(
                         name = entry.fileName,
                         path = childPath,

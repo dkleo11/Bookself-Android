@@ -1,0 +1,22 @@
+{
+  "name": "Bookself (Android)",
+  "identifier": "com.leo.bookself.android.source",
+  "subtitle": "Android 版更新源",
+  "description": "Bookself Android 版的软件源，仅供 App 内更新提示使用（不通过 AltStore 分发）。",
+  "apps": [
+    {
+      "name": "Bookself",
+      "androidPackageName": "com.leo.bookself",
+      "platform": "android",
+      "localizedDescription": "Bookself 的 Android 移植：本地书库 + SMB 家庭服务器 + EPUB/PDF 阅读，界面与 iOS 版 1:1 对齐。",
+      "versions": [
+        {
+          "version": "1.0.0",
+          "buildVersion": "1",
+          "date": "2026-12-08",
+          "localizedDescription": "首个正式版：本地书库 + SMB 家庭服务器 + EPUB/PDF 阅读、阅读记录同步、更新提示。"
+        }
+      ]
+    }
+  ]
+}

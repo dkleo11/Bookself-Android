@@ -87,19 +87,3 @@ data class Book(
         }
     }
 }
-
-/** Demo shelf used only on a fresh install, exactly once (iOS parity). */
-val SampleBooks: List<Book> = listOf(
-    Book(title = "中国文化的深层结构", author = "孙隆基", progress = 0.42, lastOpened = RefDate.fromNowMinusSeconds(3600), blurb = "对中国文化结构的一次系统剖析。"),
-    Book(title = "现代性的困惑", author = "李子贤", progress = 0.08, lastOpened = RefDate.fromNowMinusSeconds(86400)),
-    Book(title = "The Nightingale", author = "Kristin Hannah", progress = 0.76, lastOpened = RefDate.fromNowMinusSeconds(7200), blurb = "Two sisters in wartime France.", language = "en"),
-    Book(title = "Atomic Habits", author = "James Clear", progress = 0.31, language = "en"),
-    Book(title = "人类简史", author = "尤瓦尔·赫拉利", progress = 1.0, lastOpened = RefDate.fromNowMinusSeconds(86400 * 12), isFinished = true),
-    Book(title = "围城", author = "钱钟书"),
-    Book(title = "月亮与六便士", author = "毛姆"),
-    Book(title = "万历十五年", author = "黄仁宇", progress = 0.55),
-    Book(title = "Norwegian Wood", author = "Haruki Murakami", language = "en"),
-    Book(title = "Educated", author = "Tara Westover", progress = 0.93, language = "en"),
-    Book(title = "乡土中国", author = "费孝通"),
-    Book(title = "The Design of Everyday Things", author = "Don Norman", language = "en"),
-)

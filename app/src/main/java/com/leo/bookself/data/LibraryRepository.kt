@@ -8,7 +8,6 @@ import com.leo.bookself.model.BookFormat
 import com.leo.bookself.model.BookOrigin
 import com.leo.bookself.model.BookRecord
 import com.leo.bookself.model.ReadingPlan
-import com.leo.bookself.model.SampleBooks
 import com.leo.bookself.model.ServerSettingsStore
 import com.leo.bookself.services.BookCache
 import com.leo.bookself.services.BookFileParser
@@ -155,10 +154,6 @@ class LibraryRepository(val context: Context) {
                 val normalized = SmbClient.normalizePath(path)
                 book.copy(remotePath = normalized, id = Book.stableRemoteID(normalized))
             } else book
-        }
-        if (shelf.isEmpty() && !prefs.getBoolean(KEY_SAMPLES_SEEDED, false)) {
-            shelf = SampleBooks
-            prefs.edit().putBoolean(KEY_SAMPLES_SEEDED, true).apply()
         }
         _state.value = _state.value.copy(books = shelf)
         if (books.isEmpty() && shelf.isNotEmpty()) save()
@@ -395,7 +390,6 @@ class LibraryRepository(val context: Context) {
             prefs.edit()
                 .putString(KEY_LAST_REMOTE_FOLDER, folder)
                 .putString(KEY_LAST_REMOTE_ENDPOINT, settings.serverURLText)
-                .putBoolean(KEY_SAMPLES_SEEDED, true)
                 .apply()
             _state.update { current ->
                 current.copy(
@@ -517,7 +511,6 @@ class LibraryRepository(val context: Context) {
     }
 
     companion object {
-        private const val KEY_SAMPLES_SEEDED = "bookself.samplesSeeded"
         private const val KEY_LAST_REMOTE_FOLDER = "bookself.lastRemoteFolderPath"
         private const val KEY_LAST_REMOTE_ENDPOINT = "bookself.lastRemoteEndpoint"
         private const val KEY_SORT_ORDER = "bookself.sortOrder"

@@ -8,7 +8,7 @@
 - 解析失败必须把坏库改名归档 `library.json.broken-<时间>`，不能静默清空。
 - `refreshRemoteLibrary` 必须**合并**：本机书保留，只替换服务器组。早期整表替换会清掉本机书。
 - 服务器返回 0 本且文件夹与上次成功路径不同 → 保留旧书架 + 提示；不能写空 `library.json`。
-- 样书只播种一次（`bookself.samplesSeeded`）；服务器成功载入（哪怕 0 本）后置位。
+- 运行时不再播种样书（正式版起新装为空书架）；`bookself.samplesSeeded` 键已废弃。旧设备上已播种的书仍在 `library.json` 里，阅读器对无文件的历史样书保留示例文本回退 + 提示。
 - 排序比较器必须有 `id` 兜底；同时间戳的书否则会自己重排。
 - `progress` 可能 NaN/±inf：显示前先夹到 0…1，`Int(NaN)` 会崩。
 - 「标记已读完」要存 `progressBeforeFinish` 快照；取消时恢复，不能写死 0.99。

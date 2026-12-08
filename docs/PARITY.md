@@ -11,7 +11,7 @@ Android 是同一产品的 Material 3 移植：`/Users/leo/Desktop/Bookself-Andr
 | iOS（事实源） | Android（对应实现） | 备注 |
 |---|---|---|
 | `Models/Book.swift` | `model/Book.kt` | 字段/日期编码/id 派生完全对齐 |
-| `Models/LibraryStore.swift` | `data/LibraryRepository.kt` | 书架、排序、刷新合并、样书播种 |
+| `Models/LibraryStore.swift` | `data/LibraryRepository.kt` | 书架、排序、刷新合并 |
 | `Models/ServerSettings.swift` | `model/ServerSettings.kt` | Keychain → EncryptedSharedPreferences |
 | `Models/ReadingPlan.swift` | `model/ReadingPlan.kt` | 同 key、同按日累计 |
 | `Services/SMBClient.swift` | `services/SmbClient.kt` | AMSMB2 → smbj；路径/错误语义对齐 |
@@ -50,7 +50,7 @@ Android 是同一产品的 Material 3 移植：`/Users/leo/Desktop/Bookself-Andr
      - key 在 locator 里按 UTF-8 百分号编码，只保留 `[A-Za-z0-9._~/-]`；片段原样（解析只切前四段，片段里可含冒号）。
      - 恢复优先级：新 locator → 按 key 找章 → 片段校验/纠正章内偏移 → 用当前排版的页锚点（章 key + 页首章内偏移 + 页长）落页；解析失败、章 key 不存在或片段对不上时回退 `page`/`progress`（`ReaderPageLogic` / `restoreReadingPage`）。
 3. **缓存布局**：`BookCache/{Books,Covers}/<SHA256(key) 前 32 hex>.<小写扩展名>`；LRU 按 mtime，60 秒内文件不淘汰；改上限立即淘汰。
-4. **书架刷新**：服务器组整体替换，本机组保留；0 本且文件夹与上次成功不同 → 保留旧书架并提示；样书只播种一次。
+4. **书架刷新**：服务器组整体替换，本机组保留；0 本且文件夹与上次成功不同 → 保留旧书架并提示。运行时不播种样书（新装为空书架）。
 5. **正文定位**：本机书 → `filesDir/Books/<fileName>`；服务器书 → 缓存命中才读；未缓存必须明确提示，不得用示例文本冒充（历史本机样书才允许示例文本 + 提示）。
 
 ## Material 3 适配（允许的差异）

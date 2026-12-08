@@ -1,0 +1,318 @@
+package com.leo.bookself.ui.screens
+
+import com.leo.bookself.model.BookBookmark
+import com.leo.bookself.model.BookRecord
+import com.leo.bookself.model.ReaderLocator
+import com.leo.bookself.services.SyncOutcome
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * 阅读器状态回归（纯 JVM，不依赖 Compose / 模拟器）。
+ *
+ * 覆盖四类会直接伤到阅读体验的问题：
+ *  1. 转场中快速连点右/左，第二下被旧页索引吃掉（丢页）；
+ *  2. 双页模式把同屏右页的内部链接当成一次跳转（多压返回栈、进度跑到右页）；
+ *  3. 老书签只有 locator、`page` 为 null 时命中不到 → 重复添加、无法删除；
+ *  4. 打开服务器书时同步结果里带着本机最新进度（Pending / Conflict.local），
+ *     却被服务器的旧副本盖掉；退后台也只结算时长、不落进度。
+ */
+class ReaderSessionTest {
+    @Test fun persistenceIgnoresUnchangedAndInvalidPage() {
+        assertNull(readingPageChange(3, 3, 9))
+        assertNull(readingPageChange(3, 9, 9))
+        assertEquals(4, readingPageChange(3, 4, 9))
+    }
+
+    @Test fun restorePositionAcrossLayouts() {
+        assertEquals(99, restoreReadingPage(300, 0.5, 200))
+        assertEquals(119, restoreReadingPage(20, 0.6, 200))
+        assertEquals(29, restoreReadingPage(30, 0.0, 100))
+    }
+
+
+    private fun record(page: Int?, updatedAt: String, locator: String? = null) = BookRecord(
+        bookKey = "k",
+        title = "t",
+        progress = if (page == null) 0.0 else page.toDouble() / 100.0,
+        page = page,
+        locator = locator ?: page?.let { "page:$it" },
+        updatedAt = updatedAt,
+    )
+
+    // ---------------------------------------------------------- 页码翻页状态
+
+    @Test
+    fun rapidRightTapsAdvanceFromLatestPage() {
+        // 转场还没结束时再点右：第二下必须从实时页 1 前进到 2，而不是被定格在旧页。
+        val first = turnTarget(currentIndex = 0, pageCount = 10, direction = 1, spread = false)
+        val second = turnTarget(currentIndex = first, pageCount = 10, direction = 1, spread = false)
+        assertEquals(1, first)
+        assertEquals(2, second)
+    }
+
+    @Test
+    fun rapidLeftTapsGoBackFromLatestPage() {
+        val first = turnTarget(currentIndex = 5, pageCount = 10, direction = -1, spread = false)
+        val second = turnTarget(currentIndex = first, pageCount = 10, direction = -1, spread = false)
+        assertEquals(3, second)
+    }
+
+    @Test
+    fun spreadTurnStepsTwoPages() {
+        assertEquals(2, turnTarget(currentIndex = 0, pageCount = 6, direction = 1, spread = true))
+        assertEquals(4, turnTarget(currentIndex = 2, pageCount = 6, direction = 1, spread = true))
+        assertEquals(0, turnTarget(currentIndex = 2, pageCount = 6, direction = -1, spread = true))
+    }
+
+    @Test
+    fun turnsNeverLeavePageRange() {
+        assertEquals(0, turnTarget(currentIndex = 0, pageCount = 0, direction = -1, spread = false))
+        assertEquals(4, turnTarget(currentIndex = 4, pageCount = 5, direction = 1, spread = false))
+        assertEquals(5, turnTarget(currentIndex = 5, pageCount = 6, direction = 1, spread = true))
+    }
+
+    // ---------------------------------------------------------- 双页可见性
+
+    @Test
+    fun spreadTreatsBothColumnsAsVisible() {
+        assertTrue(isPageVisibleOnScreen(currentIndex = 0, targetIndex = 1, pageCount = 6, spread = true))
+        assertTrue(isPageVisibleOnScreen(currentIndex = 2, targetIndex = 3, pageCount = 6, spread = true))
+        // 记录恢复到奇数页（右栏）时，左栏同屏页同样算可见。
+        assertTrue(isPageVisibleOnScreen(currentIndex = 3, targetIndex = 2, pageCount = 6, spread = true))
+        assertTrue(isPageVisibleOnScreen(currentIndex = 3, targetIndex = 3, pageCount = 6, spread = true))
+        assertFalse(isPageVisibleOnScreen(currentIndex = 0, targetIndex = 2, pageCount = 6, spread = true))
+    }
+
+    @Test
+    fun singlePageOnlyMatchesItself() {
+        assertTrue(isPageVisibleOnScreen(currentIndex = 3, targetIndex = 3, pageCount = 6, spread = false))
+        assertFalse(isPageVisibleOnScreen(currentIndex = 3, targetIndex = 4, pageCount = 6, spread = false))
+    }
+
+    @Test
+    fun outOfRangeTargetIsNeverVisible() {
+        assertFalse(isPageVisibleOnScreen(currentIndex = 0, targetIndex = 6, pageCount = 6, spread = true))
+    }
+
+    // ---------------------------------------------------------- 书签 locator
+
+    @Test
+    fun legacyBookmarkWithoutPageMatchesByLocator() {
+        val legacy = BookBookmark(locator = "page:7", page = null, label = "")
+        assertTrue(isBookmarked(listOf(legacy), pageIndex = 6))
+    }
+
+    @Test
+    fun togglingLegacyBookmarkRemovesItInsteadOfAddingDuplicate() {
+        val legacy = BookBookmark(locator = "page:7", page = null, label = "")
+        val result = toggleBookmark(listOf(legacy), pageIndex = 6)
+        assertTrue(result.removed)
+        assertTrue(result.bookmarks.isEmpty())
+    }
+
+    @Test
+    fun newBookmarkUsesIosOneBasedLocator() {
+        val result = toggleBookmark(emptyList(), pageIndex = 9)
+        val bookmark = result.bookmarks.single()
+        assertEquals("page:10", bookmark.locator)
+        assertEquals(10, bookmark.page)
+        assertFalse(result.removed)
+    }
+
+    @Test
+    fun highlightLocatorIsNotMistakenForABookmark() {
+        val highlight = BookBookmark(locator = "page:7:0:5", page = null, label = "")
+        assertNull(bookmarkPageNumber(highlight))
+    }
+
+    @Test
+    fun togglingRemovesEveryDuplicateForTheSamePage() {
+        val first = BookBookmark(locator = "page:7", page = 7, label = "")
+        val second = BookBookmark(locator = "page:7", page = 7, label = "")
+        val result = toggleBookmark(listOf(first, second), pageIndex = 6)
+        assertTrue(result.removed)
+        assertTrue(result.bookmarks.isEmpty())
+    }
+
+    // ---------------------------------------------------------- 跨排版续读 / 书签
+
+    private val chapterOne = com.leo.bookself.services.ParsedChapter(
+        title = "第一章",
+        text = buildString {
+            append("　　第一章　桃花源记\n\n")
+            repeat(90) { append("晋太元中，武陵人捕鱼为业。缘溪行，忘路之远近。") }
+        },
+        key = "OEBPS/Text/Chap 1.xhtml",
+    )
+    private val chapterTwo = com.leo.bookself.services.ParsedChapter(
+        title = "第二章",
+        text = "　　见渔人，乃大惊，问所从来。具答之。便要还家，设酒杀鸡作食。村中闻有此人，咸来问讯。",
+        key = "OEBPS/Text/Chap 2.xhtml",
+    )
+    private val chapters = listOf(chapterOne, chapterTwo)
+
+    private fun pageOf(chapter: com.leo.bookself.services.ParsedChapter, index: Int, start: Int, length: Int) =
+        com.leo.bookself.services.ReaderPage(
+            chapterIndex = index,
+            chapterTitle = chapter.title,
+            pageInChapter = start / 100,
+            pagesInChapter = 10,
+            text = chapter.text.substring(start, start + length),
+            chapterKey = chapter.key,
+            chapterStartOffset = start,
+        )
+
+    private fun layoutA() = listOf(
+        pageOf(chapterOne, 0, 0, 400),
+        pageOf(chapterOne, 0, 400, 500),
+        pageOf(chapterOne, 0, 900, 600),
+        pageOf(chapterTwo, 1, 0, chapterTwo.text.length),
+    )
+
+    private fun layoutB() = listOf(
+        pageOf(chapterOne, 0, 0, 250),
+        pageOf(chapterOne, 0, 250, 450),
+        pageOf(chapterOne, 0, 700, 600),
+        pageOf(chapterOne, 0, 1300, chapterOne.text.length - 1300),
+        pageOf(chapterTwo, 1, 0, chapterTwo.text.length),
+    )
+
+    @Test
+    fun recordLocatorFromLayoutALandsOnContainingPageInLayoutB() {
+        val anchorsA = pageAnchorsOf(layoutA())
+        val locator = pageStartLocator(layoutA()[2])!!
+        assertEquals("OEBPS/Text/Chap 1.xhtml", (ReaderLocator.parse(locator) as ReaderLocator.Target.Chapter).key)
+        assertEquals(2, pageForRecordLocator(locator, chapters, pageAnchorsOf(layoutB())))
+        // 同一份记录在原排版里也原样落回同一页。
+        assertEquals(2, pageForRecordLocator(locator, chapters, anchorsA))
+    }
+
+    @Test
+    fun recordLocatorWithMismatchedSnippetFallsBackInsteadOfJumping() {
+        val broken = ReaderLocator.encode("OEBPS/Text/Chap 1.xhtml", 900, 0, "正文已换成别的译本")
+        assertNull(pageForRecordLocator(broken, chapters, pageAnchorsOf(layoutB())))
+        // 章节 key 不存在（书被重新导入成别的 spine）同样回退。
+        assertNull(pageForRecordLocator(ReaderLocator.encode("missing.xhtml", 0, 0, ""), chapters, pageAnchorsOf(layoutB())))
+    }
+
+    @Test
+    fun selectionLocatorMapsToCorrectPageAfterFontChange() {
+        val page = layoutB()[2] // 章内 700..1300
+        val locator = selectionLocator(page, pageIndex = 2, start = 250, end = 270, quote = "桃花源记")
+        val target = ReaderLocator.parse(locator) as ReaderLocator.Target.Chapter
+        assertEquals(950, target.offset)
+        assertEquals(20, target.length)
+        // 同一标注在旧排版第 3 页（章内 900..1500）也要画在页内 50。
+        assertEquals(
+            ReaderLocator.LocalRange(50, 20),
+            ReaderLocator.localRange(locator, 2, "OEBPS/Text/Chap 1.xhtml", 900, 600),
+        )
+        // 换到更小字号的第 2 页（章内 250..700）时不在本页，不能误画。
+        assertNull(ReaderLocator.localRange(locator, 1, "OEBPS/Text/Chap 1.xhtml", 250, 450))
+    }
+
+    @Test
+    fun bookmarkCreatedInOneLayoutResolvesInAnother() {
+        val anchorsA = pageAnchorsOf(layoutA())
+        val bookmark = BookBookmark(locator = pageStartLocator(layoutA()[3])!!, page = null, label = "")
+        assertTrue(isPageBookmarked(listOf(bookmark), 3, chapters, anchorsA, layoutA().size))
+        // B 排版里同一条书签落在第二章（B 的最后一页，下标 4）。
+        val anchorsB = pageAnchorsOf(layoutB())
+        assertEquals(4, bookmarkPageIndex(bookmark, chapters, anchorsB, layoutB().size))
+        assertTrue(isPageBookmarked(listOf(bookmark), 4, chapters, anchorsB, layoutB().size))
+        assertFalse(isPageBookmarked(listOf(bookmark), 2, chapters, anchorsB, layoutB().size))
+    }
+
+    @Test
+    fun togglingBookmarkStoresCrossLayoutLocatorAndRemovesByResolvedPage() {
+        val page = layoutB()[2]
+        val locator = pageStartLocator(page)!!
+        val added = toggleBookmark(emptyList(), 2, locator, pageOf = { bookmarkPageIndex(it, chapters, pageAnchorsOf(layoutB()), layoutB().size) })
+        assertEquals(locator, added.bookmarks.single().locator)
+        assertFalse(added.removed)
+        val removed = toggleBookmark(added.bookmarks, 2, locator, pageOf = { bookmarkPageIndex(it, chapters, pageAnchorsOf(layoutB()), layoutB().size) })
+        assertTrue(removed.removed)
+        assertTrue(removed.bookmarks.isEmpty())
+    }
+
+    // ---------------------------------------------------------- 异步恢复进度
+
+    @Test
+    fun synchronisedRecordIsUsedVerbatim() {
+        val synced = record(page = 42, updatedAt = "2026-01-02T00:00:00Z")
+        assertSame(synced, recordFromSyncOutcome(SyncOutcome.Synchronized(synced, wroteRemote = true)))
+    }
+
+    @Test
+    fun pendingUnsyncedProgressBeatsOlderServerCopy() {
+        val local = record(page = 42, updatedAt = "2026-01-02T00:00:00Z")
+        assertSame(
+            local,
+            recordFromSyncOutcome(SyncOutcome.Pending(local, reason = "offline")),
+        )
+    }
+
+    @Test
+    fun conflictKeepsThisDevicesLocalProgress() {
+        val local = record(page = 42, updatedAt = "2026-01-02T00:00:00Z")
+        val remote = record(page = 3, updatedAt = "2026-01-03T00:00:00Z")
+        assertSame(local, recordFromSyncOutcome(SyncOutcome.Conflict(local, remote)))
+    }
+
+    @Test
+    fun failedSyncHasNoRecordToOffer() {
+        assertNull(recordFromSyncOutcome(SyncOutcome.Failed("boom")))
+        assertNull(recordFromSyncOutcome(null))
+    }
+
+    @Test
+    fun fallbackPrefersNewerMirrorOverStaleServerCopy() {
+        val server = record(page = 3, updatedAt = "2026-01-01T00:00:00Z")
+        val mirror = record(page = 9, updatedAt = "2026-01-02T00:00:00Z")
+        assertEquals(9, preferFreshestRecord(server, mirror)?.page)
+    }
+
+    @Test
+    fun fallbackKeepsServerCopyWhenItIsNewer() {
+        val server = record(page = 9, updatedAt = "2026-01-02T00:00:00Z")
+        val mirror = record(page = 3, updatedAt = "2026-01-01T00:00:00Z")
+        assertEquals(9, preferFreshestRecord(server, mirror)?.page)
+    }
+
+    @Test
+    fun fallbackUsesMirrorWhenServerCopyMissing() {
+        val mirror = record(page = 9, updatedAt = "2026-01-02T00:00:00Z")
+        assertSame(mirror, preferFreshestRecord(null, mirror))
+    }
+
+    @Test
+    fun unparseableTimestampDoesNotJumpAheadOfServerCopy() {
+        val server = record(page = 9, updatedAt = "2026-01-02T00:00:00Z")
+        val mirror = record(page = 3, updatedAt = "not-a-date")
+        assertSame(server, preferFreshestRecord(server, mirror))
+    }
+
+    // ---------------------------------------------------------- 生命周期
+
+    @Test
+    fun backgroundingSettlesClockAndFlushesProgress() {
+        assertEquals(
+            listOf(ReaderLifecycleAction.SettleReadingTime, ReaderLifecycleAction.FlushRecord),
+            readerLifecycleActions("ON_STOP"),
+        )
+    }
+
+    @Test
+    fun returningToForegroundOnlyRestartsClock() {
+        assertEquals(
+            listOf(ReaderLifecycleAction.StartReadingClock),
+            readerLifecycleActions("ON_START"),
+        )
+        assertTrue(readerLifecycleActions("ON_CREATE").isEmpty())
+    }
+}

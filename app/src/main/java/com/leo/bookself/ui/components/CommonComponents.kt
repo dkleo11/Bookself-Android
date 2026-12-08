@@ -38,6 +38,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import com.leo.bookself.services.BookSyncState
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -59,6 +60,7 @@ fun ScreenTitleRow(
     isWide: Boolean,
     modifier: Modifier = Modifier,
     applyHorizontalPadding: Boolean = true,
+    titleContent: (@Composable () -> Unit)? = null,
     actions: @Composable RowScope.() -> Unit = {},
 ) {
     Row(
@@ -75,15 +77,19 @@ fun ScreenTitleRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Text(
-            text = title,
-            fontSize = BooksTheme.largeTitle,
-            fontWeight = FontWeight.Bold,
-            color = MaterialTheme.colorScheme.onBackground,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
-        )
+        if (titleContent != null) {
+            Box(Modifier.weight(1f)) { titleContent() }
+        } else {
+            Text(
+                text = title,
+                fontSize = BooksTheme.largeTitle,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onBackground,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+        }
         actions()
     }
 }
@@ -205,6 +211,8 @@ fun EmptyShelf(
 /**
  * Ellipsis button with the only implemented shelf action — toggling the
  * finished flag. No "remove from library" entry: that operation does not exist.
+ * 服务器书额外显示「同步阅读记录 / 重试同步 / 处理进度冲突」，`extraMenu` 供书库
+ * 追加收藏夹条目（本机书与首页复用时保持默认值即可，不出现新入口）。
  */
 @Composable
 fun BookOverflowMenu(
@@ -214,6 +222,9 @@ fun BookOverflowMenu(
     iconSize: Dp = 13.dp,
     touchWidth: Dp = 28.dp,
     touchHeight: Dp = 24.dp,
+    syncState: BookSyncState? = null,
+    onSync: (() -> Unit)? = null,
+    extraMenu: (@Composable (closeMenu: () -> Unit) -> Unit)? = null,
 ) {
     var expanded by remember { mutableStateOf(false) }
 
@@ -240,6 +251,24 @@ fun BookOverflowMenu(
                     onToggleFinished(book)
                 },
             )
+            if (onSync != null) {
+                DropdownMenuItem(
+                    text = { Text(syncMenuLabel(syncState)) },
+                    enabled = syncState != BookSyncState.IN_PROGRESS,
+                    leadingIcon = {
+                        Icon(
+                            imageVector = syncMenuIcon(syncState),
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    },
+                    onClick = {
+                        expanded = false
+                        onSync()
+                    },
+                )
+            }
+            extraMenu?.invoke { expanded = false }
         }
     }
 }

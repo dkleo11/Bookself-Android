@@ -1,34 +1,41 @@
 # Bookself（Android）
 
-iOS 版 Bookself 的 Android 移植：本地书库 + SMB 家庭服务器 + EPUB/PDF 阅读。界面按 iOS 版 1:1 对齐；液态玻璃不实现，组件层改用 Material 3。
+iOS 版 Bookself 的 Android 移植：本地书库 + SMB 家庭服务器 + EPUB / PDF 阅读。
+界面按 iOS 版 1:1 对齐；液态玻璃效果不实现，组件层使用 Material 3。
 
-- 目录：`/Users/leo/Desktop/Bookself-Android`
 - 包名：`com.leo.bookself`
 - minSdk 26 / compileSdk 35（Kotlin 2.1 + Compose + Material 3）
-- iOS 事实源：`/Users/leo/Desktop/Bookself`
+- iOS 事实源：[Bookself](https://github.com/dkleo11/Bookself)
+
+## 功能
+
+与 iOS 版对齐：书库（导入 / 筛选 / 收藏夹 / 来源切换）、SMB 家庭服务器与下载缓存、
+阅读器（分页、平板横屏双页、书签 / 高亮 / 笔记、阅读时长）、阅读记录同步
+（`.bookself/records/` sidecar）、搜索、首页（继续阅读 / 待读 / 阅读计划）、
+设置（服务器 / 缓存 / 外观 / 更新检查）。跨端数据契约与已知差异见 `docs/PARITY.md`。
 
 ## 构建
 
-这台 Mac 关闭了 SIP 且 `boot-args` 带 `amfi_get_out_of_my_way=1`，arm64 JDK 会 SIGBUS，**必须用 x86_64 JDK 21**：
+需要 JDK 21 与 Android SDK（compileSdk 35）：
 
 ```bash
-cd /Users/leo/Desktop/Bookself-Android
-export JAVA_HOME=$(cat ~/.android-java-home-x64)
-export ANDROID_HOME=$HOME/Library/Android/sdk
+export ANDROID_HOME=$HOME/Library/Android/sdk   # 按实际 SDK 路径调整
 ./gradlew :app:assembleDebug
 ```
 
 产物：`app/build/outputs/apk/debug/app-debug.apk`。
 
-## 模拟器
+运行单元测试：
 
 ```bash
-export ANDROID_HOME=$HOME/Library/Android/sdk
-export PATH=$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH
-emulator -avd bookself35 -no-audio -gpu host &
-adb install -r app/build/outputs/apk/debug/app-debug.apk
-adb shell am start -n com.leo.bookself/.MainActivity
+./gradlew :app:testDebugUnitTest
 ```
+
+## 安装
+
+debug APK 可直接安装到设备（需允许「安装未知应用」）。
+应用内置官方源更新提示：`https://dkleo11.github.io/Bookself-Android/source.json`
+（只提示，不自动下载安装）；Release APK 将发布在 [Releases](https://github.com/dkleo11/Bookself-Android/releases)。
 
 ## 结构
 
@@ -40,18 +47,24 @@ app/src/main/java/com/leo/bookself/
   data/         LibraryRepository（书架/排序/刷新/封面）
   services/     SmbClient、SidecarStore、LocalRecordStore、BookCache、
                 BookFileParser、EpubParser、PdfParser、BookPaginator、
-                ImportService、CoverStore、SearchText
+                ImportService、CoverStore、SearchText、UpdateChecker、…
   ui/components/ 标题行、圆钮、BookCover、空态、菜单
   ui/screens/    Home / Library / Search / Detail / Settings /
                  FolderBrowser / Reader
 ```
 
-## 双端同步
+## 文档
 
-**每次修改 iOS 版后，必须同步修改 Android 的同一问题。** 文件映射、跨端数据契约、Material 适配差异和验收清单见 `docs/PARITY.md`；历史坑与修复口径见 `docs/IOS-NOTES.md`。
+- `docs/PARITY.md` —— 跨端数据契约与功能差距
+- `docs/IOS-NOTES.md` —— iOS 行为备注与历史坑
+- `docs/APP_ICON_SWITCH.md` —— 备选图标机制
+- `docs/UI-DEV-NOTES.md` —— UI 开发笔记
 
-## 当前状态
+## 字体与素材
 
-已完成并有模拟器截图验收：首页、书库（分组筛选/排序/藏书 sheet/导入入口/服务器刷新）、搜索、详情（含下载到本机）、设置（含测试连接）、阅读页（分页、翻页、书签、重点标示/笔记、主题面板、亮度还原、阅读时长、平板横屏双页）。
+内置字体霞鹜文楷 lite（LXGW WenKai Lite）依 SIL Open Font License 1.1 授权
+（`app/src/main/assets/fonts/LXGWWenKaiLite-OFL.txt`）。
 
-待补：EPUB 内部链接跳转、下载进度百分比、逐行导读。
+## License
+
+[MIT](LICENSE)

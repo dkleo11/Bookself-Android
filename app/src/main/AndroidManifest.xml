@@ -7,19 +7,121 @@
     <application
         android:name=".BookselfApp"
         android:allowBackup="true"
-        android:icon="@mipmap/ic_launcher"
+        android:icon="@mipmap/ic_launcher_brown"
+        android:roundIcon="@mipmap/ic_launcher_brown"
         android:label="@string/app_name"
         android:supportsRtl="true"
         android:theme="@style/Theme.Bookself">
+        <!-- 真正的页面载体。桌面入口不放在这里，而是下面七个 activity-alias：
+             Android 不能运行时改 android:icon，只能「启用一个、禁用其余」。
+             棕色沿用旧 .IconDefault 组件身份，新装/升级后桌面入口保持不变；
+             蓝色沿用 .IconBlue；四张 renders 各一个 alias；
+             .IconBrown 只作旧版棕色选择的迁移垫片，不在设置里出现。
+             显式启动（adb am start -n com.leo.bookself/.MainActivity）仍然可用。 -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode"
-            android:theme="@style/Theme.Bookself">
+            android:theme="@style/Theme.Bookself" />
+
+        <activity-alias
+            android:name=".IconDefault"
+            android:enabled="true"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_brown"
+            android:roundIcon="@mipmap/ic_launcher_brown"
+            android:label="@string/app_name"
+            android:targetActivity=".MainActivity">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-        </activity>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".IconBlue"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_blue"
+            android:roundIcon="@mipmap/ic_launcher_blue"
+            android:label="@string/app_name"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".Icon01BlackBgBrown"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_01_black_bg_brown"
+            android:roundIcon="@mipmap/ic_launcher_01_black_bg_brown"
+            android:label="@string/app_name"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".Icon02BlackBgBlue"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_02_black_bg_blue"
+            android:roundIcon="@mipmap/ic_launcher_02_black_bg_blue"
+            android:label="@string/app_name"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".Icon03BrownBgBrown"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_03_brown_bg_brown"
+            android:roundIcon="@mipmap/ic_launcher_03_brown_bg_brown"
+            android:label="@string/app_name"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".Icon04BlueBgBlue"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_04_blue_bg_blue"
+            android:roundIcon="@mipmap/ic_launcher_04_blue_bg_blue"
+            android:label="@string/app_name"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".IconBrown"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_brown"
+            android:roundIcon="@mipmap/ic_launcher_brown"
+            android:label="@string/app_name"
+            android:targetActivity=".MainActivity">
+            <!-- 旧版棕色选择的迁移入口：图标仍是棕色，启动时由 reconcile() 迁到
+                 .IconDefault 并禁用自己，不作为第三个设置选项。 -->
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
     </application>
 </manifest>

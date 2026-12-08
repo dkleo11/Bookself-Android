@@ -1,0 +1,336 @@
+package com.leo.bookself.services
+
+/**
+ * 阅读字体目录（纯逻辑，不依赖 Android，可直接 JVM 单测）。
+ *
+ * 设计原则：**字体的来源必须说得清**。每个选项要么有内置资源文件、要么有用户导入的
+ * 落盘文件、要么明确是系统字体族；缺字体时返回「回退到系统字体 + 原因」，
+ * 绝不允许拿宋体渲染却显示「仓耳今楷04」。
+ *
+ * 许可事实（2026-12 核对字体文件自身的 name 表）：
+ *  - 楷体 → 霞鹜文楷轻便版 LXGW WenKai Lite（SIL OFL 1.1，fsType=0 允许嵌入），
+ *    随构建内置；name ID 13 写明 "licensed under the SIL Open Font License, Version 1.1"。
+ *  - 仓耳今楷04 → 仓耳今楷04 W02（北京仓耳文字技术有限公司）。字体 name ID 13 写明
+ *    「无论以何种方式使用该字体，您必须事先获得北京仓耳文字技术有限公司的正式书面许可」，
+ *    官网只授权个人非商业使用（商用授权 ¥16000），因此**不随构建内置**，只能由用户
+ *    导入自己已获书面授权的文件。
+ */
+enum class ReaderFontSource { Bundled, Imported, SystemFamily, SystemDefault }
+
+data class ReaderFontOption(
+    val id: String,
+    val label: String,
+    /** 字体文件里真实的 family 名（从 name 表读出，不是编的）。 */
+    val faceName: String,
+    /** 面板上的一句话说明：实际用的是哪一款字体。 */
+    val detail: String,
+    val licenseName: String,
+    val licenseNote: String,
+    val assetPath: String? = null,
+    val importedFileName: String? = null,
+    val systemFamily: String? = null,
+    val bundledInBuild: Boolean = false,
+    /** 导入校验用：字体 family 名里必须命中的特征词，防止导入别的字体冒充。 */
+    val familyTokens: List<String> = emptyList(),
+)
+
+/** 字体文件 name / OS-2 表里的可核对信息。 */
+data class FontFaceInfo(
+    val familyName: String,
+    val fullName: String,
+    val licenseText: String,
+    val embeddable: Boolean,
+    val fsType: Int,
+)
+
+/** 一次解析结果：请求的字体 id、实际生效的 id、来源、以及不可用时的原因。 */
+data class ReaderFontPlan(
+    val requestedId: String,
+    val effectiveId: String,
+    val source: ReaderFontSource,
+    val unavailableReason: String? = null,
+) {
+    val isFallback: Boolean get() = unavailableReason != null
+}
+
+object ReaderFonts {
+    const val PREF_KEY = "bookself.reader.customFont"
+    const val FONT_SIZE_PREF_KEY = "bookself.reader.fontSize"
+    const val LINE_HEIGHT_PREF_KEY = "bookself.reader.lineHeight"
+
+    const val SystemId = "system"
+    const val SongtiId = "songti"
+    const val KaitiId = "kaiti"
+    const val PingfangId = "pingfang"
+    const val YuantiId = "yuanti"
+    const val CangerJinkai04Id = "cangerJinkai04"
+
+    const val DEFAULT_ID = SystemId
+    const val DEFAULT_FONT_SIZE = 20f
+    const val MIN_FONT_SIZE = 14f
+    const val MAX_FONT_SIZE = 32f
+
+    /** 旧版本 / iOS 侧的别名口径，迁移时不能丢用户已选的字。 */
+    private val legacyAliases = mapOf(
+        "serif" to SongtiId,
+        "sans" to SystemId,
+        "sans-serif" to SystemId,
+        "kaishu" to KaitiId,
+        "kai" to KaitiId,
+        "tsangerjinkai04" to CangerJinkai04Id,
+        "tsangerjinkai04-w02" to CangerJinkai04Id,
+    )
+
+    val options: List<ReaderFontOption> = listOf(
+        ReaderFontOption(
+            id = SystemId,
+            label = "系统",
+            faceName = "sans-serif",
+            detail = "Android 系统默认（Noto Sans CJK）",
+            licenseName = "系统字体",
+            licenseNote = "随设备提供，不随应用分发。",
+            systemFamily = "sans-serif",
+        ),
+        ReaderFontOption(
+            id = SongtiId,
+            label = "宋体",
+            faceName = "serif",
+            detail = "系统衬线体（Noto Serif CJK）",
+            licenseName = "系统字体",
+            licenseNote = "随设备提供，不随应用分发。",
+            systemFamily = "serif",
+        ),
+        ReaderFontOption(
+            id = KaitiId,
+            label = "楷体",
+            faceName = "LXGW WenKai Lite",
+            detail = "霞鹜文楷轻便版 · 内置",
+            licenseName = "SIL OFL 1.1",
+            licenseNote = "霞鹜文楷轻便版按 SIL Open Font License 1.1 发布，允许随应用内置分发；" +
+                "文件 name 表已声明该许可，fsType=0（可嵌入）。",
+            assetPath = "fonts/LXGWWenKaiLite-Regular.ttf",
+            bundledInBuild = true,
+            familyTokens = listOf("LXGW WenKai", "霞鹜文楷", "霞鶩文楷"),
+        ),
+        ReaderFontOption(
+            id = PingfangId,
+            label = "苹方",
+            faceName = "sans-serif",
+            detail = "Android 无苹方，使用系统无衬线体",
+            licenseName = "系统字体",
+            licenseNote = "iOS 专用字体，Android 上按 PARITY 约定降级为系统无衬线体。",
+            systemFamily = "sans-serif",
+        ),
+        ReaderFontOption(
+            id = YuantiId,
+            label = "圆体",
+            faceName = "sans-serif",
+            detail = "Android 无圆体，使用系统无衬线体",
+            licenseName = "系统字体",
+            licenseNote = "iOS 专用字体，Android 上按 PARITY 约定降级为系统无衬线体。",
+            systemFamily = "sans-serif",
+        ),
+        ReaderFontOption(
+            id = CangerJinkai04Id,
+            label = "仓耳今楷04",
+            faceName = "TsangerJinKai04 W02",
+            detail = "仓耳今楷04 W02 · 需导入已授权文件",
+            licenseName = "仓耳字库 · 个人非商业（¥16000 商用授权）",
+            licenseNote = "仓耳今楷04 的许可写在字体文件 name 表里：" +
+                "「无论以何种方式使用该字体，您必须事先获得北京仓耳文字技术有限公司的正式书面许可」；" +
+                "官网只提供个人非商业免费使用（商业授权 ¥16000 起），因此应用不内置这款字体。" +
+                "请导入你自己已获书面授权的 仓耳今楷04 字体文件。",
+            importedFileName = "tsanger-jinkai04.ttf",
+            bundledInBuild = false,
+            familyTokens = listOf("TsangerJinKai04", "仓耳今楷04"),
+        ),
+    )
+
+    fun option(id: String?): ReaderFontOption? {
+        val key = id?.trim().orEmpty()
+        if (key.isEmpty()) return null
+        return options.firstOrNull { it.id.equals(key, ignoreCase = true) }
+    }
+
+    /** 旧值 / 未知值 → 目录里的 id；未知一律回到系统字体（不是猜一个相似字体）。 */
+    fun normalizeId(raw: String?): String {
+        val key = raw?.trim().orEmpty()
+        if (key.isEmpty()) return DEFAULT_ID
+        option(key)?.let { return it.id }
+        legacyAliases[key.lowercase()]?.let { return it }
+        return DEFAULT_ID
+    }
+
+    /** 全新状态是 20sp；越界与非有限值都夹回 14–32。 */
+    fun fontSize(raw: Float?): Float {
+        val value = raw ?: return DEFAULT_FONT_SIZE
+        if (!value.isFinite()) return DEFAULT_FONT_SIZE
+        return value.coerceIn(MIN_FONT_SIZE, MAX_FONT_SIZE)
+    }
+
+    /**
+     * 导入校验：字体文件的 family 名必须命中该选项的特征词。
+     * 命中不了就是别的字体（例如把霞鹜文楷改名成「仓耳今楷04」骗不过去）。
+     */
+    fun matchesTargetFamily(id: String, familyName: String): Boolean {
+        val option = option(id) ?: return false
+        if (option.familyTokens.isEmpty()) return true
+        val actual = familyName.lowercase().replace(" ", "")
+        return option.familyTokens.any { token ->
+            actual.contains(token.lowercase().replace(" ", ""))
+        }
+    }
+}
+
+/**
+ * 请求的字体 → 实际能用的字体。`bundled` / `imported` 由调用方按磁盘实际状态给出，
+ * 所以「声明内置但文件不在」不会被当成可用。
+ */
+internal fun planReaderFont(
+    requested: String?,
+    bundled: Set<String>,
+    imported: Set<String>,
+): ReaderFontPlan {
+    val raw = requested?.trim().orEmpty()
+    val id = ReaderFonts.normalizeId(raw)
+    val option = ReaderFonts.option(id)
+    val unknownRaw = raw.isNotEmpty() && ReaderFonts.option(raw) == null && id == ReaderFonts.DEFAULT_ID
+
+    if (option == null) {
+        return ReaderFontPlan(
+            raw, ReaderFonts.DEFAULT_ID, ReaderFontSource.SystemDefault,
+            "找不到字体「$raw」，已显示系统字体",
+        )
+    }
+    return when {
+        option.id in bundled -> ReaderFontPlan(raw, option.id, ReaderFontSource.Bundled)
+        option.importedFileName != null && option.id in imported ->
+            ReaderFontPlan(raw, option.id, ReaderFontSource.Imported)
+        option.systemFamily != null -> ReaderFontPlan(
+            raw, option.id,
+            if (option.id == ReaderFonts.DEFAULT_ID) ReaderFontSource.SystemDefault else ReaderFontSource.SystemFamily,
+        )
+        unknownRaw -> ReaderFontPlan(raw, ReaderFonts.DEFAULT_ID, ReaderFontSource.SystemDefault,
+            "找不到字体「$raw」，已显示系统字体")
+        else -> ReaderFontPlan(
+            raw, ReaderFonts.DEFAULT_ID, ReaderFontSource.SystemDefault,
+            "${option.label} 当前不可用：${option.licenseNote}",
+        )
+    }
+}
+
+/**
+ * 字体文件自身的 `name` / `OS/2` 表读取（纯 JVM，可用真实字体文件单测）。
+ *
+ * 用途：界面显示「实际用的这一款字体叫什么」，以及核对许可——不靠文件名猜。
+ */
+object FontNameTable {
+    private const val SFNT_VERSION_TRUETYPE = 0x00010000
+    private const val OS2_TAG = 0x4F532F32 // 'OS/2'
+    private const val NAME_TAG = 0x6E616D65 // 'name'
+
+    fun read(bytes: ByteArray): FontFaceInfo {
+        val nameOffset = tableOffset(bytes, NAME_TAG) ?: return emptyInfo()
+        val os2Offset = tableOffset(bytes, OS2_TAG)
+        val fsType = os2Offset?.let { readU16(bytes, it + 8) } ?: 0
+        val embeddable = (fsType and 0x000F) == 0
+        val entries = readNameEntries(bytes, nameOffset)
+        val family = pick(entries, listOf(1, 16)) ?: pick(entries, listOf(4))
+        val full = pick(entries, listOf(4)) ?: family
+        val license = entries.filter { it.nameId == 13 || it.nameId == 14 }
+            .sortedBy { if (it.nameId == 13) 0 else 1 }
+            .joinToString("\n") { it.text }
+        return FontFaceInfo(
+            familyName = family.orEmpty(),
+            fullName = full.orEmpty(),
+            licenseText = license,
+            embeddable = embeddable,
+            fsType = fsType,
+        )
+    }
+
+    private data class NameEntry(
+        val nameId: Int,
+        val platformId: Int,
+        val languageId: Int,
+        val text: String,
+    )
+
+    private fun emptyInfo() = FontFaceInfo("", "", "", false, 0)
+
+    private fun tableOffset(bytes: ByteArray, tag: Int): Int? {
+        if (bytes.size < 12) return null
+        val numTables = readU16(bytes, 4)
+        for (i in 0 until numTables) {
+            val record = 12 + i * 16
+            if (record + 16 > bytes.size) return null
+            val recordTag = readU32(bytes, record)
+            if (recordTag == tag) {
+                val offset = readU32(bytes, record + 8)
+                if (offset in 0 until bytes.size) return offset
+            }
+        }
+        return null
+    }
+
+    private fun readNameEntries(bytes: ByteArray, nameOffset: Int): List<NameEntry> {
+        if (nameOffset + 6 > bytes.size) return emptyList()
+        val count = readU16(bytes, nameOffset + 2)
+        val stringOffset = readU16(bytes, nameOffset + 4)
+        if (count == 0 || count > 512) return emptyList()
+        val result = ArrayList<NameEntry>(count)
+        for (i in 0 until count) {
+            val record = nameOffset + 6 + i * 12
+            if (record + 12 > bytes.size) break
+            val platformId = readU16(bytes, record)
+            val languageId = readU16(bytes, record + 4)
+            val nameId = readU16(bytes, record + 6)
+            val length = readU16(bytes, record + 8)
+            val offset = readU16(bytes, record + 10)
+            val start = nameOffset + stringOffset + offset
+            val end = start + length
+            if (start < 0 || end > bytes.size) continue
+            val text = decodeText(bytes, start, length, platformId) ?: continue
+            result.add(NameEntry(nameId, platformId, languageId, text))
+        }
+        return result
+    }
+
+    /** 同名条目优先 Windows/英语记录（0x409），其次任意语言。 */
+    private fun pick(entries: List<NameEntry>, ids: List<Int>): String? {
+        for (id in ids) {
+            val candidates = entries.filter { it.nameId == id && it.text.isNotBlank() }
+            candidates.firstOrNull { it.platformId == 3 && it.languageId == 0x409 }?.let { return it.text.trim() }
+            candidates.firstOrNull { it.platformId == 3 }?.let { return it.text.trim() }
+            candidates.firstOrNull()?.let { return it.text.trim() }
+        }
+        return null
+    }
+
+    private fun decodeText(bytes: ByteArray, start: Int, length: Int, platformId: Int): String? {
+        val raw = bytes.copyOfRange(start, start + length)
+        return when (platformId) {
+            3, 0 -> runCatching {
+                val chars = CharArray(raw.size / 2) { i -> (raw[i * 2].toInt() shl 8 or raw[i * 2 + 1].toInt()).toChar() }
+                String(chars)
+            }.getOrNull()
+            1 -> runCatching { String(raw, Charsets.ISO_8859_1) }.getOrNull()
+            else -> null
+        }
+    }
+
+    private fun readU16(bytes: ByteArray, offset: Int): Int =
+        (bytes[offset].toInt() and 0xFF shl 8) or (bytes[offset + 1].toInt() and 0xFF)
+
+    private fun readU32(bytes: ByteArray, offset: Int): Int {
+        val a = (bytes[offset].toInt() and 0xFF) shl 24
+        val b = (bytes[offset + 1].toInt() and 0xFF) shl 16
+        val c = (bytes[offset + 2].toInt() and 0xFF) shl 8
+        val d = bytes[offset + 3].toInt() and 0xFF
+        return a or b or c or d
+    }
+
+    @Suppress("unused")
+    private fun isTrueType(bytes: ByteArray): Boolean =
+        bytes.size >= 4 && readU32(bytes, 0) == SFNT_VERSION_TRUETYPE
+}

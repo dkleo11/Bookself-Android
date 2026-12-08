@@ -43,6 +43,7 @@ data class Book(
     var language: String = "zh",
     var progressBeforeFinish: Double? = null,
     var origin: BookOrigin? = null,
+    var remoteShelfIdentity: String? = null,
 ) {
     /** Legacy data has no origin; infer from remotePath exactly like iOS. */
     val originResolved: BookOrigin

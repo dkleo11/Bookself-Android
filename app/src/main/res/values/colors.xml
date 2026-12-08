@@ -1,4 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="ic_launcher_background">#1C2436</color>
+    <!-- 用户提供的蓝色 / 棕色图标都是白底；自适应图标用纯白背景层，
+         前景层已把白底转成 alpha，合成后与原图逐像素一致。 -->
+    <color name="ic_launcher_blue_background">#FFFFFF</color>
+    <color name="ic_launcher_brown_background">#FFFFFF</color>
 </resources>

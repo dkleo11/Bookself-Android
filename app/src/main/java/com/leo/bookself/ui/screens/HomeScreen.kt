@@ -106,19 +106,20 @@ fun HomeScreen(
 
     var showReadingPlan by remember { mutableStateOf(false) }
 
-    val continueReading = remember(uiState.books) {
-        uiState.books
+    val books = library.accessibleBooks(uiState.books)
+    val continueReading = remember(books) {
+        books
             .filter { it.progress > 0.0 && !it.isFinished }
             .sortedWith(
                 compareByDescending<Book> { it.lastOpened ?: Double.NEGATIVE_INFINITY }
                     .thenBy { it.id }
             )
     }
-    val wantToRead = remember(uiState.books) {
-        uiState.books.filter { it.progress == 0.0 && !it.isFinished }
+    val wantToRead = remember(books) {
+        books.filter { it.progress == 0.0 && !it.isFinished }
     }
-    val finished = remember(uiState.books) {
-        uiState.books.filter { it.isFinished }
+    val finished = remember(books) {
+        books.filter { it.isFinished }
     }
     val failure = (uiState.remote as? RemoteState.Failed)?.message
 
@@ -142,7 +143,7 @@ fun HomeScreen(
                 )
             }
 
-            if (uiState.books.isEmpty()) {
+            if (books.isEmpty()) {
                 EmptyShelf(
                     title = if (failure == null) "书库还没有图书" else "无法载入服务器书库",
                     message = failure

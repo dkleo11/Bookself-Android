@@ -35,7 +35,7 @@
 - 分区菜单收起后要回调「交互结束」，否则父视图一直以为选区活跃，滑动翻页永久失效。
 - 笔记保存前先收键盘（中文输入法 marked text 未上屏会存进半截词）。
 - 页码/记录是「分页口径」的页号，分页重算前先存 pending target，算完再落。
-- 高亮 locator：`page:<0基页号>:<UTF-16 start>:<length>`；书签按 1 基页号。
+- 高亮/笔记/书签 locator：**跨排版格式 `ep:<章节 key>:<章内 UTF-16 偏移>:<长度>:<片段>`**（章节 key = spine 归一化路径，两端解析器同口径；片段折空白截 32~48 单元用于校验纠偏）。旧 `page:<0 基页号>:<start>:<length>`（高亮/笔记）与 `page:<1 基页号>`（书签）必须继续解析/渲染，恢复失败回退页码/进度。两端纯逻辑实现与测试：iOS `ReaderLocator.swift` + `ReaderLogicVerify/run.sh`，Android `model/ReaderLocator.kt` + `ReaderSession` 的 `pageForRecordLocator/pageStartLocator/selectionLocator`。
 - 未下载的服务器书必须整页提示下载，不能用示例正文冒充；历史本机样书可回退示例文本，但要提示。
 
 ## 导入

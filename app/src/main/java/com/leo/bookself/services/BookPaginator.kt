@@ -20,6 +20,8 @@ data class ParsedLink(
 data class ParsedChapter(
     val title: String,
     val text: String,
+    /** 章节稳定标识（spine 归一化路径 / pdf/<页>）；跨端续读与标注锚点都靠它。 */
+    val key: String = "",
     val links: List<ParsedLink> = emptyList(),
     val anchors: Map<String, Int> = emptyMap(),
 )
@@ -39,6 +41,9 @@ data class ReaderPage(
     val pagesInChapter: Int,
     val text: String,
     val links: List<PageLink> = emptyList(),
+    /** 章节稳定标识 + 本页在章节文本里的起始 UTF-16 偏移（跨排版定位串用）。 */
+    val chapterKey: String = "",
+    val chapterStartOffset: Int = 0,
 )
 
 /**
@@ -65,7 +70,10 @@ object BookPaginator {
         fun newPaint(): TextPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             textSize = textSizePx
             letterSpacing = letterSpacingEm
-            typeface = typeface
+            // 注意：apply 里的 `typeface` 是 TextPaint 自己的属性（初始为 null），
+            // 写成 `typeface = typeface` 会把 null 赋给 null —— 分页就会用系统默认字体，
+            // 与正文 TextView 实际字体不一致，页底按错行高切页。必须显式指定外层属性。
+            setTypeface(this@PageTextStyle.typeface)
         }
 
         /** 分页专用 layout：参数必须与 [applyTo] 写入 TextView 的完全一致。 */
@@ -124,8 +132,9 @@ object BookPaginator {
         val safeWidth = widthPx.coerceAtLeast(1)
         val safeHeight = heightPx.coerceAtLeast(1)
         val lineHeight = style.lineHeightPx(safeWidth)
-        // 宁可页尾多一行空白，也不能掉字：再留 2 行（iOS 只留 1 行时也出现过页底裁字）。
-        val paginateHeight = (safeHeight - lineHeight * 2f).toInt().coerceAtLeast(1)
+        // 页底余量不再用「纯汉字探针」估：同一页里混排西文/emoji 时 fallback 字体行高更高，
+        // 固定探针会低估，最后一行就被页脚裁掉。余量在 pageRanges 里按每页实际最高行算。
+        val paginateHeight = safeHeight
         val pages = ArrayList<ReaderPage>()
         val chapterStartPage = ArrayList<Int>()
 
@@ -186,11 +195,21 @@ object BookPaginator {
                         pagesInChapter = count,
                         text = chapter.text.substring(range.first, range.second),
                         links = pageLinks,
+                        chapterKey = chapter.key.ifBlank { "idx/$chapterIndex" },
+                        chapterStartOffset = range.first,
                     )
                 )
             }
         }
-        return Result(pages, chapterStartPage, lineHeight)
+        return Result(pages, chapterStartPage, lineHeight).also {
+            if (android.util.Log.isLoggable("BookselfPager", android.util.Log.DEBUG)) {
+                android.util.Log.d(
+                    "BookselfPager",
+                    "paginate typeface=${style.typeface} px=${style.textSizePx} lineHeight=$lineHeight " +
+                        "height=$safeHeight usable=$paginateHeight width=$safeWidth pages=${pages.size}",
+                )
+            }
+        }
     }
 
     /** Half-open [start, end) ranges of chapter text that fit one page. */
@@ -225,11 +244,24 @@ object BookPaginator {
     }
 
     private fun lastFittingLine(layout: StaticLayout, height: Int): Int {
-        var last = 0
+        var last = -1
         for (line in 0 until layout.lineCount) {
             if (layout.getLineBottom(line) <= height) last = line else break
         }
-        return last
+        if (last < 0) return 0
+        // 按这一页里「最高的那一行」留 2 行余量：纯汉字探针测不出西文/emoji 的更高行高，
+        // 只按探针估会让页底最后一行整体落到可视区之外（关掉滚动后就是裁字）。
+        var maxLineHeight = 1
+        for (line in 0..last) {
+            val h = layout.getLineBottom(line) - layout.getLineTop(line)
+            if (h > maxLineHeight) maxLineHeight = h
+        }
+        val limit = height - maxLineHeight * 2
+        var fitted = 0
+        for (line in 0..last) {
+            if (layout.getLineBottom(line) <= limit) fitted = line else break
+        }
+        return fitted
     }
 
     /** Chapters for the reader: EPUB spine items (titled), PDF pages as 第 N 页. */
@@ -238,6 +270,7 @@ object BookPaginator {
             ParsedChapter(
                 title = chapter.title,
                 text = chapter.text,
+                key = chapter.key,
                 links = chapter.links.map { link ->
                     ParsedLink(link.start, link.length, link.targetChapter, link.anchor)
                 },
@@ -245,7 +278,7 @@ object BookPaginator {
             )
         }
         BookFormat.pdf -> PdfParser.pageTexts(file).mapIndexed { index, text ->
-            ParsedChapter("第 ${index + 1} 页", text)
+            ParsedChapter("第 ${index + 1} 页", text, key = "pdf/$index")
         }
     }
 

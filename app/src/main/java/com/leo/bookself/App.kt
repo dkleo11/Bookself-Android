@@ -10,13 +10,16 @@ import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -32,6 +35,7 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.leo.bookself.data.LibraryRepository
+import com.leo.bookself.services.UpdateChecker
 import com.leo.bookself.ui.screens.DetailScreen
 import com.leo.bookself.ui.screens.FolderBrowserScreen
 import com.leo.bookself.ui.screens.HomeScreen
@@ -53,6 +57,7 @@ private val Tabs = listOf(
 @Composable
 fun BookselfRoot(
     repository: LibraryRepository,
+    updateChecker: UpdateChecker,
     appearanceMode: String,
     onAppearanceMode: (String) -> Unit,
 ) {
@@ -119,6 +124,7 @@ fun BookselfRoot(
                 composable("settings") {
                     SettingsScreen(
                         library = repository,
+                        updateChecker = updateChecker,
                         appearanceMode = appearanceMode,
                         onAppearanceChange = onAppearanceMode,
                         onBrowseFolders = { nav.navigate("folders") },
@@ -166,4 +172,45 @@ fun BookselfRoot(
             }
         }
     }
+
+    UpdateAlert(updateChecker)
+}
+
+/// 「发现新版本」弹窗：只提示，不下载。「前往下载」固定跳官方发布页。
+@Composable
+private fun UpdateAlert(checker: UpdateChecker) {
+    val context = LocalContext.current
+    val prompt by checker.prompt.collectAsState()
+    val item = prompt ?: return
+    val message = buildString {
+        if (item.notes.isNotBlank()) {
+            append(item.notes)
+            append("\n\n")
+        }
+        append("在侧载工具 / 应用商店里更新，也可以点「前往下载」打开发布页。")
+        append("\n\n")
+        append("新版本 ${item.version}（构建 ${item.build}）。")
+    }
+    AlertDialog(
+        onDismissRequest = { checker.clearPrompt() },
+        title = { Text("发现新版本 ${item.version}") },
+        text = { Text(message) },
+        confirmButton = {
+            TextButton(onClick = {
+                val url = item.releasePageUrl
+                checker.clearPrompt()
+                runCatching {
+                    context.startActivity(
+                        android.content.Intent(
+                            android.content.Intent.ACTION_VIEW,
+                            android.net.Uri.parse(url),
+                        ),
+                    )
+                }
+            }) { Text("前往下载") }
+        },
+        dismissButton = {
+            TextButton(onClick = { checker.clearPrompt() }) { Text("以后再说") }
+        },
+    )
 }

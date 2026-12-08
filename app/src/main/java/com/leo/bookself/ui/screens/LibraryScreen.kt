@@ -33,6 +33,9 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudQueue
+import androidx.compose.material.icons.filled.CreateNewFolder
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.PictureAsPdf
@@ -41,15 +44,17 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -67,20 +72,44 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.leo.bookself.data.BookSortOrder
-import com.leo.bookself.data.LibraryFilter
+import com.leo.bookself.model.BookOrigin
+import com.leo.bookself.model.BookFormat
 import com.leo.bookself.data.LibraryRepository
 import com.leo.bookself.data.RemoteState
 import com.leo.bookself.design.BooksTheme
 import com.leo.bookself.model.Book
+import com.leo.bookself.services.BookSyncState
+import com.leo.bookself.services.ConflictChoice
+import com.leo.bookself.services.ShelfCollection
+import com.leo.bookself.services.ShelfCollectionStore
+import com.leo.bookself.services.SyncConflict
+import com.leo.bookself.services.SyncOutcome
 import com.leo.bookself.ui.components.BookCover
 import com.leo.bookself.ui.components.BookOverflowMenu
 import com.leo.bookself.ui.components.EmptyShelf
 import com.leo.bookself.ui.components.HeaderCircleButton
 import com.leo.bookself.ui.components.ScreenTitleRow
 import com.leo.bookself.ui.components.SheetCloseButton
+import com.leo.bookself.ui.components.SyncConflictDialog
+import com.leo.bookself.ui.components.SyncFailureDialog
+import com.leo.bookself.ui.components.SyncStatusBadge
 import com.leo.bookself.ui.components.isWideLayout
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.floor
+
+private enum class ShelfFilter(val label: String) {
+    ALL("全部"), FINISHED("已读完"), UNFINISHED("未读完"), PDF("PDF"), EPUB("EPUB");
+
+    fun matches(book: Book): Boolean = when (this) {
+        ALL -> true
+        FINISHED -> book.isFinished
+        UNFINISHED -> !book.isFinished
+        PDF -> book.format == BookFormat.pdf
+        EPUB -> book.format == BookFormat.epub
+    }
+}
 
 private const val LIST_MODE_KEY = "bookself.library.listMode"
 
@@ -112,10 +141,179 @@ fun LibraryScreen(
         mutableStateOf(prefs.getBoolean(LIST_MODE_KEY, false))
     }
     var showCollections by remember { mutableStateOf(false) }
+    var showSources by remember { mutableStateOf(false) }
+    var showServer by remember { mutableStateOf(false) }
+    var filter by remember { mutableStateOf(ShelfFilter.ALL) }
+    val settings = library.settingsStore.settings
+    val serverLabel = "${settings.serverURLText} · ${settings.folderDisplay}"
+    val usingServer = showServer && settings.isConfigured
     var showImportMenu by remember { mutableStateOf(false) }
     var importNotice by remember { mutableStateOf<ImportNotice?>(null) }
     var isImporting by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+
+    // 阅读记录同步：状态图标 / 手动同步 / 失败与冲突弹窗。
+    val syncUi by library.recordSync.collectAsState()
+    var conflictPrompt by remember { mutableStateOf<Pair<Book, SyncConflict>?>(null) }
+    var failurePrompt by remember { mutableStateOf<Triple<Book, String, Boolean>?>(null) }
+    var conflictBusy by remember { mutableStateOf(false) }
+
+    // 收藏夹：切换书库时重新 load；旧来源的结果不得更新当前 UI。
+    var collections by remember { mutableStateOf<List<ShelfCollection>>(emptyList()) }
+    var selectedCollectionId by remember { mutableStateOf<String?>(null) }
+    var collectionBusy by remember { mutableStateOf(false) }
+    var collectionError by remember { mutableStateOf<String?>(null) }
+    var showCreateCollection by remember { mutableStateOf(false) }
+    var createCollectionFor by remember { mutableStateOf<Book?>(null) }
+    var newCollectionName by remember { mutableStateOf("") }
+
+    fun settingsNow() = library.settingsStore.settings
+
+    fun sourceTag(): String {
+        val now = settingsNow()
+        return if (usingServer) "server|${now.serverURLText}|${now.normalizedFolderPath()}" else "local"
+    }
+
+    fun bookKeyOf(book: Book): String? {
+        val now = settingsNow()
+        val folder = if (book.originResolved == BookOrigin.server && now.isConfigured) {
+            now.normalizedFolderPath()
+        } else {
+            null
+        }
+        if (book.originResolved == BookOrigin.server && folder == null) return null
+        return ShelfCollection.bookKey(book.id, book.remotePath, folder)
+    }
+
+    fun collectionStoreFor(book: Book?): ShelfCollectionStore {
+        val now = settingsNow()
+        val wantsServer = book?.let { it.originResolved == BookOrigin.server } ?: usingServer
+        val useServer = wantsServer && now.isConfigured
+        return ShelfCollectionStore(
+            context,
+            library.smb,
+            if (useServer) now else null,
+            if (useServer) library.settingsStore.password else "",
+        )
+    }
+
+    fun applyCollections(updated: List<ShelfCollection>, requestedSource: String) {
+        if (sourceTag() != requestedSource) return
+        collections = updated
+        selectedCollectionId = selectedCollectionId?.takeIf { id -> updated.any { it.id == id } }
+        if (collectionError != null) collectionError = null
+    }
+
+    fun surfaceOutcome(book: Book, outcome: SyncOutcome) {
+        when (outcome) {
+            is SyncOutcome.Conflict ->
+                conflictPrompt = book to SyncConflict(outcome.local, outcome.remote)
+            is SyncOutcome.Pending -> failurePrompt = Triple(book, outcome.reason, true)
+            is SyncOutcome.Failed -> failurePrompt = Triple(book, outcome.reason, false)
+            is SyncOutcome.NotSyncable -> failurePrompt = Triple(book, outcome.reason, false)
+            else -> Unit
+        }
+    }
+
+    fun startSync(book: Book) {
+        val existing = syncUi[book.id]
+        if (existing?.state == BookSyncState.CONFLICT && existing.conflict != null) {
+            conflictPrompt = book to existing.conflict
+            return
+        }
+        scope.launch {
+            try {
+                surfaceOutcome(book, library.syncRecordNow(book))
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failurePrompt = Triple(book, e.message ?: "同步失败", true)
+            }
+        }
+    }
+
+    fun resolveConflict(book: Book, choice: ConflictChoice) {
+        if (conflictBusy) return
+        conflictBusy = true
+        scope.launch {
+            try {
+                surfaceOutcome(book, library.resolveRecordConflict(book, choice))
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failurePrompt = Triple(book, e.message ?: "同步失败", true)
+            } finally {
+                conflictBusy = false
+                conflictPrompt = null
+            }
+        }
+    }
+
+    fun toggleCollection(book: Book, collection: ShelfCollection) {
+        if (collectionBusy) return
+        val key = bookKeyOf(book)
+        if (key == null) {
+            collectionError = "服务器未配置，无法读写收藏夹"
+            return
+        }
+        val requested = sourceTag()
+        collectionBusy = true
+        scope.launch {
+            try {
+                val updated = collectionStoreFor(book).toggle(key, collection.id)
+                applyCollections(updated, requested)
+            } catch (e: Exception) {
+                collectionError = "收藏夹保存失败：${e.message ?: "未知错误"}"
+            } finally {
+                collectionBusy = false
+            }
+        }
+    }
+
+    fun createCollection(name: String) {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty() || collectionBusy) return
+        val requested = sourceTag()
+        val pendingBook = createCollectionFor
+        if (pendingBook != null && pendingBook.originResolved == BookOrigin.server && !settingsNow().isConfigured) {
+            collectionError = "服务器未配置，无法读写收藏夹"
+            return
+        }
+        collectionBusy = true
+        scope.launch {
+            try {
+                val updated = collectionStoreFor(pendingBook)
+                    .create(trimmed, pendingBook?.let { bookKeyOf(it) })
+                applyCollections(updated, requested)
+                showCreateCollection = false
+                createCollectionFor = null
+                newCollectionName = ""
+            } catch (e: Exception) {
+                collectionError = e.message ?: "收藏夹创建失败"
+            } finally {
+                collectionBusy = false
+            }
+        }
+    }
+
+    // 切换书库（本机 ↔ 服务器，或换服务器/目录）时重载收藏夹；旧请求结果丢弃。
+    LaunchedEffect(
+        showServer,
+        settings.serverURLText,
+        settings.normalizedFolderPath(),
+        settings.isConfigured,
+    ) {
+        val requested = sourceTag()
+        collections = emptyList()
+        selectedCollectionId = null
+        collectionError = null
+        if (showServer && !settings.isConfigured) return@LaunchedEffect
+        val result = runCatching { collectionStoreFor(null).load() }
+        if (sourceTag() != requested) return@LaunchedEffect
+        result.onSuccess { applyCollections(it, requested) }
+            .onFailure { collectionError = "收藏夹读取失败：${it.message ?: "未知错误"}" }
+    }
+
     val importLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
@@ -150,10 +348,17 @@ fun LibraryScreen(
         }
     }
 
-    val visibleBooks = remember(uiState.books, uiState.filter) {
-        library.filtered(uiState.books, uiState.filter)
-    }
-    val failure = (uiState.remote as? RemoteState.Failed)?.message
+    val sourceBooks = if (usingServer) library.booksForCurrentServer(uiState.books)
+        else uiState.books.filter { it.originResolved == BookOrigin.local }
+    val selectedCollection = collections.firstOrNull { it.id == selectedCollectionId }
+    val visibleBooks = library.sorted(
+        sourceBooks.filter(filter::matches).filter { book ->
+            val collection = selectedCollection ?: return@filter true
+            val key = bookKeyOf(book) ?: return@filter false
+            key in collection.bookKeys
+        }
+    )
+    val failure = if (usingServer) (uiState.remote as? RemoteState.Failed)?.message else null
 
     fun setListMode(value: Boolean) {
         isList = value
@@ -195,6 +400,31 @@ fun LibraryScreen(
                         title = "书库",
                         isWide = isWide,
                         applyHorizontalPadding = false,
+                        titleContent = {
+                            Row(
+                                modifier = Modifier.clickable { showSources = true },
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text("书库", fontSize = BooksTheme.largeTitle, fontWeight = FontWeight.Bold, maxLines = 1)
+                                Icon(Icons.Filled.KeyboardArrowDown, contentDescription = "选择书库位置")
+                            }
+                            DropdownMenu(expanded = showSources, onDismissRequest = { showSources = false }) {
+                                DropdownMenuItem(text = { Text("本机") }, onClick = {
+                                    showServer = false
+                                    filter = ShelfFilter.ALL
+                                    selectedCollectionId = null
+                                    showSources = false
+                                })
+                                if (settings.isConfigured) {
+                                    DropdownMenuItem(text = { Text(serverLabel) }, onClick = {
+                                        showServer = true
+                                        filter = ShelfFilter.ALL
+                                        selectedCollectionId = null
+                                        showSources = false
+                                    })
+                                }
+                            }
+                        },
                         actions = {
                             Box {
                                 HeaderCircleButton(
@@ -256,28 +486,28 @@ fun LibraryScreen(
                         },
                     )
                     Spacer(Modifier.height(12.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        listOf(
-                            LibraryFilter.ALL,
-                            LibraryFilter.LOCAL,
-                            LibraryFilter.SERVER,
-                            LibraryFilter.PDF,
-                        ).forEach { filter ->
-                            FilterChip(
-                                selected = uiState.filter == filter,
-                                onClick = { library.setFilter(filter) },
-                                label = { Text(filter.label, fontSize = 13.sp) },
-                            )
-                        }
+                    Text(
+                        if (usingServer) serverLabel else "本机",
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (filter != ShelfFilter.ALL) {
+                        Spacer(Modifier.height(8.dp))
+                        ActiveFilterChip(label = filter.label, onClear = { filter = ShelfFilter.ALL })
                     }
-                    if (uiState.filter in listOf(LibraryFilter.UNREAD, LibraryFilter.READING, LibraryFilter.FINISHED)) {
-                        Spacer(Modifier.height(16.dp))
+                    if (selectedCollection != null) {
+                        Spacer(Modifier.height(8.dp))
                         ActiveFilterChip(
-                            label = uiState.filter.label,
-                            onClear = { library.setFilter(LibraryFilter.ALL) },
+                            label = "收藏夹：${selectedCollection.name}",
+                            onClear = { selectedCollectionId = null },
+                        )
+                    }
+                    collectionError?.let { message ->
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            message,
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                     if (isList) {
@@ -312,12 +542,40 @@ fun LibraryScreen(
                     items = visibleBooks,
                     key = { _, book -> book.id },
                 ) { index, book ->
+                    var needsDownload by remember(book.id) { mutableStateOf(false) }
+                    LaunchedEffect(book.id, book.remotePath) {
+                        if (book.originResolved == BookOrigin.server) {
+                            // touch = false：列表渲染只是探测，不能刷新缓存 LRU。
+                            needsDownload = withContext(Dispatchers.IO) {
+                                library.parser.cachedFile(book, touch = false) == null
+                            }
+                        }
+                    }
+                    val syncState = syncUi[book.id]?.state
+                    val canSync = book.originResolved == BookOrigin.server
                     if (isList) {
                         Column {
                             LibraryListRow(
                                 book = book,
                                 onOpen = { onOpenBook(book) },
                                 onToggleFinished = { library.toggleFinished(it) },
+                                needsDownload = needsDownload,
+                                syncState = syncState,
+                                onSync = if (canSync) ({ startSync(book) }) else null,
+                                menuExtra = { target, closeMenu ->
+                                    ShelfCollectionsMenu(
+                                        collections = collections,
+                                        bookKey = bookKeyOf(target),
+                                        busy = collectionBusy,
+                                        onToggle = { toggleCollection(target, it) },
+                                        onCreate = {
+                                            createCollectionFor = target
+                                            newCollectionName = ""
+                                            showCreateCollection = true
+                                        },
+                                        closeMenu = closeMenu,
+                                    )
+                                },
                             )
                             if (index != visibleBooks.lastIndex) {
                                 HorizontalDivider(
@@ -331,6 +589,23 @@ fun LibraryScreen(
                             book = book,
                             onOpen = { onOpenBook(book) },
                             onToggleFinished = { library.toggleFinished(it) },
+                            needsDownload = needsDownload,
+                            syncState = syncState,
+                            onSync = if (canSync) ({ startSync(book) }) else null,
+                            menuExtra = { target, closeMenu ->
+                                ShelfCollectionsMenu(
+                                    collections = collections,
+                                    bookKey = bookKeyOf(target),
+                                    busy = collectionBusy,
+                                    onToggle = { toggleCollection(target, it) },
+                                    onCreate = {
+                                        createCollectionFor = target
+                                        newCollectionName = ""
+                                        showCreateCollection = true
+                                    },
+                                    closeMenu = closeMenu,
+                                )
+                            },
                         )
                     }
                 }
@@ -344,12 +619,29 @@ fun LibraryScreen(
                 containerColor = MaterialTheme.colorScheme.background,
             ) {
                 CollectionsSheet(
-                    readingCount = visibleCount(library, uiState.books, LibraryFilter.UNREAD),
-                    finishedCount = visibleCount(library, uiState.books, LibraryFilter.FINISHED),
-                    bookCount = uiState.books.size,
-                    pdfCount = visibleCount(library, uiState.books, LibraryFilter.PDF),
-                    onSelect = { filter ->
-                        library.setFilter(filter)
+                    books = sourceBooks,
+                    collections = collections,
+                    selectedCollectionId = selectedCollectionId,
+                    collectionBusy = collectionBusy,
+                    countFor = { collection ->
+                        sourceBooks.count { book ->
+                            val key = bookKeyOf(book)
+                            key != null && key in collection.bookKeys
+                        }
+                    },
+                    onSelect = { selected ->
+                        filter = selected
+                        selectedCollectionId = null
+                        showCollections = false
+                    },
+                    onSelectCollection = { collection ->
+                        selectedCollectionId = collection.id
+                        showCollections = false
+                    },
+                    onCreate = {
+                        createCollectionFor = null
+                        newCollectionName = ""
+                        showCreateCollection = true
                         showCollections = false
                     },
                     onDismiss = { showCollections = false },
@@ -368,13 +660,75 @@ fun LibraryScreen(
             },
         )
     }
-}
 
-private fun visibleCount(
-    library: LibraryRepository,
-    books: List<Book>,
-    filter: LibraryFilter,
-): Int = library.filtered(books, filter).size
+    conflictPrompt?.let { (book, conflict) ->
+        SyncConflictDialog(
+            book = book,
+            conflict = conflict,
+            onChoose = { resolveConflict(book, it) },
+            onDismiss = { if (!conflictBusy) conflictPrompt = null },
+            busy = conflictBusy,
+        )
+    }
+
+    failurePrompt?.let { (book, message, canRetry) ->
+        SyncFailureDialog(
+            book = book,
+            message = message,
+            canRetry = canRetry,
+            onRetry = {
+                failurePrompt = null
+                startSync(book)
+            },
+            onDismiss = { failurePrompt = null },
+        )
+    }
+
+    if (showCreateCollection) {
+        AlertDialog(
+            onDismissRequest = {
+                if (!collectionBusy) {
+                    showCreateCollection = false
+                    createCollectionFor = null
+                }
+            },
+            title = { Text("新建收藏夹", fontWeight = FontWeight.Bold) },
+            text = {
+                Column {
+                    OutlinedTextField(
+                        value = newCollectionName,
+                        onValueChange = { newCollectionName = it },
+                        placeholder = { Text("收藏夹名称") },
+                        singleLine = true,
+                    )
+                    createCollectionFor?.let { book ->
+                        Text(
+                            "创建后会把《${book.title}》加入这个收藏夹。",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 8.dp),
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !collectionBusy && newCollectionName.trim().isNotEmpty(),
+                    onClick = { createCollection(newCollectionName) },
+                ) { Text(if (collectionBusy) "正在保存…" else "创建") }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !collectionBusy,
+                    onClick = {
+                        showCreateCollection = false
+                        createCollectionFor = null
+                    },
+                ) { Text("取消") }
+            },
+        )
+    }
+}
 
 // MARK: - Header menu
 
@@ -519,6 +873,12 @@ private fun ServerFailureBanner(message: String) {
     }
 }
 
+@Composable
+private fun RemoteCloudIcon() {
+    Icon(Icons.Filled.CloudQueue, contentDescription = "尚未下载到本机",
+        tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(16.dp))
+}
+
 // MARK: - Grid cell
 
 @Composable
@@ -526,6 +886,10 @@ private fun LibraryGridCell(
     book: Book,
     onOpen: () -> Unit,
     onToggleFinished: (Book) -> Unit,
+    needsDownload: Boolean,
+    syncState: BookSyncState?,
+    onSync: (() -> Unit)?,
+    menuExtra: (@Composable (Book, () -> Unit) -> Unit)?,
 ) {
     Column(modifier = Modifier.fillMaxWidth()) {
         BookCover(
@@ -546,12 +910,21 @@ private fun LibraryGridCell(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Spacer(Modifier.weight(1f))
+            SyncStatusBadge(syncState, modifier = Modifier.padding(end = 5.dp), size = 14.dp)
+            if (needsDownload) RemoteCloudIcon()
             BookOverflowMenu(
                 book = book,
                 onToggleFinished = onToggleFinished,
                 iconSize = 13.dp,
                 touchWidth = 24.dp,
                 touchHeight = 20.dp,
+                syncState = syncState,
+                onSync = onSync,
+                extraMenu = if (menuExtra != null) {
+                    { closeMenu -> menuExtra(book, closeMenu) }
+                } else {
+                    null
+                },
             )
         }
     }
@@ -564,6 +937,10 @@ private fun LibraryListRow(
     book: Book,
     onOpen: () -> Unit,
     onToggleFinished: (Book) -> Unit,
+    needsDownload: Boolean,
+    syncState: BookSyncState?,
+    onSync: (() -> Unit)?,
+    menuExtra: (@Composable (Book, () -> Unit) -> Unit)?,
 ) {
     Row(
         modifier = Modifier
@@ -609,6 +986,8 @@ private fun LibraryListRow(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(start = 8.dp),
         )
+        SyncStatusBadge(syncState, modifier = Modifier.padding(start = 5.dp), size = 14.dp)
+        if (needsDownload) RemoteCloudIcon()
         BookOverflowMenu(
             book = book,
             onToggleFinished = onToggleFinished,
@@ -616,6 +995,13 @@ private fun LibraryListRow(
             iconSize = 13.dp,
             touchWidth = 28.dp,
             touchHeight = 32.dp,
+            syncState = syncState,
+            onSync = onSync,
+            extraMenu = if (menuExtra != null) {
+                { closeMenu -> menuExtra(book, closeMenu) }
+            } else {
+                null
+            },
         )
     }
 }
@@ -624,11 +1010,14 @@ private fun LibraryListRow(
 
 @Composable
 private fun CollectionsSheet(
-    readingCount: Int,
-    finishedCount: Int,
-    bookCount: Int,
-    pdfCount: Int,
-    onSelect: (LibraryFilter) -> Unit,
+    books: List<Book>,
+    collections: List<ShelfCollection>,
+    selectedCollectionId: String?,
+    collectionBusy: Boolean,
+    countFor: (ShelfCollection) -> Int,
+    onSelect: (ShelfFilter) -> Unit,
+    onSelectCollection: (ShelfCollection) -> Unit,
+    onCreate: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     Column(modifier = Modifier.fillMaxWidth().padding(bottom = 32.dp)) {
@@ -651,56 +1040,97 @@ private fun CollectionsSheet(
             )
         }
 
-        CollectionsRow(
-            icon = Icons.Filled.BookmarkBorder,
-            title = "想读",
-            count = readingCount,
-            onClick = { onSelect(LibraryFilter.UNREAD) },
-        )
-        CollectionsRow(
-            icon = Icons.Filled.CheckCircle,
-            title = "已读完",
-            count = finishedCount,
-            onClick = { onSelect(LibraryFilter.FINISHED) },
-        )
-        CollectionsRow(
-            icon = Icons.Filled.Book,
-            title = "图书",
-            count = bookCount,
-            onClick = { onSelect(LibraryFilter.ALL) },
-        )
-        CollectionsRow(
-            icon = Icons.Filled.PictureAsPdf,
-            title = "PDF",
-            count = pdfCount,
-            onClick = { onSelect(LibraryFilter.PDF) },
-        )
+        listOf(ShelfFilter.FINISHED to Icons.Filled.CheckCircle, ShelfFilter.UNFINISHED to Icons.Filled.BookmarkBorder)
+            .forEach { (filter, icon) ->
+                CollectionsRow(icon, filter.label, books.count(filter::matches)) { onSelect(filter) }
+            }
+        HorizontalDivider(modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp))
+        listOf(ShelfFilter.PDF to Icons.Filled.PictureAsPdf, ShelfFilter.EPUB to Icons.Filled.Book)
+            .forEach { (filter, icon) ->
+                CollectionsRow(icon, filter.label, books.count(filter::matches)) { onSelect(filter) }
+            }
 
-        HorizontalDivider(
-            modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
-            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f),
-        )
-
+        HorizontalDivider(modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp))
         Text(
-            text = "我的合集",
-            fontSize = 20.sp,
-            fontWeight = FontWeight.Bold,
-            color = MaterialTheme.colorScheme.onBackground,
-            modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+            text = "收藏夹",
+            fontSize = 13.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
         )
-        CollectionsRow(
-            icon = Icons.Filled.BookmarkBorder,
-            title = "2026 未读",
-            count = readingCount,
-            onClick = { onSelect(LibraryFilter.UNREAD) },
+        CollectionsRow(Icons.Filled.CreateNewFolder, "新建收藏夹", 0, enabled = !collectionBusy) {
+            onCreate()
+        }
+        collections.forEach { collection ->
+            CollectionsRow(
+                icon = Icons.Filled.Folder,
+                title = collection.name,
+                count = countFor(collection),
+                selected = collection.id == selectedCollectionId,
+                enabled = !collectionBusy,
+            ) { onSelectCollection(collection) }
+        }
+    }
+}
+
+/** 书籍「更多」菜单里的收藏夹段落：加入/移出 + 新建（新建时可顺手把本书放进去）。 */
+@Composable
+private fun ShelfCollectionsMenu(
+    collections: List<ShelfCollection>,
+    bookKey: String?,
+    busy: Boolean,
+    onToggle: (ShelfCollection) -> Unit,
+    onCreate: () -> Unit,
+    closeMenu: () -> Unit,
+) {
+    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+    Text(
+        text = "收藏夹",
+        fontSize = 13.sp,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+    )
+    if (bookKey == null) {
+        DropdownMenuItem(
+            text = { Text("服务器未配置，无法读写收藏夹", fontSize = 13.sp) },
+            enabled = false,
+            onClick = {},
         )
-        CollectionsRow(
-            icon = Icons.Filled.Book,
-            title = "我的图书",
-            count = bookCount,
-            onClick = { onSelect(LibraryFilter.ALL) },
+        return
+    }
+    collections.forEach { collection ->
+        val inCollection = bookKey in collection.bookKeys
+        DropdownMenuItem(
+            text = {
+                Text(
+                    if (inCollection) "移出「${collection.name}」" else "加入「${collection.name}」",
+                    fontSize = 14.sp,
+                )
+            },
+            trailingIcon = {
+                if (inCollection) {
+                    Icon(
+                        imageVector = Icons.Filled.Check,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            },
+            enabled = !busy,
+            onClick = {
+                closeMenu()
+                onToggle(collection)
+            },
         )
     }
+    DropdownMenuItem(
+        text = { Text("新建收藏夹…", fontSize = 14.sp) },
+        enabled = !busy,
+        onClick = {
+            closeMenu()
+            onCreate()
+        },
+    )
 }
 
 @Composable
@@ -708,12 +1138,14 @@ private fun CollectionsRow(
     icon: ImageVector,
     title: String,
     count: Int,
+    selected: Boolean = false,
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
+            .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 20.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -721,13 +1153,13 @@ private fun CollectionsRow(
         Icon(
             imageVector = icon,
             contentDescription = null,
-            tint = MaterialTheme.colorScheme.onBackground,
+            tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onBackground,
             modifier = Modifier.size(18.dp),
         )
         Text(
             text = title,
             fontSize = 17.sp,
-            color = MaterialTheme.colorScheme.onBackground,
+            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onBackground,
             modifier = Modifier.weight(1f),
         )
         Text(

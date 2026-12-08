@@ -10,6 +10,7 @@ import java.net.URLDecoder
 import java.nio.ByteBuffer
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
+import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import javax.xml.parsers.DocumentBuilderFactory
 
@@ -33,9 +34,10 @@ object EpubParser {
             val opfPath = findOpfPath(zip) ?: return EpubMeta(null, null, null, emptyList())
             val opfBytes = readEntry(zip, opfPath) ?: return EpubMeta(null, null, null, emptyList())
             val baseDir = opfPath.substringBeforeLast('/', "")
-            val doc = DocumentBuilderFactory.newInstance().apply {
-                isNamespaceAware = true
-            }.newDocumentBuilder().parse(InputSource(ByteArrayInputStream(opfBytes)))
+            // OPF 是坏 XML 时只丢元数据 / spine，不能把整本书判成「导入失败」：
+            // chapters() 会退到「zip 里所有 html」兜底，正文仍然读得出来。
+            val doc = runCatching { newDocumentBuilder().parse(InputSource(ByteArrayInputStream(opfBytes))) }
+                .getOrNull() ?: return EpubMeta(null, null, null, emptyList())
 
             fun textOf(tag: String): String? =
                 doc.getElementsByTagNameNS("*", tag).item(0)?.textContent?.trim()?.ifEmpty { null }
@@ -103,6 +105,8 @@ object EpubParser {
     data class Chapter(
         val title: String,
         val text: String,
+        /** 章节稳定标识：spine 归一化 zip 路径（PDF 为 `pdf/<页下标>`）。跨端续读/标注锚点。 */
+        val key: String = "",
         val links: List<EpubLink> = emptyList(),
         val anchors: Map<String, Int> = emptyMap(),
     )
@@ -124,6 +128,8 @@ object EpubParser {
         val text: String,
         val rawLinks: List<RawLink>,
         val anchors: Map<String, Int>,
+        /** 归一化 zip 路径：两端一致的章节稳定标识（OPF href 可能带 %20，条目名带空格）。 */
+        val key: String,
     )
 
     private data class LinkedHtml(
@@ -150,6 +156,7 @@ object EpubParser {
                         text = text,
                         rawLinks = parsed.links,
                         anchors = parsed.anchors,
+                        key = normalizeZipPath(entry),
                     )
                 )
             }
@@ -158,10 +165,16 @@ object EpubParser {
             // spine 坏掉时退化为「manifest 里所有 HTML，按文件名排序」；此时链接全部禁用（iOS 同样处理）。
             val fallback = ArrayList<DraftChapter>()
             zip.entries().asSequence()
-                .filter { it.name.endsWith(".xhtml") || it.name.endsWith(".html") || it.name.endsWith(".htm") }
+                .filter { !it.isDirectory }
+                .filter {
+                    // 扩展名大小写不敏感：`CH1.XHTML` 也是正文。
+                    val lower = it.name.lowercase()
+                    lower.endsWith(".xhtml") || lower.endsWith(".html") || lower.endsWith(".htm")
+                }
                 .sortedBy { it.name }
                 .forEach { e ->
-                    val html = decodeChapterText(zip.getInputStream(e).readBytes())
+                    val bytes = readBytes(zip, e) ?: return@forEach
+                    val html = decodeChapterText(bytes)
                     val parsed = linkedHtml(html)
                     if (parsed.text.isNotBlank()) {
                         fallback.add(
@@ -171,11 +184,12 @@ object EpubParser {
                                 text = parsed.text,
                                 rawLinks = parsed.links,
                                 anchors = parsed.anchors,
+                                key = normalizeZipPath(e.name),
                             )
                         )
                     }
                 }
-            return fallback.map { Chapter(it.title, it.text, emptyList(), it.anchors) }
+            return fallback.map { Chapter(it.title, it.text, key = it.key, anchors = it.anchors) }
         }
     }
 
@@ -204,7 +218,7 @@ object EpubParser {
                 }
                 EpubLink(raw.start, raw.length, target, anchor)
             }
-            result.add(Chapter(chapter.title, chapter.text, links, chapter.anchors))
+            result.add(Chapter(chapter.title, chapter.text, key = chapter.key, links = links, anchors = chapter.anchors))
         }
         return result
     }
@@ -233,11 +247,25 @@ object EpubParser {
         }
     }
 
+    /**
+     * EPUB 是不可信输入：关掉外部实体 / 外部 DTD 解析，防止 `<!ENTITY xxe SYSTEM "file://…">`
+     * 把本机文件读进书名或正文。各平台解析器不认某些 feature 时静默跳过。
+     */
+    private fun newDocumentBuilder(): javax.xml.parsers.DocumentBuilder {
+        val factory = DocumentBuilderFactory.newInstance().apply {
+            isNamespaceAware = true
+            runCatching { setFeature("http://xml.org/sax/features/external-general-entities", false) }
+            runCatching { setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
+            runCatching { setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false) }
+            runCatching { isExpandEntityReferences = false }
+        }
+        return factory.newDocumentBuilder()
+    }
+
     private fun findOpfPath(zip: ZipFile): String? {
         val bytes = readEntry(zip, containerPath) ?: return null
         return runCatching {
-            val doc = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
-                .newDocumentBuilder()
+            val doc = newDocumentBuilder()
                 .parse(InputSource(ByteArrayInputStream(bytes)))
             val nodes = doc.getElementsByTagNameNS("*", "rootfile")
             for (i in 0 until nodes.length) {
@@ -249,10 +277,37 @@ object EpubParser {
         }.getOrNull()
     }
 
+    /**
+     * 按 OPF/container 里的路径读 zip 条目。
+     *
+     * 路径的历史处理是「先百分号解码」，而 zip 条目名可能是原样带转义的
+     * （`Chap%201.xhtml`）。精确查找一旦落空，整章正文会被静默跳过 ——
+     * 这里再按归一化名字（顺便处理反斜杠 / `..` / 大小写）兜底命中。
+     * 解码本身也要防坏转义：`URLDecoder` 遇到孤立的 `%` 会抛 IllegalArgumentException。
+     */
     private fun readEntry(zip: ZipFile, path: String): ByteArray? {
-        val entry = zip.getEntry(path) ?: zip.getEntry(URLDecoder.decode(path, "UTF-8")) ?: return null
-        return zip.getInputStream(entry).readBytes()
+        zip.getEntry(path)?.let { return readBytes(zip, it) }
+        val decoded = runCatching { percentDecode(path) }.getOrNull()
+        if (decoded != null && decoded != path) {
+            zip.getEntry(decoded)?.let { return readBytes(zip, it) }
+        }
+        val wanted = normalizeZipPath(path)
+        var caseInsensitive: ZipEntry? = null
+        val entries = zip.entries()
+        while (entries.hasMoreElements()) {
+            val entry = entries.nextElement()
+            if (entry.isDirectory) continue
+            val normalized = normalizeZipPath(entry.name)
+            if (normalized == wanted) return readBytes(zip, entry)
+            if (caseInsensitive == null && normalized.equals(wanted, ignoreCase = true)) {
+                caseInsensitive = entry
+            }
+        }
+        return caseInsensitive?.let { readBytes(zip, it) }
     }
+
+    private fun readBytes(zip: ZipFile, entry: ZipEntry): ByteArray? =
+        runCatching { zip.getInputStream(entry).readBytes() }.getOrNull()
 
     private fun resolve(baseDir: String, href: String): String {
         val decoded = percentDecode(href.substringBefore('#')).replace('\\', '/')
@@ -417,12 +472,26 @@ object EpubParser {
             .replace("&quot;", "\"")
             .replace("&apos;", "'")
             .replace("&#39;", "'")
+            .replace("&mdash;", "—")
+            .replace("&ndash;", "–")
+            .replace("&hellip;", "…")
+            .replace("&ldquo;", "“")
+            .replace("&rdquo;", "”")
+            .replace("&lsquo;", "‘")
+            .replace("&rsquo;", "’")
+        // 越界 / 代理区码点不能让字符静默消失（iOS 保留原始实体文本），
+        // 只能整段保留 `&#x110000;` 这种原文。
         out = Regex("&#x([0-9a-fA-F]+);").replace(out) { m ->
-            runCatching { String(Character.toChars(m.groupValues[1].toInt(16))) }.getOrDefault("")
+            numericEntity(m.groupValues[1], 16) ?: m.value
         }
         out = Regex("&#([0-9]+);").replace(out) { m ->
-            runCatching { String(Character.toChars(m.groupValues[1].toInt())) }.getOrDefault("")
+            numericEntity(m.groupValues[1], 10) ?: m.value
         }
         return out
+    }
+
+    private fun numericEntity(raw: String, radix: Int): String? {
+        val code = raw.toIntOrNull(radix) ?: return null
+        return runCatching { String(Character.toChars(code)) }.getOrNull()
     }
 }

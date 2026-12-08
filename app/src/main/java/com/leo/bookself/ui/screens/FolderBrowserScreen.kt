@@ -32,7 +32,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
+import androidx.activity.compose.BackHandler
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -44,7 +45,7 @@ import com.leo.bookself.model.ServerSettingsStore
 import com.leo.bookself.services.RemoteEntry
 import com.leo.bookself.services.SmbClient
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
 
 /**
@@ -59,23 +60,32 @@ fun FolderBrowserScreen(
     onSelect: (String) -> Unit,
 ) {
     val settings = settingsStore.settings
-    var path by remember { mutableStateOf(settings.normalizedFolderPath()) }
+    val initialPath = settings.normalizedFolderPath()
+    var path by rememberSaveable(initialPath) { mutableStateOf(initialPath) }
+    var retry by remember { mutableStateOf(0) }
+    var loadedPath by remember { mutableStateOf<String?>(null) }
+    val canGoBack = path != initialPath && path.startsWith(initialPath.trimEnd('/') + "/")
+    val parent = { path = path.substringBeforeLast('/', "").ifEmpty { "/" } }
+    BackHandler(enabled = canGoBack, onBack = parent)
     var entries by remember { mutableStateOf<List<RemoteEntry>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
     // 双击 / 连点「选择」只算一次（否则会并发跑两遍建目录 + 刷新书库）。
     var didSelect by remember { mutableStateOf(false) }
-    val scope = rememberCoroutineScope()
-
-    suspend fun load() {
+    LaunchedEffect(path, retry) {
+        val requestedPath = path
         loading = true
         error = null
         try {
             val all = withContext(Dispatchers.IO) {
-                smb.list(settings, settingsStore.password, path)
+                smb.list(settings, settingsStore.password, requestedPath)
             }
             entries = all.filter { it.isDirectory }.sortedBy { it.name.lowercase() }
+            loadedPath = requestedPath
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
+            loadedPath = requestedPath
             error = "读取文件夹失败：${e.message ?: e.javaClass.simpleName}"
             entries = emptyList()
         } finally {
@@ -83,9 +93,7 @@ fun FolderBrowserScreen(
         }
     }
 
-    LaunchedEffect(path, settings.host, settings.share) {
-        load()
-    }
+    val awaitingDirectory = loading || loadedPath != path
 
     Column(
         modifier = Modifier
@@ -94,7 +102,7 @@ fun FolderBrowserScreen(
     ) {
         Spacer(Modifier.height(16.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onBack) {
+            IconButton(onClick = if (canGoBack) parent else onBack) {
                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
             }
             Text(
@@ -109,7 +117,7 @@ fun FolderBrowserScreen(
                     didSelect = true
                     onSelect(path)
                 },
-                enabled = !loading && error == null && !didSelect,
+                enabled = !awaitingDirectory && error == null && !didSelect,
             ) {
                 Text("选择", fontWeight = FontWeight.SemiBold)
             }
@@ -145,7 +153,7 @@ fun FolderBrowserScreen(
                     }
                 }
 
-                if (loading) {
+                if (awaitingDirectory) {
                     Box(Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) {
                         CircularProgressIndicator()
                     }
@@ -162,7 +170,7 @@ fun FolderBrowserScreen(
                             fontSize = 14.sp,
                         )
                         TextButton(
-                            onClick = { scope.launch { load() } },
+                            onClick = { loading = true; retry += 1 },
                             contentPadding = PaddingValues(horizontal = 0.dp, vertical = 4.dp),
                         ) {
                             Text("重试", fontWeight = FontWeight.SemiBold)

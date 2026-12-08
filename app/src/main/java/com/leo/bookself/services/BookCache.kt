@@ -5,6 +5,9 @@ import com.leo.bookself.model.CacheLimitOption
 import com.leo.bookself.model.ServerSettings
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 
 /**
  * On-device LRU cache for downloaded books and cover images.
@@ -12,8 +15,17 @@ import java.io.File
  * Eviction sorts by lastModified ascending; `cachedFile` refreshes mtime on a
  * hit, so recently opened books are evicted last. Files modified in the last
  * 60 seconds are never evicted (protects a book being opened right now).
+ *
+ * 缓存 key = 服务端身份 + 书在共享里的相对路径（见 [serverCacheIdentity]）。
+ * 只按相对路径做 key 时，两台服务器的同名同路径书会共用一份缓存文件：
+ * 换服务器后详情页显示「已下载」，打开却是另一台服务器的内容。缓存本身按设备隔离，
+ * 不带身份的旧文件在升级后只会退化成「没下载过」，重新下载即可。
  */
-class BookCache(context: Context) {
+class BookCache private constructor(
+    private val root: File,
+    initialLimit: Long,
+    private val identityProvider: () -> String,
+) {
     data class Usage(
         val totalBytes: Long,
         val booksBytes: Long,
@@ -22,22 +34,30 @@ class BookCache(context: Context) {
         val fileCount: Int,
     )
 
-    private val root = File(context.cacheDir, "BookCache")
-    private val booksDir = File(root, "Books").apply { mkdirs() }
-    private val coversDir = File(root, "Covers").apply { mkdirs() }
-    private val prefs = context.getSharedPreferences("bookself", Context.MODE_PRIVATE)
-
     /** 冷启动就按用户上次在设置里选的档位，而不是写死 300 MB（iOS `persistedLimit`）。 */
-    var limitBytes: Long = cacheLimitFromStoredSettings(
-        prefs.getString("bookself.serverSettings", null)
+    constructor(context: Context) : this(
+        root = File(context.cacheDir, "BookCache"),
+        initialLimit = cacheLimitFromStoredSettings(settingsRaw(context)),
+        identityProvider = { serverCacheIdentityFromRaw(settingsRaw(context)) },
     )
+
+    private val booksDir = File(root, "Books")
+    private val coversDir = File(root, "Covers")
+    private val tmpDir = File(root, "Tmp")
+
+    @Volatile
+    var limitBytes: Long = initialLimit.coerceAtLeast(0)
         private set
 
     private val coverExtensions = setOf("jpg", "jpeg", "png", "heic", "heif", "webp", "gif", "bmp", "tif", "tiff")
 
+    init {
+        ensureDirs()
+    }
+
     fun usage(): Usage {
-        val books = booksDir.walkTopDown().filter { it.isFile }.toList()
-        val covers = coversDir.walkTopDown().filter { it.isFile }.toList()
+        val books = cachedFiles(booksDir)
+        val covers = cachedFiles(coversDir)
         val all = books + covers
         return Usage(
             totalBytes = all.sumOf { it.length() },
@@ -53,51 +73,126 @@ class BookCache(context: Context) {
         evict()
     }
 
-    private fun dirFor(extension: String): File =
-        if (extension.lowercase() in coverExtensions) coversDir else booksDir
+    /**
+     * 缓存文件路径。扩展名处理与 iOS `BookCache.fileURL` 一致：
+     * 去空白 / 去前导点 / 小写；空扩展名不拼尾点。
+     */
+    internal fun fileFor(key: String, extension: String): File =
+        File(dirFor(extension), cacheFileName(key, extension))
 
-    private fun cacheFile(key: String, extension: String): File {
-        val name = Hashing.sha256Hex(key).take(32) + "." + extension.lowercase()
-        return File(dirFor(extension), name)
+    internal fun cacheFileName(key: String, extension: String): String {
+        val ext = normalizeCacheExtension(extension)
+        val base = Hashing.sha256Hex(scopedKey(key)).take(32)
+        return if (ext.isEmpty()) base else "$base.$ext"
     }
 
-    @Throws(java.io.IOException::class)
+    private fun scopedKey(key: String): String {
+        val identity = runCatching { identityProvider() }.getOrNull().orEmpty()
+        return if (identity.isEmpty()) key else "$identity\u0000$key"
+    }
+
+    private fun dirFor(extension: String): File =
+        if (normalizeCacheExtension(extension) in coverExtensions) coversDir else booksDir
+
+    /**
+     * 写入缓存：先写同目录外的临时文件，再原子替换目标。
+     * 替换失败时旧文件保持原样（不会出现「删了旧的、新的又没写进去」）。
+     */
+    @Throws(IOException::class)
     fun store(data: ByteArray, key: String, fileExtension: String): File {
-        if (data.isEmpty()) throw java.io.IOException("空文件不能写入缓存")
-        val file = cacheFile(key, fileExtension)
-        val temp = File(file.parentFile, file.name + ".tmp")
-        temp.writeBytes(data)
-        if (file.exists()) file.delete()
-        if (!temp.renameTo(file)) throw java.io.IOException("缓存写入失败")
-        evict()
-        return file
+        if (data.isEmpty()) throw IOException("空文件不能写入缓存")
+        ensureDirs()
+        val target = fileFor(key, fileExtension)
+        val temp = File(tmpDir, target.name + "-" + System.nanoTime() + ".tmp")
+        try {
+            temp.writeBytes(data)
+            try {
+                Files.move(temp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            } catch (e: IOException) {
+                throw IOException("缓存写入失败", e)
+            }
+        } finally {
+            if (temp.exists()) temp.delete()
+        }
+        // 新文件保护：单个文件就超过上限时也要留着，否则返回的 File 当场失效。
+        evict(preserving = setOf(target))
+        return target
     }
 
     /** Cache hit refreshes lastModified (LRU touch) and returns the file. */
-    fun cachedFile(key: String, fileExtension: String): File? {
-        val file = cacheFile(key, fileExtension)
+    fun cachedFile(key: String, fileExtension: String, touch: Boolean = true): File? {
+        val file = fileFor(key, fileExtension)
         if (!file.isFile) return null
-        file.setLastModified(System.currentTimeMillis())
+        // 0 字节 = 上次写入中断留下的残骸，当成未缓存并清掉，否则阅读器只会「解析失败」。
+        if (file.length() <= 0) {
+            file.delete()
+            return null
+        }
+        if (touch) file.setLastModified(System.currentTimeMillis())
         return file
     }
 
     fun clear() {
-        booksDir.listFiles()?.forEach { it.delete() }
-        coversDir.listFiles()?.forEach { it.delete() }
+        for (dir in listOf(booksDir, coversDir, tmpDir)) {
+            dir.listFiles()?.forEach { runCatching { it.deleteRecursively() } }
+        }
+        ensureDirs()
     }
 
-    fun evict() {
-        val files = (booksDir.listFiles() ?: emptyArray()) + (coversDir.listFiles() ?: emptyArray())
+    fun evict(preserving: Set<File> = emptySet()) {
+        purgeStaleTemps()
+        val files = cachedFiles(booksDir) + cachedFiles(coversDir)
         var total = files.sumOf { it.length() }
         val now = System.currentTimeMillis()
-        files.sortedBy { it.lastModified() }.forEach { file ->
-            if (total <= limitBytes) return@forEach
-            if (now - file.lastModified() < 60_000L) return@forEach
+        for (file in files.sortedBy { it.lastModified() }) {
+            if (total <= limitBytes) break
+            if (file in preserving) continue
+            if (now - file.lastModified() < FRESH_WINDOW_MS) continue
             val length = file.length()
             if (file.delete()) total -= length
         }
     }
+
+    private fun cachedFiles(dir: File): List<File> =
+        dir.listFiles()?.filter { it.isFile && !isTempName(it.name) } ?: emptyList()
+
+    /** 写缓存中断留下的临时文件：不计入占用，超过保护窗口就清掉。 */
+    private fun purgeStaleTemps() {
+        val now = System.currentTimeMillis()
+        for (dir in listOf(booksDir, coversDir, tmpDir)) {
+            dir.listFiles()?.forEach { file ->
+                if (isTempName(file.name) && now - file.lastModified() > FRESH_WINDOW_MS) file.delete()
+            }
+        }
+    }
+
+    private fun isTempName(name: String) = name.endsWith(".tmp")
+
+    private fun ensureDirs() {
+        for (dir in listOf(booksDir, coversDir, tmpDir)) {
+            if (!dir.isDirectory) dir.mkdirs()
+        }
+    }
+
+    companion object {
+        private const val FRESH_WINDOW_MS = 60_000L
+
+        /** JVM 单测入口：不依赖 Android Context（root 用真实临时目录）。 */
+        internal fun forTesting(
+            root: File,
+            limitBytes: Long = CacheLimitOption.DEFAULT.bytes,
+            identity: () -> String = { "" },
+        ): BookCache = BookCache(root, limitBytes, identity)
+    }
 }
+
+private fun settingsRaw(context: Context): String? =
+    context.getSharedPreferences("bookself", Context.MODE_PRIVATE)
+        .getString("bookself.serverSettings", null)
+
+/** 扩展名规范化，与 iOS `normalizedExtension` 同语义。 */
+internal fun normalizeCacheExtension(raw: String): String =
+    raw.trim().trim('.').lowercase()
 
 private val storedSettingsJson = Json { ignoreUnknownKeys = true }
 
@@ -111,4 +206,26 @@ internal fun cacheLimitFromStoredSettings(raw: String?): Long {
         storedSettingsJson.decodeFromString<ServerSettings>(raw)
     }.getOrNull() ?: return CacheLimitOption.DEFAULT.bytes
     return stored.cacheLimitBytes.takeIf { it > 0 } ?: CacheLimitOption.DEFAULT.bytes
+}
+
+/**
+ * 缓存 key 的服务端身份：`smb://host:port/share/folder`。
+ * 不含用户名 / 密码 —— 换密码不该让整库下载缓存失效。
+ * 未配置服务器时返回空串，保持旧文件名（单机/首次配置前视为同一来源）。
+ */
+internal fun serverCacheIdentity(host: String, port: Int, share: String, folderPath: String): String {
+    val trimmedHost = host.trim()
+    val trimmedShare = share.trim()
+    if (trimmedHost.isEmpty() || trimmedShare.isEmpty()) return ""
+    val folder = folderPath.trim().trim('/')
+    val path = if (folder.isEmpty()) "/" else "/$folder"
+    return "smb://$trimmedHost:$port/$trimmedShare$path"
+}
+
+internal fun serverCacheIdentityFromRaw(raw: String?): String {
+    if (raw.isNullOrBlank()) return ""
+    val stored = runCatching {
+        storedSettingsJson.decodeFromString<ServerSettings>(raw)
+    }.getOrNull() ?: return ""
+    return serverCacheIdentity(stored.host, stored.port, stored.share, stored.folderPath)
 }

@@ -148,6 +148,94 @@ internal fun isRecordNewer(candidate: String, reference: String): Boolean {
     return if (a != null && b != null) a.isAfter(b) else candidate > reference
 }
 
+/**
+ * 本机同步元数据：每个 bookKey 一份「上次成功同步的基线」和一份「待重试的暂存」。
+ * 落在 `filesDir/Records/SyncMeta/{base,pending}/<key>.json`，纯本机、不进侧车格式，
+ * 服务器与其他设备看不到；断网时暂存、恢复后由 `BookRecordSyncer.retryPending` 重放。
+ *
+ * 全部异常吞掉并返回 null / 静默：元数据损坏只影响「下次是否误判冲突」，绝不影响正文
+ * 与侧车记录本身；下次同步会重新写基线自愈。
+ */
+class FileSyncMetaStore(private val root: java.io.File) : SyncMetaStore {
+    private val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+        explicitNulls = false
+        prettyPrint = true
+    }
+    private val baseDir = java.io.File(root, "base")
+    private val pendingDir = java.io.File(root, "pending")
+
+    private fun fileFor(dir: java.io.File, bookKey: String): java.io.File =
+        java.io.File(dir, fileName(bookKey) + ".json")
+
+    override fun readBaseline(bookKey: String): BookRecord? =
+        readJson(fileFor(baseDir, bookKey))
+
+    override fun writeBaseline(bookKey: String, record: BookRecord) {
+        writeJson(fileFor(baseDir, bookKey), json.encodeToString(record))
+    }
+
+    override fun clearBaseline(bookKey: String) {
+        runCatching { fileFor(baseDir, bookKey).delete() }
+    }
+
+    override fun readPending(bookKey: String): PendingEdit? =
+        readJson(fileFor(pendingDir, bookKey))
+
+    override fun writePending(bookKey: String, edit: PendingEdit) {
+        writeJson(fileFor(pendingDir, bookKey), json.encodeToString(edit))
+    }
+
+    override fun clearPending(bookKey: String) {
+        runCatching { fileFor(pendingDir, bookKey).delete() }
+    }
+
+    private inline fun <reified T> readJson(file: java.io.File): T? {
+        if (!file.isFile) return null
+        return runCatching {
+            val text = file.readText()
+            if (text.isBlank()) null else json.decodeFromString<T>(text)
+        }.getOrNull()
+    }
+
+    private fun writeJson(file: java.io.File, text: String) {
+        runCatching {
+            file.parentFile?.mkdirs()
+            val temp = java.io.File(file.parentFile, file.name + ".tmp")
+            temp.writeText(text)
+            runCatching {
+                java.nio.file.Files.move(
+                    temp.toPath(), file.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                )
+            }.onFailure {
+                java.nio.file.Files.move(
+                    temp.toPath(), file.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                )
+            }
+        }.onFailure { e ->
+            android.util.Log.e("Bookself", "同步元数据写入失败：${e.message}", e)
+        }
+    }
+
+    companion object {
+        /** bookKey 正常是 hex；异常输入过滤成文件名安全字符，避免拼出 `../`。 */
+        fun fileName(bookKey: String): String {
+            val safe = bookKey.trim().filter { ch ->
+                ch.code < 128 && (ch.isLetterOrDigit() || ch == '-' || ch == '_')
+            }
+            return safe.ifEmpty { Hashing.sha256Hex(bookKey.trim()).take(24) }
+        }
+
+        /** 与 LocalRecordStore 一致的本机目录布局（`filesDir/Records`）。 */
+        fun forContext(context: Context): FileSyncMetaStore =
+            FileSyncMetaStore(java.io.File(context.filesDir, "Records/SyncMeta"))
+    }
+}
+
 @kotlinx.serialization.Serializable
 private data class LegacyBookmark(
     val id: String? = null,

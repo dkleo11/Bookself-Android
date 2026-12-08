@@ -10,7 +10,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.lifecycleScope
 import com.leo.bookself.design.BookselfTheme
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -25,6 +27,7 @@ class MainActivity : ComponentActivity() {
             BookselfTheme(appearanceMode = appearance) {
                 BookselfRoot(
                     repository = app.repository,
+                    updateChecker = app.updateChecker,
                     appearanceMode = appearance,
                     onAppearanceMode = { mode ->
                         appearance = mode
@@ -33,5 +36,12 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    /// 启动与每次回到前台都走一遍自动检查；内部按两小时节流，并尊重「自动检查更新」开关。
+    override fun onResume() {
+        super.onResume()
+        val checker = (application as BookselfApp).updateChecker
+        lifecycleScope.launch { checker.checkIfDue() }
     }
 }

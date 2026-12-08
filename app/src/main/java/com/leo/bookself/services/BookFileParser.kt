@@ -21,8 +21,8 @@ class BookFileParser(
     fun localFile(book: Book): File? =
         book.fileName?.let { File(context.filesDir, "Books/$it") }?.takeIf { it.isFile }
 
-    fun cachedFile(book: Book): File? =
-        book.remotePath?.let { cache.cachedFile(it, book.format.name) }
+    fun cachedFile(book: Book, touch: Boolean = true): File? =
+        book.remotePath?.let { cache.cachedFile(it, book.format.name, touch = touch) }
 
     fun fileFor(book: Book): File? = localFile(book) ?: cachedFile(book)
 

@@ -45,6 +45,8 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -79,6 +81,8 @@ import com.leo.bookself.design.BooksTheme
 import com.leo.bookself.model.CacheLimitOption
 import com.leo.bookself.model.ServerSettings
 import com.leo.bookself.services.BookCache
+import com.leo.bookself.services.UpdateChecker
+import com.leo.bookself.ui.components.AppIconSection
 import com.leo.bookself.ui.components.ScreenTitleRow
 import com.leo.bookself.ui.components.isWideLayout
 import kotlinx.coroutines.Dispatchers
@@ -99,6 +103,7 @@ private const val APPEARANCE_KEY = "bookself.appearanceMode"
 @Composable
 fun SettingsScreen(
     library: LibraryRepository,
+    updateChecker: UpdateChecker,
     appearanceMode: String,
     onAppearanceChange: (String) -> Unit,
     onBrowseFolders: () -> Unit,
@@ -121,19 +126,40 @@ fun SettingsScreen(
     var portText by remember { mutableStateOf(settings.port.toString()) }
     var appearance by remember { mutableStateOf(appearanceMode) }
     var goalMinutes by remember { mutableStateOf(readingPlan.dailyGoalMinutes) }
+    var readingTimeBusy by remember { mutableStateOf(false) }
+    var readingTimeStatus by remember { mutableStateOf<String?>(null) }
     var usage by remember { mutableStateOf<BookCache.Usage?>(null) }
     var showClearConfirm by remember { mutableStateOf(false) }
     var cacheMenuExpanded by remember { mutableStateOf(false) }
     var isTesting by remember { mutableStateOf(false) }
     var testStatus by remember { mutableStateOf<String?>(null) }
     var testFailed by remember { mutableStateOf(false) }
-    // 与 iOS 的 CFBundleShortVersionString 对齐。构建未开启 buildConfig（AGP 8 默认关闭，
-    // 构建文件不在本次改动范围），因此从 PackageManager 读同一个 versionName。
+    // 与 iOS 的 CFBundleShortVersionString / CFBundleVersion 对齐：versionName 对应版本号，
+    // versionCode 对应构建号。构建未开启 buildConfig（AGP 8 默认关闭，构建文件不在本次改动范围），
+    // 因此从 PackageManager 读同一组值。
     val versionName = remember(context) {
         runCatching {
             context.packageManager.getPackageInfo(context.packageName, 0).versionName
         }.getOrNull() ?: "1.0"
     }
+    val versionCode = remember(context) {
+        runCatching {
+            val info = context.packageManager.getPackageInfo(context.packageName, 0)
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                info.longVersionCode
+            } else {
+                @Suppress("DEPRECATION")
+                info.versionCode.toLong()
+            }
+        }.getOrDefault(0L)
+    }
+
+    // 软件更新：开关、立即检查的即时反馈（软件源与发布页硬编码，不可在此更改）。
+    var autoUpdateCheck by remember { mutableStateOf(updateChecker.autoCheckEnabled) }
+    var manualChecking by remember { mutableStateOf(false) }
+    var manualMessage by remember { mutableStateOf<String?>(null) }
+    var manualMessageIsError by remember { mutableStateOf(false) }
+    val updateOutcome by updateChecker.lastOutcome.collectAsState()
 
     fun applySettings(next: ServerSettings) {
         settings = next
@@ -145,6 +171,35 @@ fun SettingsScreen(
         if (next != goalMinutes) {
             goalMinutes = next
             readingPlan.dailyGoalMinutes = next
+        }
+    }
+
+    fun runManualUpdateCheck() {
+        if (manualChecking) return
+        manualChecking = true
+        manualMessage = null
+        manualMessageIsError = false
+        scope.launch {
+            val result = updateChecker.checkNow()
+            manualChecking = false
+            when (result) {
+                is UpdateChecker.ManualResult.UpToDate -> {
+                    manualMessage = "已是最新版本（${result.current}）。"
+                    manualMessageIsError = false
+                }
+                is UpdateChecker.ManualResult.AlreadyNotified -> {
+                    manualMessage = "新版本 ${result.version} 此前已提示过。"
+                    manualMessageIsError = false
+                }
+                is UpdateChecker.ManualResult.Prompted -> {
+                    // 更新弹窗由根视图弹出，这里不重复反馈。
+                    manualMessage = null
+                }
+                is UpdateChecker.ManualResult.Failed -> {
+                    manualMessage = result.message
+                    manualMessageIsError = true
+                }
+            }
         }
     }
 
@@ -204,6 +259,12 @@ fun SettingsScreen(
     val usageText = usage?.let {
         "${Formatter.formatFileSize(context, it.totalBytes)} · ${it.fileCount} 个文件"
     } ?: "–"
+
+    // 软件更新的状态行：手动检查的即时结论优先，其次是自动检查的结论。
+    val updateStatusText = manualMessage
+        ?: updateOutcome
+        ?: "尚未检查过更新。"
+    val updateStatusIsError = manualMessage != null && manualMessageIsError
 
     Box(
         modifier = modifier
@@ -266,6 +327,9 @@ fun SettingsScreen(
                 }
             }
             SettingsFooter("只影响 App 界面，不影响阅读页的书页配色。")
+
+            // 应用图标（独立组件，只在这里插入一行）
+            AppIconSection(cardColor = cardColor)
 
             // 服务器
             SettingsSection(title = "服务器", cardColor = cardColor) {
@@ -532,6 +596,28 @@ fun SettingsScreen(
                         textAlign = TextAlign.End,
                     )
                 }
+                TextButton(
+                    enabled = settings.isConfigured && !readingTimeBusy,
+                    onClick = {
+                        val target = settingsStore.settings
+                        val secret = settingsStore.password
+                        readingTimeBusy = true
+                        readingTimeStatus = null
+                        scope.launch {
+                            try {
+                                readingPlan.syncReadingTime(library.smb, target, secret) { settingsStore.settings == target }
+                                if (settingsStore.settings == target) readingTimeStatus = "阅读时长已同步"
+                            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                throw cancelled
+                            } catch (error: Exception) {
+                                if (settingsStore.settings == target) readingTimeStatus = "同步失败：${error.localizedMessage.orEmpty()}"
+                            } finally {
+                                readingTimeBusy = false
+                            }
+                        }
+                    },
+                ) { Text(if (readingTimeBusy) "正在同步阅读时长…" else "同步阅读时长") }
+                readingTimeStatus?.let { Text(it, modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) }
             }
             SettingsFooter("这是每日阅读目标。首页右上角的圆环显示「今日已读分钟 / 每日目标」的完成进度，跨天自动从零开始。")
 
@@ -643,11 +729,87 @@ fun SettingsScreen(
                     )
                     Spacer(Modifier.weight(1f))
                     Text(
-                        text = versionName,
+                        text = "$versionName ($versionCode)",
                         fontSize = 16.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
+                HorizontalDivider(
+                    modifier = Modifier.padding(start = 16.dp),
+                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f),
+                )
+                // 软件更新：开关默认开；关掉后启动 / 回前台不再自动检查。
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp, end = 8.dp, top = 2.dp, bottom = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "自动检查更新",
+                        fontSize = 16.sp,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Switch(
+                        checked = autoUpdateCheck,
+                        onCheckedChange = { checked ->
+                            autoUpdateCheck = checked
+                            updateChecker.setAutoCheckEnabled(checked)
+                        },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = BooksTheme.accent,
+                        ),
+                    )
+                }
+                HorizontalDivider(
+                    modifier = Modifier.padding(start = 16.dp),
+                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f),
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(enabled = !manualChecking) { runManualUpdateCheck() }
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = if (manualChecking) "正在检查…" else "立即检查更新",
+                        fontSize = 16.sp,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (manualChecking) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Filled.Refresh,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+                HorizontalDivider(
+                    modifier = Modifier.padding(start = 16.dp),
+                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f),
+                )
+                Text(
+                    text = updateStatusText,
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp,
+                    color = if (updateStatusIsError) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                )
                 HorizontalDivider(
                     modifier = Modifier.padding(start = 16.dp),
                     color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f),
@@ -660,6 +822,7 @@ fun SettingsScreen(
                     modifier = Modifier.padding(16.dp),
                 )
             }
+            SettingsFooter("开启后每次打开 App 会自动检查新版本，同一版本只提示一次；只提示，不会自动下载或安装。")
         }
 
         if (showClearConfirm) {

@@ -12,6 +12,7 @@ import com.leo.bookself.model.SampleBooks
 import com.leo.bookself.model.ServerSettingsStore
 import com.leo.bookself.services.BookCache
 import com.leo.bookself.services.BookFileParser
+import com.leo.bookself.services.ConflictChoice
 import com.leo.bookself.services.CoverStore
 import com.leo.bookself.services.ImportService
 import com.leo.bookself.services.RecordRouter
@@ -19,9 +20,12 @@ import com.leo.bookself.services.RemoteEntry
 import com.leo.bookself.services.RemoteLibrary
 import com.leo.bookself.services.SearchText
 import com.leo.bookself.services.SmbClient
+import com.leo.bookself.services.SyncOutcome
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -75,7 +79,7 @@ data class LibraryUiState(
  */
 class LibraryRepository(val context: Context) {
     val settingsStore = ServerSettingsStore(context)
-    val readingPlan = ReadingPlan(context)
+    val readingPlan = ReadingPlan(context) { settingsStore.settings }
     val cache = BookCache(context)
     val smb = SmbClient()
     val parser = BookFileParser(context, cache)
@@ -96,6 +100,14 @@ class LibraryRepository(val context: Context) {
     private val refreshMutex = Mutex()
     private val recordSaveMutex = Mutex()
 
+    /**
+     * 阅读记录同步接线：服务器书的日常保存走长期队列（先落本机镜像，再串行/防抖
+     * 同步到 SMB），并在成功/拉取后把标量回写到书架。本机书不参与。
+     */
+    val syncQueue = RecordSyncCoordinator(context, settingsStore, smb, scope) { bookId, record ->
+        applyRecordToShelf(bookId, record)
+    }
+
     private val _state = MutableStateFlow(LibraryUiState())
     val state: StateFlow<LibraryUiState> = _state.asStateFlow()
 
@@ -103,9 +115,16 @@ class LibraryRepository(val context: Context) {
 
     init {
         load()
+        val settings = settingsStore.settings
+        if (settings.isConfigured && !prefs.contains(KEY_LAST_REMOTE_ENDPOINT) &&
+            prefs.getString(KEY_LAST_REMOTE_FOLDER, null) == settings.normalizedFolderPath()
+        ) {
+            prefs.edit().putString(KEY_LAST_REMOTE_ENDPOINT, settings.serverURLText).apply()
+        }
         persistSortOrder()
         _state.value = _state.value.copy(books = sorted(_state.value.books))
         scope.launch { ensureCovers() }
+        syncQueue.seed(_state.value.books)
     }
 
     // MARK: - Persistence
@@ -211,7 +230,7 @@ class LibraryRepository(val context: Context) {
         val raw = query.trim()
         if (raw.isEmpty()) return emptyList()
         val folded = SearchText.fold(raw)
-        return _state.value.books.filter { book ->
+        return accessibleBooks().filter { book ->
             val title = SearchText.fold(book.title)
             val author = SearchText.fold(book.author)
             title.contains(folded) || author.contains(folded) ||
@@ -230,7 +249,10 @@ class LibraryRepository(val context: Context) {
             LibraryFilter.PDF -> books.filter { it.format == BookFormat.pdf }
         }
 
-    fun bookById(id: String): Book? = _state.value.books.firstOrNull { it.id == id }
+    fun accessibleBooks(books: List<Book> = _state.value.books): List<Book> =
+        books.filter { it.originResolved == BookOrigin.local } + booksForCurrentServer(books)
+
+    fun bookById(id: String): Book? = accessibleBooks().firstOrNull { it.id == id }
 
     // MARK: - Mutations
 
@@ -300,6 +322,14 @@ class LibraryRepository(val context: Context) {
         save()
     }
 
+    fun booksForCurrentServer(books: List<Book>): List<Book> {
+        val settings = settingsStore.settings
+        if (!settings.isConfigured || prefs.getString(KEY_LAST_REMOTE_ENDPOINT, null) != settings.serverURLText ||
+            prefs.getString(KEY_LAST_REMOTE_FOLDER, null) != settings.normalizedFolderPath()
+        ) return emptyList()
+        return books.filter { it.originResolved == BookOrigin.server }
+    }
+
     /** Merge-not-replace: only the server group is rebuilt; local books stay. */
     suspend fun refreshRemoteLibrary() {
         if (!settingsStore.settings.isConfigured) {
@@ -313,7 +343,14 @@ class LibraryRepository(val context: Context) {
             val library = RemoteLibrary(smb, settings, settingsStore.password, folder)
             val entries = try {
                 library.listBooks()
+            } catch (e: CancellationException) {
+                _state.update { it.copy(remote = RemoteState.Idle) }
+                throw e
             } catch (e: Exception) {
+                if (settings != settingsStore.settings) {
+                    _state.update { it.copy(remote = RemoteState.Idle) }
+                    return@withLock
+                }
                 Log.e("Bookself", "刷新服务器书库失败", e)
                 _state.value = _state.value.copy(
                     remote = RemoteState.Failed("连不上服务器：${e.message ?: e.javaClass.simpleName}")
@@ -321,21 +358,15 @@ class LibraryRepository(val context: Context) {
                 return@withLock
             }
 
-            val previousServer = _state.value.books.filter { it.originResolved == BookOrigin.server }
-            // iOS 用 Dictionary(uniquingKeysWith: first) 建索引：重复 remotePath 保留先出现
-            // 的一条。Kotlin 里 firstOrNull 不会抛，但统一成同一规则可避免重复 key 条目。
-            val previousByPath = indexServerBooksByPath(previousServer)
-            if (entries.isEmpty() && prefs.getString(KEY_LAST_REMOTE_FOLDER, null) != folder) {
-                _state.value = _state.value.copy(
-                    remote = RemoteState.Failed("「${settings.folderDisplay}」里没有找到 EPUB/PDF 文件，书架保持上次的内容")
-                )
+            if (settings != settingsStore.settings) {
+                _state.update { it.copy(remote = RemoteState.Idle) }
                 return@withLock
             }
-
-            val localBooks = _state.value.books.filter { it.originResolved == BookOrigin.local }
+            val previousByPath = indexServerBooksByPath(booksForCurrentServer(_state.value.books))
             val serverBooks = entries.map { entry ->
-                val id = Book.stableRemoteID(entry.path)
                 val old = previousByPath[entry.path]
+                val shelfIdentity = syncQueue.serverIdentity(settings)
+                val id = old?.id ?: Book.stableRemoteID("$shelfIdentity\u0000${entry.path}")
                 Book(
                     id = id,
                     title = old?.title ?: entry.name.substringBeforeLast('.'),
@@ -357,17 +388,26 @@ class LibraryRepository(val context: Context) {
                     language = old?.language ?: "zh",
                     progressBeforeFinish = old?.progressBeforeFinish,
                     origin = BookOrigin.server,
+                    remoteShelfIdentity = shelfIdentity,
                 )
             }
 
-            prefs.edit().putString(KEY_LAST_REMOTE_FOLDER, folder).apply()
-            prefs.edit().putBoolean(KEY_SAMPLES_SEEDED, true).apply()
-            _state.value = _state.value.copy(
-                books = sorted(localBooks + serverBooks),
-                remote = RemoteState.Loaded(serverBooks.size),
-            )
+            prefs.edit()
+                .putString(KEY_LAST_REMOTE_FOLDER, folder)
+                .putString(KEY_LAST_REMOTE_ENDPOINT, settings.serverURLText)
+                .putBoolean(KEY_SAMPLES_SEEDED, true)
+                .apply()
+            _state.update { current ->
+                current.copy(
+                    books = sorted(current.books.filter { it.originResolved == BookOrigin.local } + serverBooks),
+                    remote = RemoteState.Loaded(serverBooks.size),
+                )
+            }
             save()
             scope.launch { ensureCovers() }
+            // 刷新成功说明网络已恢复：播种状态并重放断网时暂存的记录。
+            syncQueue.seed(_state.value.books)
+            syncQueue.retryPending(_state.value.books)
         }
     }
 
@@ -418,21 +458,55 @@ class LibraryRepository(val context: Context) {
     suspend fun saveRecord(book: Book, record: BookRecord): Boolean = records.save(book, record)
 
     /**
-     * Fire-and-forget save on the repository's long-lived scope. The reader's
-     * composition scope dies with `onDispose`, so using it there silently drops
-     * server progress; this one survives (P0 parity bug).
+     * 阅读器日常保存。服务器书不再直写 SMB，而是进入协调器的长期队列：先落本机
+     * 镜像（组合销毁/被杀进程都不丢），再按书串行、防抖合并成远端写入；断网失败
+     * 由 `BookRecordSyncer` 落 `PendingEdit`，恢复后重试。
+     * `flush` 用于退出/退到后台——立即同步，不等防抖。
      */
-    fun saveRecordAsync(book: Book, record: BookRecord) {
+    fun saveRecordAsync(book: Book, record: BookRecord, flush: Boolean = false) {
+        if (book.remoteShelfIdentity?.let { it != syncQueue.serverIdentity() } == true) return
+        if (syncQueue.isSyncable(book)) {
+            syncQueue.enqueueSave(book, record, flush)
+            return
+        }
         scope.launch {
             recordSaveMutex.withLock {
-                val ok = runCatching { records.save(book, record) }.getOrDefault(false)
-                if (!ok && records.isServerBook(book)) {
-                    prefs.edit()
-                        .putBoolean("bookself.reader.syncFailed.${book.id}", true)
-                        .apply()
-                }
+                runCatching { records.save(book, record) }
             }
         }
+    }
+
+    // MARK: - Record sync (long-lived queue / manual)
+
+    val recordSync: StateFlow<Map<String, RecordSyncUi>> get() = syncQueue.ui
+
+    fun syncStateOf(bookId: String): RecordSyncUi? = syncQueue.stateOf(bookId)
+
+    /** 卡片菜单「同步阅读记录」：不阻塞调用方线程，结果同时写回 `recordSync`。 */
+    suspend fun syncRecordNow(book: Book): SyncOutcome = syncQueue.syncNow(book)
+
+    /** 冲突弹窗里选定保留本机或服务器进度；集合（书签/笔记/标注）始终并集。 */
+    suspend fun resolveRecordConflict(book: Book, choice: ConflictChoice): SyncOutcome =
+        syncQueue.syncNow(book, choice)
+
+    /** 打开服务器书前：仅当有未同步改动或暂存记录时才打一次同步。 */
+    suspend fun prepareRecordOnOpen(book: Book): SyncOutcome? = syncQueue.prepareOnOpen(book)
+
+    fun localRecordMirror(book: Book): BookRecord? = syncQueue.localMirror(book)
+
+    /** 同步得到较新的标量（进度/页码）后回写书架，列表不再落后于侧车。 */
+    private fun applyRecordToShelf(bookId: String, record: BookRecord) {
+        val current = _state.value.books
+        val index = current.indexOfFirst { it.id == bookId }
+        if (index < 0) return
+        val book = current[index]
+        val nextProgress = record.progress.coerceIn(0.0, 1.0)
+        val nextPage = record.page?.coerceAtLeast(0) ?: book.currentPage
+        if (kotlin.math.abs(book.progress - nextProgress) < 1e-9 && book.currentPage == nextPage) return
+        val next = current.toMutableList()
+        next[index] = book.copy(progress = nextProgress, currentPage = nextPage)
+        _state.value = _state.value.copy(books = next)
+        save()
     }
 
     fun consumeSyncFailedFlag(bookId: String): Boolean {
@@ -445,6 +519,7 @@ class LibraryRepository(val context: Context) {
     companion object {
         private const val KEY_SAMPLES_SEEDED = "bookself.samplesSeeded"
         private const val KEY_LAST_REMOTE_FOLDER = "bookself.lastRemoteFolderPath"
+        private const val KEY_LAST_REMOTE_ENDPOINT = "bookself.lastRemoteEndpoint"
         private const val KEY_SORT_ORDER = "bookself.sortOrder"
     }
 }

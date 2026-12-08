@@ -14,6 +14,8 @@
           "version": "1.0.0",
           "buildVersion": "1",
           "date": "2026-12-08",
+          "downloadURL": "https://github.com/dkleo11/Bookself-Android/releases/download/v1.0.0/Bookself-1.0.0.apk",
+          "size": 35321394,
           "localizedDescription": "首个正式版：本地书库 + SMB 家庭服务器 + EPUB/PDF 阅读、阅读记录同步、更新提示。"
         }
       ]

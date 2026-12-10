@@ -153,6 +153,7 @@ import com.leo.bookself.services.ReaderPage
 import com.leo.bookself.services.ReaderTypefaces
 import com.leo.bookself.services.SidecarStore
 import com.leo.bookself.services.SyncOutcome
+import com.leo.bookself.services.imageLineAscentPx
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -266,6 +267,19 @@ internal fun restoreAfterRepagination(
  * 正文页必须继续把 DOWN 交给 TextView，否则长按选词、系统标注菜单直接失效。
  */
 internal fun pageConsumesDown(hasText: Boolean): Boolean = !hasText
+
+/**
+ * 页脚左槽位只放一个回退入口：链接/目录跳转的「返回」优先，其次才是快速翻页/
+ * 进度拖动的「撤销」。两态互斥，槽位尺寸不变，进度条与页码的坐标不受影响。
+ */
+internal enum class FooterLeadingAction { JumpBack, Rewind, None }
+
+internal fun footerLeadingAction(hasJumpBack: Boolean, showRewind: Boolean): FooterLeadingAction =
+    when {
+        hasJumpBack -> FooterLeadingAction.JumpBack
+        showRewind -> FooterLeadingAction.Rewind
+        else -> FooterLeadingAction.None
+    }
 
 /**
  * 量出来的版心是否值得分页。
@@ -524,7 +538,7 @@ fun ReaderScreen(
     /** 当前排版是否双页（脚注弹窗的「跳到注释」在面板外，需要知道屏内可见范围）。 */
     var spreadLayout by remember { mutableStateOf(false) }
     var toast by remember { mutableStateOf<String?>(null) }
-    var jumpBackStack by remember { mutableStateOf<List<Int>>(emptyList()) }
+    var jumpBackStack by remember { mutableStateOf<List<JumpBackMark>>(emptyList()) }
     val recordMutex = remember { Mutex() }
 
     // 小回跳：10 秒滚动窗口内用户自己翻过 > 10 页才出现（见 RewindTracker）。
@@ -661,6 +675,22 @@ fun ReaderScreen(
     }
 
     /**
+     * 压一条跳转来路（目录 / 内链 / 标注 / 笔记 / 书签 / 搜索共用这一处）。
+     *
+     * 栈里存的是当前页的页首 locator 而不是裸页号：改字号 / 旋转重排后按当前排版重解析，
+     * 返回落在原文字附近；没有章节 key（示例文本）时 `locator == null`，退回页号。
+     * 同屏可见（双页模式下右页也算当前屏）不算跳转，不压栈。
+     */
+    fun pushJumpBack(target: Int, spread: Boolean) {
+        if (pages.isEmpty() || target !in pages.indices) return
+        if (isPageVisibleOnScreen(pageIndex, target, pages.size, spread)) return
+        jumpBackStack = pushJumpBackMark(
+            jumpBackStack,
+            jumpBackMarkFor(pageIndex, pages.getOrNull(pageIndex), pageLocator(pageIndex)),
+        )
+    }
+
+    /**
      * 内部链接跳转（P2-28）：目标页在分页阶段已按 anchor 解析好；
      * 跳转前记下来路，支持「返回上一处」。目标缺失时明确提示，不静默。
      */
@@ -670,18 +700,21 @@ fun ReaderScreen(
             showToast("找不到链接目标，链接可能指向本书之外")
             return
         }
-        // 同屏可见（双页模式下右页也算当前屏）就不算跳转：不压返回栈、不挪进度。
-        if (isPageVisibleOnScreen(pageIndex, targetPage, pages.size, spread)) {
-            return
-        }
-        if (jumpBackStack.lastOrNull() != pageIndex) jumpBackStack = jumpBackStack + pageIndex
+        pushJumpBack(targetPage, spread)
         goToReadingPage(targetPage, PageChangeOrigin.UserJump)
     }
 
+    /** 返回上一处：按当前排版重解析来路 locator；解析失败才用压栈时的页号兜底。 */
     fun jumpBack() {
-        val previous = jumpBackStack.lastOrNull() ?: return
+        val mark = jumpBackStack.lastOrNull() ?: return
         jumpBackStack = jumpBackStack.dropLast(1)
-        goToReadingPage(previous.coerceIn(0, (pages.size - 1).coerceAtLeast(0)), PageChangeOrigin.UserJump)
+        val target = resolveJumpBackPage(
+            mark,
+            chapters.orEmpty(),
+            pageAnchorsFor(pages),
+            pages.size,
+        ) ?: return
+        goToReadingPage(target, PageChangeOrigin.UserJump)
     }
 
     // Load record then parse/paginate content.
@@ -817,7 +850,12 @@ fun ReaderScreen(
     fun settleReadingTime() {
         val started = readingStartedAt ?: return
         val seconds = (System.currentTimeMillis() - started) / 1000
-        if (seconds > 0) repo.readingPlan.addSeconds(seconds)
+        if (seconds > 0) {
+            repo.readingPlan.addSeconds(seconds)
+            // 退出阅读 / 进后台立即把当次时长并入 reading-plan.json（失败落 pending，
+            // 下一轮前台同步重试）。不依赖本页的 rememberCoroutineScope。
+            repo.requestReadingPlanSync(force = true, delayMs = 0L)
+        }
         readingStartedAt = null
     }
 
@@ -1043,6 +1081,9 @@ fun ReaderScreen(
                         turnActive = false
                         turnOffset = 0f
                         pages = result.pages
+                        // 返回栈跟着换排版重映射：栈里存 locator，返回时按新排版重解析；
+                        // 旧页号兜底也按「章节 key + 章内起点」挪到新页。
+                        jumpBackStack = remapJumpBackStack(jumpBackStack, old, result.pages, chapters.orEmpty())
                         val restoredIndex = if (oldPage != null) {
                             // 改字号 / 旋转：按旧页的「章节 key + 章内起点」选新页。
                             restoreAfterRepagination(oldPage, result.pages, pageIndex)
@@ -1416,9 +1457,18 @@ fun ReaderScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             // 两侧槽位始终保留：显隐按钮时，轨道和拖动坐标保持原位。
+                            // 链接/目录跳转后，返回钮统一落在左下角（与 iOS 一致），
+                            // 与「撤销回跳」互斥，同一槽位只出现一个按钮。
                             Box(Modifier.size(footerButtonSize)) {
-                                if (showRewind) {
-                                    ReaderCircle(
+                                when (footerLeadingAction(jumpBackStack.isNotEmpty(), showRewind)) {
+                                    FooterLeadingAction.JumpBack -> ReaderCircle(
+                                        Icons.AutoMirrored.Filled.ArrowBack,
+                                        "回到链接跳转前的位置",
+                                        background,
+                                        textColor,
+                                        onClick = ::jumpBack,
+                                    )
+                                    FooterLeadingAction.Rewind -> ReaderCircle(
                                         Icons.AutoMirrored.Filled.Undo,
                                         if (rewindCause == RewindCause.ProgressJump) {
                                             "回到拖动前的位置"
@@ -1429,6 +1479,7 @@ fun ReaderScreen(
                                         textColor,
                                         onClick = ::rewindToBatchStart,
                                     )
+                                    FooterLeadingAction.None -> Unit
                                 }
                             }
                             if (spread) {
@@ -1578,13 +1629,7 @@ fun ReaderScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             ReaderCircle(Icons.Filled.Close, "关闭", background, textColor, onClick = onClose)
-                            // 内部链接跳转后的来路入口（iOS arrow.uturn.backward 同位置）。
-                            if (jumpBackStack.isNotEmpty()) {
-                                Spacer(Modifier.width(8.dp))
-                                ReaderCircle(Icons.AutoMirrored.Filled.ArrowBack, "返回上一处", background, textColor) {
-                                    jumpBack()
-                                }
-                            }
+                            // 链接/目录跳转的返回钮不在页眉：统一放在页脚左下角（与 iOS 一致）。
                             Spacer(Modifier.weight(1f))
                             val bookmarked = pageIsBookmarked(pageIndex)
                             ReaderCircle(
@@ -1923,7 +1968,15 @@ fun ReaderScreen(
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .padding(vertical = 10.dp)
-                                                .clickable { if (start >= 0) { goToReadingPage(start, PageChangeOrigin.UserJump); showContents = false } },
+                                                .clickable {
+                                                    if (start >= 0) {
+                                                        // 目录跳转也记下来路：左下角返回钮据此回到
+                                                        // 点目录前的位置；同屏可见的目标不算跳转。
+                                                        pushJumpBack(start, spreadLayout)
+                                                        goToReadingPage(start, PageChangeOrigin.UserJump)
+                                                        showContents = false
+                                                    }
+                                                },
                                         ) {
                                             Text(chapter.title, fontSize = 15.sp)
                                         }
@@ -1941,7 +1994,7 @@ fun ReaderScreen(
                                             title = annotationSnippet(highlight.text),
                                             subtitle = annotationLocation(highlight.locator, page),
                                             enabled = page != null,
-                                            onClick = { page?.let { goToReadingPage(it, PageChangeOrigin.UserJump); showContents = false } },
+                                            onClick = { page?.let { pushJumpBack(it, spreadLayout); goToReadingPage(it, PageChangeOrigin.UserJump); showContents = false } },
                                         ) {
                                             androidx.compose.foundation.layout.Box(
                                                 Modifier.size(9.dp).background(parseHex(highlight.colorHex), CircleShape),
@@ -1961,7 +2014,7 @@ fun ReaderScreen(
                                             title = annotationSnippet(note.text),
                                             subtitle = annotationLocation(note.locator, page),
                                             enabled = page != null,
-                                            onClick = { page?.let { goToReadingPage(it, PageChangeOrigin.UserJump); showContents = false } },
+                                            onClick = { page?.let { pushJumpBack(it, spreadLayout); goToReadingPage(it, PageChangeOrigin.UserJump); showContents = false } },
                                         ) {
                                             Icon(
                                                 Icons.Filled.Edit,
@@ -1986,7 +2039,7 @@ fun ReaderScreen(
                                             title = title,
                                             subtitle = annotationLocation(bookmark.locator, page),
                                             enabled = page != null,
-                                            onClick = { page?.let { goToReadingPage(it, PageChangeOrigin.UserJump); showContents = false } },
+                                            onClick = { page?.let { pushJumpBack(it, spreadLayout); goToReadingPage(it, PageChangeOrigin.UserJump); showContents = false } },
                                         ) {
                                             Icon(
                                                 Icons.Filled.Bookmark,
@@ -2047,6 +2100,8 @@ fun ReaderScreen(
                                 Modifier.fillMaxWidth()
                                     .clickable {
                                         dismissIme()
+                                        // 搜索结果也记来路：返回钮回到搜索前读到的位置。
+                                        pushJumpBack(globalIndex, spreadLayout)
                                         goToReadingPage(globalIndex, PageChangeOrigin.UserJump)
                                         showSearch = false
                                     }
@@ -3037,6 +3092,8 @@ private fun buildSpannable(
                     boxHeightPx = image.heightPx,
                     captionLayout = captionLayout,
                     captionGapPx = captionLayout?.let { captionStyle?.captionGapPx(it) ?: 0 } ?: 0,
+                    // 行距倍数会被 StaticLayout 再乘一次；span 内先折算，图片行高才等于 box。
+                    lineSpacingMultiplier = captionStyle?.effectiveLineSpacingMultiplier ?: 1f,
                 )
             } else {
                 // 解不出来时用零尺寸占位，避免把 U+FFFC 画成豆腐块。
@@ -3507,12 +3564,15 @@ private class BitmapBoxSpan(
     boxHeightPx: Int,
     private val captionLayout: android.text.StaticLayout?,
     private val captionGapPx: Int,
+    lineSpacingMultiplier: Float = 1f,
 ) : android.text.style.ReplacementSpan() {
 
     private val boxWidth = widthPx.coerceAtLeast(1)
     private val boxHeight = boxHeightPx.coerceAtLeast(1)
     private val imageWidth = imageWidthPx.coerceIn(0, boxWidth)
     private val imageHeight = imageHeightPx.coerceIn(0, boxHeight)
+    // StaticLayout 会把行高再乘一次行距倍数；先折算 ascent，图片行高才等于分页盒高。
+    private val ascentPx = imageLineAscentPx(boxHeight, lineSpacingMultiplier)
 
     init {
         // 分页已经按宽高比收敛过，这里只在极端降级时防溢出。
@@ -3527,8 +3587,8 @@ private class BitmapBoxSpan(
         fm: android.graphics.Paint.FontMetricsInt?,
     ): Int {
         fm?.apply {
-            ascent = -boxHeight
-            top = -boxHeight
+            ascent = -ascentPx
+            top = -ascentPx
             descent = 0
             bottom = 0
         }
@@ -3546,7 +3606,9 @@ private class BitmapBoxSpan(
         bottom: Int,
         paint: android.graphics.Paint,
     ) {
-        val glyphTop = (y - boxHeight).toFloat()
+        // 行距被 StaticLayout 乘过之后，基线以上只剩 ascended 高度；图片从行顶开始画，
+        // 才能真正占满分页算好的 boxHeight（旧的 y - boxHeight 会画到上一行/页外）。
+        val glyphTop = top.toFloat()
         bitmap?.let { image ->
             // 位图按分页算好的宽高居中；有图注时高度只占 imageHeight，图注在下方。
             val left = x + (boxWidth - imageWidth) / 2f

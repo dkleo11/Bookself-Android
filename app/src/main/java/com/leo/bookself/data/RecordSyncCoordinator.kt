@@ -1,6 +1,7 @@
 package com.leo.bookself.data
 
 import android.content.Context
+import android.content.SharedPreferences
 import com.leo.bookself.model.Book
 import com.leo.bookself.model.BookOrigin
 import com.leo.bookself.model.BookRecord
@@ -8,15 +9,19 @@ import com.leo.bookself.model.ServerSettings
 import com.leo.bookself.model.ServerSettingsStore
 import com.leo.bookself.model.cleanRecord
 import com.leo.bookself.model.iso8601Now
+import com.leo.bookself.model.iso8601Parse
 import com.leo.bookself.services.BookRecordSyncPlanner
+import com.leo.bookself.services.isRecordNewer
 import com.leo.bookself.services.BookRecordSyncer
 import com.leo.bookself.services.BookSyncState
 import com.leo.bookself.services.ConflictChoice
 import com.leo.bookself.services.FileSyncMetaStore
 import com.leo.bookself.services.Hashing
 import com.leo.bookself.services.LocalRecordStore
+import com.leo.bookself.services.PendingEdit
 import com.leo.bookself.services.ReadingPlanRecord
 import com.leo.bookself.services.ReadingTimeSync
+import com.leo.bookself.services.RemoteEntry
 import com.leo.bookself.services.SidecarRemote
 import com.leo.bookself.services.SidecarStore
 import com.leo.bookself.services.SmbClient
@@ -28,6 +33,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -38,6 +44,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.util.UUID
@@ -47,6 +54,33 @@ data class RecordSyncUi(
     val state: BookSyncState,
     val conflict: SyncConflict? = null,
     val reason: String? = null,
+)
+
+/**
+ * 同步协调器依赖的运行时端口。
+ *
+ * 生产实现由 [RecordSyncCoordinator] 的 Context 构造函数装配；JVM 单测用临时目录 +
+ * 内存 fake，把「真实 pullRecords → prepareOnOpen → pushAllPending → drain」整条链路
+ * 跑起来（不需要 Robolectric / 真实 NAS）。
+ */
+internal class RecordSyncRuntime(
+    val filesDir: File,
+    val prefs: SharedPreferences,
+    val loadLocal: (bookId: String) -> BookRecord?,
+    val saveLocal: (BookRecord) -> Boolean,
+    val currentSettings: () -> ServerSettings,
+    val profiles: () -> List<ServerSettings>,
+    val passwordFor: (ServerSettings) -> String,
+    /** 阅读计划同步专用；测试环境可为 null（plan 同步直接返回未配置）。 */
+    val smb: SmbClient?,
+    val listEntries: suspend (ServerSettings, String, String) -> List<RemoteEntry>,
+    val remoteFor: (ServerSettings, String) -> SidecarRemote,
+    val logW: (String, Throwable?) -> Unit = { message, error ->
+        runCatching { android.util.Log.w("Bookself", message, error) }
+    },
+    val logE: (String, Throwable?) -> Unit = { message, error ->
+        runCatching { android.util.Log.e("Bookself", message, error) }
+    },
 )
 
 /**
@@ -72,18 +106,28 @@ data class RecordSyncUi(
  * 同路径同名书 id 相同。本类已用「服务器+目录」命名空间隔离自己的数据，但
  * `RecordRouter` / 书库本身仍按 id 索引，跨服务器切换时的旧书 id 冲突需单独迁移。
  */
-class RecordSyncCoordinator(
-    context: Context,
-    private val settingsStore: ServerSettingsStore,
-    private val smb: SmbClient,
+class RecordSyncCoordinator internal constructor(
+    private val runtime: RecordSyncRuntime,
     private val scope: CoroutineScope,
     /** 同步成功/拉到较新记录后，把标量回写到书架（进度、页码），让列表与侧车一致。 */
     private val onApplied: (bookId: String, record: BookRecord) -> Unit = { _, _ -> },
+    /**
+     * 把镜像文件 mtime 顶到「现在」，让下一轮 `mirrorModifiedAtOrAfterBaseline` 认这份
+     * 保留的本机进度为可信。返回 false / 抛异常都按失败处理（P0-2 写序）；测试注入失败。
+     */
+    private val touchMirror: (File) -> Boolean = { file ->
+        file.setLastModified(System.currentTimeMillis())
+    },
 ) {
-    private val appContext = context.applicationContext
-    /** 仅用于「服务器未配置」的历史本机回退；正常的服务器书镜像走命名空间目录。 */
-    private val local = LocalRecordStore(appContext)
-    private val prefs = appContext.getSharedPreferences("bookself", Context.MODE_PRIVATE)
+    constructor(
+        context: Context,
+        settingsStore: ServerSettingsStore,
+        smb: SmbClient,
+        scope: CoroutineScope,
+        onApplied: (bookId: String, record: BookRecord) -> Unit = { _, _ -> },
+    ) : this(defaultRuntime(context, settingsStore, smb), scope, onApplied)
+
+    private val prefs: SharedPreferences get() = runtime.prefs
     private val mirrorJson = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
@@ -102,6 +146,8 @@ class RecordSyncCoordinator(
     private val queued = mutableMapOf<String, BookRecord>()
     private val workers = mutableMapOf<String, Job>()
     private val flushNow = mutableSetOf<String>()
+    /** 每本书一个「打断防抖」信号：退出/后台 flush 不再等满 1.2 秒才开始 SMB。 */
+    private val debounceSignals = mutableMapOf<String, Channel<Unit>>()
     /** 阅读计划同步串行锁：同一时刻只允许一次「读远端 → 合并 → 写回 → 更新本机」。 */
     private val planLock = Mutex()
     private var lastPlanSyncAt = 0L
@@ -110,6 +156,28 @@ class RecordSyncCoordinator(
         /** 翻页防抖：连续翻页只在停下 1.2 秒后同步一次；退出/后台立即 flush。 */
         private const val DEBOUNCE_MS = 1200L
         private const val META_ROOT = "Records/SyncMeta"
+
+        /** 生产装配：Context / ServerSettingsStore / SmbClient → 可测试的运行时端口。 */
+        private fun defaultRuntime(
+            context: Context,
+            settingsStore: ServerSettingsStore,
+            smb: SmbClient,
+        ): RecordSyncRuntime {
+            val app = context.applicationContext
+            val local = LocalRecordStore(app)
+            return RecordSyncRuntime(
+                filesDir = app.filesDir,
+                prefs = app.getSharedPreferences("bookself", Context.MODE_PRIVATE),
+                loadLocal = { bookId -> local.loadRecord(bookId) },
+                saveLocal = { record -> local.saveRecord(record) },
+                currentSettings = { settingsStore.settings },
+                profiles = { settingsStore.profiles },
+                passwordFor = { settings -> settingsStore.passwordFor(settings) },
+                smb = smb,
+                listEntries = { settings, password, path -> smb.list(settings, password, path) },
+                remoteFor = { settings, password -> SidecarStore(smb, settings, password) },
+            )
+        }
         private const val FAIL_FLAG_PREFIX = "bookself.reader.syncFailed."
         /** 阅读计划同步最小间隔：回到书库 / 网络恢复很频繁，不能每次都敲服务器。 */
         private const val PLAN_SYNC_INTERVAL_MS = 60_000L
@@ -134,64 +202,101 @@ class RecordSyncCoordinator(
      * 下次同步自动重放。
      */
     fun syncReadingPlan(force: Boolean = false) {
-        val snapshot = settingsStore.settings
-        if (!snapshot.isConfigured) return
-        val namespace = namespaceOf(snapshot) ?: return
+        scope.launch { syncReadingPlanNow(force) }
+    }
+
+    /**
+     * 阅读计划的 await 版本：设置页「立即同步」/「同步阅读计划」需要拿到成功或失败
+     * 原因；前台被动同步也按顺序 await 它，保证「先推后拉」。
+     *
+     * 非强制调用按 60 秒节流（返回「刚刚同步过」），强制调用（手动同步 / 前台轮询）
+     * 一律真正读远端并合并。
+     */
+    suspend fun syncReadingPlanNow(force: Boolean = false): ReadingPlanSyncResult {
+        val snapshot = runtime.currentSettings()
+        if (!snapshot.isConfigured) {
+            return ReadingPlanSyncResult(success = false, message = "还没有配置服务器")
+        }
+        val namespace = namespaceOf(snapshot)
+            ?: return ReadingPlanSyncResult(success = false, message = "还没有配置服务器")
         val now = System.currentTimeMillis()
-        if (!force && now - lastPlanSyncAt < PLAN_SYNC_INTERVAL_MS) return
+        if (!force && now - lastPlanSyncAt < PLAN_SYNC_INTERVAL_MS) {
+            return ReadingPlanSyncResult(success = true, message = "刚刚同步过")
+        }
         synchronized(guard) { lastPlanSyncAt = now }
-        val password = settingsStore.password
-        scope.launch { runPlanSync(snapshot, namespace, password) }
+        val password = runtime.passwordFor(snapshot)
+        return runPlanSync(snapshot, namespace, password)
     }
 
     private suspend fun runPlanSync(
         snapshot: ServerSettings,
         namespace: String,
         password: String,
-    ) {
-        planLock.withLock {
-            // 排队 / 执行期间换了服务器或目录：本次结果作废，不写新服务器。
-            if (namespaceOf() != namespace) return
-            val deviceID = planDeviceID()
-            val planDir = File(appContext.filesDir, "$META_ROOT/$namespace/$PLAN_META_DIR")
-            val baseline = readPlanFile(planDir, "base.json")
-            val local = ReadingTimeSync.localPlan(
-                goalMinutes = prefs.getInt(PLAN_GOAL_KEY, ReadingPlanRecord.DEFAULT_GOAL_MINUTES),
-                ownDays = planOwnDays(),
-                deviceID = deviceID,
-                baseline = baseline,
-                now = iso8601Now(),
+    ): ReadingPlanSyncResult = planLock.withLock {
+        val smb = runtime.smb
+            ?: return@withLock ReadingPlanSyncResult(success = false, message = "同步运行环境未配置 SMB")
+        // 排队 / 执行期间换了服务器或目录：本次结果作废，不写新服务器。
+        if (namespaceOf() != namespace) {
+            return@withLock ReadingPlanSyncResult(
+                success = false,
+                message = "服务器配置已改变，本次计划同步作废",
             )
-            val pending = readPlanFile(planDir, "pending.json")
-            var staged = if (pending == null) local else ReadingPlanRecord.merged(local, pending)
-
-            // 先落本机待重试副本：SMB 写入途中被杀进程，这份快照还在。
-            writePlanFile(planDir, "pending.json", staged)
-
-            val merged = try {
-                ReadingTimeSync.runPlan(smb, snapshot, password, staged)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                android.util.Log.w("Bookself", "阅读计划同步失败（已暂存本机）：${e.message}", e)
-                return
-            }
-            if (namespaceOf() != namespace) return
-            applyPlan(merged, snapshot, deviceID)
-            writePlanFile(planDir, "base.json", merged)
-            File(planDir, "pending.json").delete()
-            // 把本机时长写回旧目录，旧客户端也能看到这台设备的进度（尽力而为）。
-            try {
-                ReadingTimeSync.writeLegacySnapshot(
-                    smb, snapshot, password, deviceID,
-                    ReadingPlanRecord.ownDays(merged, deviceID),
-                )
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                android.util.Log.w("Bookself", "旧阅读时长快照写入失败（不影响计划同步）：${e.message}", e)
-            }
         }
+        val deviceID = planDeviceID()
+        val planDir = File(runtime.filesDir, "$META_ROOT/$namespace/$PLAN_META_DIR")
+        val baseline = readPlanFile(planDir, "base.json")
+        val local = ReadingTimeSync.localPlan(
+            goalMinutes = prefs.getInt(PLAN_GOAL_KEY, ReadingPlanRecord.DEFAULT_GOAL_MINUTES),
+            ownDays = planOwnDays(),
+            deviceID = deviceID,
+            baseline = baseline,
+            now = iso8601Now(),
+        )
+        val pending = readPlanFile(planDir, "pending.json")
+        var staged = if (pending == null) local else ReadingPlanRecord.merged(local, pending)
+
+        // 先落本机待重试副本：SMB 写入途中被杀进程，这份快照还在。
+        writePlanFile(planDir, "pending.json", staged)
+
+        val outcome = try {
+            ReadingTimeSync.runPlan(smb, snapshot, password, staged)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            runtime.logW("阅读计划同步失败（已暂存本机）：${e.message}", e)
+            return@withLock ReadingPlanSyncResult(
+                success = false,
+                message = "阅读计划同步失败：${e.message ?: e.javaClass.simpleName}",
+            )
+        }
+        val merged = outcome.plan
+        val wroteRemote = outcome.wroteRemote
+        if (namespaceOf() != namespace) {
+            return@withLock ReadingPlanSyncResult(
+                success = false,
+                message = "服务器配置已改变，本次计划同步作废",
+                wroteRemote = wroteRemote,
+            )
+        }
+        applyPlan(merged, snapshot, deviceID)
+        writePlanFile(planDir, "base.json", merged)
+        File(planDir, "pending.json").delete()
+        // 把本机时长写回旧目录，旧客户端也能看到这台设备的进度（尽力而为）。
+        try {
+            ReadingTimeSync.writeLegacySnapshot(
+                smb, snapshot, password, deviceID,
+                ReadingPlanRecord.ownDays(merged, deviceID),
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            runtime.logW("旧阅读时长快照写入失败（不影响计划同步）：${e.message}", e)
+        }
+        ReadingPlanSyncResult(
+            success = true,
+            message = if (wroteRemote) "阅读计划已上传并合并" else "阅读计划已是最新",
+            wroteRemote = wroteRemote,
+        )
     }
 
     private fun planDeviceID(): String =
@@ -248,7 +353,7 @@ class RecordSyncCoordinator(
             directory.mkdirs()
             AtomicJsonFile.write(File(directory, name), mirrorJson.encodeToString(record))
         }.onFailure {
-            android.util.Log.e("Bookself", "阅读计划同步元数据写入失败：${it.message}", it)
+            runtime.logE("阅读计划同步元数据写入失败：${it.message}", it)
         }
     }
 
@@ -268,11 +373,11 @@ class RecordSyncCoordinator(
      * 书 id（`Book.stableRemoteID(identity + "\u0000" + path)`）依赖它，
      * 两端公式必须相同，否则同一本书在两端派生出不同 id。
      */
-    fun serverIdentity(settings: ServerSettings = settingsStore.settings): String =
+    fun serverIdentity(settings: ServerSettings = runtime.currentSettings()): String =
         serverIdentityFor(settings)
 
     /** 当前配置的命名空间目录名；服务器未配置时为 null（只走本机回退）。 */
-    private fun namespaceOf(settings: ServerSettings = settingsStore.settings): String? =
+    private fun namespaceOf(settings: ServerSettings = runtime.currentSettings()): String? =
         if (!settings.isConfigured) null
         else namespaceKeyForIdentity(serverIdentity(settings))
 
@@ -282,14 +387,14 @@ class RecordSyncCoordinator(
      */
     private fun identityFor(
         book: Book,
-        settings: ServerSettings = settingsStore.settings,
+        settings: ServerSettings = runtime.currentSettings(),
     ): String? = book.remoteShelfIdentity
         ?: settings.takeIf { it.isConfigured }?.let { serverIdentity(it) }
 
     /** 书属于哪套 profile（按 host/share/folder 身份匹配，不按当前选择）。 */
     private fun profileForIdentity(identity: String?): ServerSettings? {
         if (identity.isNullOrBlank()) return null
-        return settingsStore.profiles.firstOrNull { serverIdentity(it) == identity }
+        return runtime.profiles().firstOrNull { serverIdentity(it) == identity }
     }
 
     /** 服务器书的侧车 key：只看 remotePath，不受「当前哪台服务器」影响。 */
@@ -301,12 +406,12 @@ class RecordSyncCoordinator(
      * 这本书的记录该落在哪个命名空间：优先按书自己的服务器身份（= 所属 profile），
      * 老书/无身份才用当前配置。这样切 profile 后读旧服务器的书，进度也不会写进新服务器。
      */
-    private fun namespaceFor(book: Book, settings: ServerSettings = settingsStore.settings): String? =
+    private fun namespaceFor(book: Book, settings: ServerSettings = runtime.currentSettings()): String? =
         identityFor(book, settings)?.let { namespaceKeyForIdentity(it) }
             ?: if (settings.isConfigured) namespaceKeyForIdentity(serverIdentity(settings)) else null
 
     private fun metaFor(namespace: String): FileSyncMetaStore =
-        FileSyncMetaStore(File(appContext.filesDir, "$META_ROOT/$namespace"))
+        FileSyncMetaStore(File(runtime.filesDir, "$META_ROOT/$namespace"))
 
     private fun keyFor(book: Book): String? =
         mirrorKey(book)?.takeIf { isSyncable(book) }
@@ -326,10 +431,21 @@ class RecordSyncCoordinator(
     /** 本机镜像（服务器书日常进度的落脚点）。UI 离线时也用它兜底展示。 */
     fun localMirror(book: Book): BookRecord? {
         val key = mirrorKey(book) ?: return null
-        val namespace = namespaceFor(book) ?: return runCatching { local.loadRecord(book.id) }.getOrNull()
+        val namespace = namespaceFor(book) ?: return runCatching { runtime.loadLocal(book.id) }.getOrNull()
         readMirror(namespace, key)?.let { return it }
         // 兼容升级前写在 Records/<book.id>.json 的回退记录（可能已经是唯一副本）。
-        return runCatching { local.loadRecord(book.id) }.getOrNull()
+        return runCatching { runtime.loadLocal(book.id) }.getOrNull()
+    }
+
+    /**
+     * 镜像缺失时的兜底：用 baseline 重建本机记录（P1-1）。
+     * 基线是上次成功同步时远端那份内容的快照，含 page/locator；比从书架进度拼出的
+     * [stubRecord] 可信得多，不会把远端标量清空。
+     */
+    private fun baselineRecord(book: Book): BookRecord? {
+        val key = mirrorKey(book) ?: return null
+        val namespace = namespaceFor(book) ?: return null
+        return runCatching { metaFor(namespace).readBaseline(key) }.getOrNull()
     }
 
     // --------------------------------------------------------------- queue
@@ -340,7 +456,7 @@ class RecordSyncCoordinator(
      */
     fun enqueueSave(book: Book, record: BookRecord, flush: Boolean = false) {
         val key = mirrorKey(book)
-        val settings = settingsStore.settings
+        val settings = runtime.currentSettings()
         val identity = identityFor(book, settings)
         val namespace = namespaceFor(book, settings)
         val prepared = if (key == null) {
@@ -356,19 +472,46 @@ class RecordSyncCoordinator(
         // 镜像按「书所属 profile」的命名空间落盘，切 profile 后也不会写进当前服务器的记录。
         // `flush = true` 是退出 / 退后台的最后一次保存：必须确认镜像真的落盘后才返回
         // （小文件一次 IO，切到 IO 线程执行），不能 fire-and-forget 后就被系统杀进程。
+        val activeIdentity = settings.takeIf { it.isConfigured }?.let { serverIdentity(it) }
         if (flush) {
             runBlocking {
                 withContext(Dispatchers.IO + NonCancellable) {
-                    saveMirror(book, prepared, namespace, key)
+                    // P1-4：flush 的镜像/pending 写入必须与 pullRecords / perform 的
+                    // 「读 mirror → 改写 mirror/pending → 推进 baseline」共用同一把
+                    // bookLock。旧实现只过 mirrorLocks：pull 读到 0.95 后 flush 写入
+                    // 退出页 0.96，pull 再用 0.95 覆盖 mirror/pending，进程在 drain 前
+                    // 被杀就丢这一页。持锁顺序全程为 bookLock → mirrorLocks。
+                    bookLock(book.id).withLock {
+                        val written = saveMirror(book, prepared, namespace, key)
+                        // P1-1：退出只保证镜像落盘、不等远端确认。远端写仍可能被系统杀进程
+                        // 打断；这里同步落一份 pending，下一次前台 pushAllPending 会按它重试
+                        // （同步若在进程存活期间成功，BookRecordSyncer.commitSynced 会清掉它）。
+                        if (written && key != null && namespace != null &&
+                            identity != null && identity == activeIdentity
+                        ) {
+                            runCatching {
+                                metaFor(namespace).writePending(
+                                    key,
+                                    PendingEdit(
+                                        record = prepared,
+                                        reason = "退出时远端尚未确认，等待下次同步",
+                                        stagedAt = iso8601Now(),
+                                    ),
+                                )
+                            }
+                        }
+                    }
                 }
             }
         } else {
-            scope.launch { saveMirror(book, prepared, namespace, key) }
+            // P1-4：非 flush 的镜像写入也走同一把 bookLock：pullRecords 的保留分支是
+            // 「读 mirror → 改写 mirror/pending → 推进 baseline」，不持锁的带外写入会被
+            // 那份过期快照覆盖（退出页丢失）。
+            scope.launch { bookLock(book.id).withLock { saveMirror(book, prepared, namespace, key) } }
         }
         if (key == null) return
         // 书属于另一套 profile：远端不可用（密码/配置都在那台名下），但本机镜像已经落在
         // 它自己的命名空间；切回那台后 seed/prepareOnOpen 会把这份进度同步上去。
-        val activeIdentity = settings.takeIf { it.isConfigured }?.let { serverIdentity(it) }
         if (identity != null && identity != activeIdentity) {
             publish(
                 book.id,
@@ -385,15 +528,21 @@ class RecordSyncCoordinator(
         }
         synchronized(guard) {
             queued[book.id] = prepared
-            if (flush) flushNow += book.id
+            if (flush) {
+                flushNow += book.id
+                // 退出/后台的 flush 必须绕过 1.2 秒防抖：直接打断正在等待的 drain。
+                debounceSignals[book.id]?.trySend(Unit)
+            }
             if (workers[book.id] == null) {
-                workers[book.id] = scope.launch { drain(book) }
+                val wakeup = Channel<Unit>(Channel.CONFLATED)
+                debounceSignals[book.id] = wakeup
+                workers[book.id] = scope.launch { drain(book, wakeup) }
             }
         }
         markDirty(book.id)
     }
 
-    private suspend fun drain(book: Book) {
+    private suspend fun drain(book: Book, wakeup: Channel<Unit>) {
         while (true) {
             val snapshot = synchronized(guard) {
                 Triple(queued.containsKey(book.id), book.id in flushNow, queued[book.id])
@@ -405,41 +554,57 @@ class RecordSyncCoordinator(
                     if (queued.containsKey(book.id)) false
                     else {
                         workers.remove(book.id)
-                        // worker 已退出：这把锁不会再被使用，及时移除，避免按书无限增长。
-                        bookLocks.remove(book.id)
+                        debounceSignals.remove(book.id)
+                        // P1-4：bookLock 不能在这里移除 —— pullRecords / 退出 flush 与
+                        // drain 是并发调用方，删掉 map 条目后同一本书会存在两把不同的
+                        // Mutex，串行化失效（旧代码正是这样产生「带外写互相覆盖」）。
+                        // 条目数上限就是书架里同步书的数量，可以接受。
                         true
                     }
                 }
                 if (finished) return
                 continue
             }
-            if (!immediate) delay(DEBOUNCE_MS)
+            if (!immediate) {
+                // 防抖等待可被 flush 打断：醒来后下一轮会看到 flushNow，立即同步。
+                withTimeoutOrNull(DEBOUNCE_MS) { wakeup.receive() }
+            }
             val toSync = synchronized(guard) {
                 val latest = queued.remove(book.id) ?: current
                 flushNow.remove(book.id)
                 latest
             } ?: continue
             publish(book.id, RecordSyncUi(BookSyncState.IN_PROGRESS))
-            val (namespace, outcome) = bookLock(book.id).withLock { perform(book, toSync, null) }
-            handle(book, namespace, outcome)
+            val (namespace, outcome) = bookLock(book.id).withLock { perform(book, toSync, null, fromQueue = true) }
+            handle(book, namespace, outcome, automatic = true)
         }
     }
 
     // --------------------------------------------------------- manual sync
 
     /** 手动同步（卡片菜单）。结果同时写回 `ui`，调用方只负责弹窗。 */
-    suspend fun syncNow(book: Book, choice: ConflictChoice? = null): SyncOutcome {
+    suspend fun syncNow(
+        book: Book,
+        choice: ConflictChoice? = null,
+        automatic: Boolean = false,
+    ): SyncOutcome {
         val deferred = scope.async {
             bookLock(book.id).withLock {
                 val pendingConflict = _ui.value[book.id]?.conflict
                 val queuedLatest = synchronized(guard) { queued[book.id] }
+                // P1-1：镜像缺失时不要直接退化成 stubRecord（只有书架 progress、
+                // page/locator 为空、updatedAt=1970）。baseline 存在说明这台设备同步
+                // 成功过，那份基线比书架进度更可信，用它重建本机记录；stub 只留给
+                // 「既没有镜像也没有基线」的首同步。
                 val localRecord = if (choice != null) {
-                    pendingConflict?.local ?: queuedLatest ?: localMirror(book) ?: stubRecord(book)
+                    pendingConflict?.local ?: queuedLatest ?: localMirror(book)
+                        ?: baselineRecord(book) ?: stubRecord(book)
                 } else {
-                    queuedLatest ?: localMirror(book) ?: pendingConflict?.local ?: stubRecord(book)
+                    queuedLatest ?: localMirror(book) ?: pendingConflict?.local
+                        ?: baselineRecord(book) ?: stubRecord(book)
                 }
-                val (namespace, outcome) = perform(book, localRecord, choice)
-                handle(book, namespace, outcome)
+                val (namespace, outcome) = perform(book, localRecord, choice, fromQueue = queuedLatest != null)
+                handle(book, namespace, outcome, automatic)
                 outcome
             }
         }
@@ -452,20 +617,24 @@ class RecordSyncCoordinator(
         // 内部有 60 秒节流，不会每次开书都敲服务器。
         syncReadingPlan()
         if (!isSyncable(book)) return null
-        val settings = settingsStore.settings
+        val settings = runtime.currentSettings()
         if (!settings.isConfigured) return null
         val namespace = namespaceOf(settings) ?: return null
         val key = keyFor(book) ?: return null
         val meta = metaFor(namespace)
-        val pending = runCatching { meta.readPending(key) }.getOrNull()
-        val mirror = readMirror(namespace, key) ?: runCatching { local.loadRecord(book.id) }.getOrNull()
+        val (pending, mirror) = withContext(Dispatchers.IO) {
+            val pendingNow = runCatching { meta.readPending(key) }.getOrNull()
+            val mirrorNow = readMirror(namespace, key)
+                ?: runCatching { runtime.loadLocal(book.id) }.getOrNull()
+            pendingNow to mirrorNow
+        }
         if (pending == null && !hasBody(mirror)) return null
-        return syncNow(book)
+        return syncNow(book, automatic = true)
     }
 
     /** 服务器刷新成功（网络恢复）后重放暂存记录。 */
     fun retryPending(books: List<Book>) {
-        val settings = settingsStore.settings
+        val settings = runtime.currentSettings()
         if (!settings.isConfigured) return
         val namespace = namespaceOf(settings) ?: return
         // 阅读计划与书籍记录同一触发点：书库刷新成功 / 网络恢复后把目标与时长并进侧车。
@@ -477,14 +646,262 @@ class RecordSyncCoordinator(
                 if (!isSyncable(book)) continue
                 val key = keyFor(book) ?: continue
                 val pending = runCatching { meta.readPending(key) }.getOrNull() ?: continue
-                syncNow(book)
+                syncNow(book, automatic = true)
             }
         }
     }
 
+    /**
+     * 「立即同步」/ 前台被动同步的第一步：把本机未同步改动（内存队列 + 断网 pending）
+     * 全部推到服务器。与 [retryPending] 不同，这里 await 完才返回，调用方据此保证
+     * 「先推后拉」；自动路径不弹冲突面板，只把状态写进 [ui] 供卡片图标显示。
+     */
+    suspend fun pushAllPending(books: List<Book>): PushSummary {
+        val settings = runtime.currentSettings()
+        if (!settings.isConfigured) return PushSummary(0, 0, 0)
+        val namespace = namespaceOf(settings) ?: return PushSummary(0, 0, 0)
+        val meta = metaFor(namespace)
+        var pushed = 0
+        var conflicts = 0
+        for (book in books) {
+            if (namespaceOf() != namespace) break
+            if (!isSyncable(book)) continue
+            val key = keyFor(book) ?: continue
+            val hasQueued = synchronized(guard) { queued.containsKey(book.id) }
+            // 小文件 IO 必须在 IO 线程：fullSync 由设置页 Main scope 调用，547 本书 ×
+            // 多份 readPending/readMirror/readBaseline 会把主线程卡出 jank（P1-1）。
+            val hasPending = withContext(Dispatchers.IO) {
+                runCatching { meta.readPending(key) }.getOrNull() != null
+            }
+            // P1-1：进程被杀在「镜像已落盘、远端未确认」之间时没有 pending；
+            // 统一扫描 mirror != baseline 的差异，让 3 分钟轮询 / 手动同步能补推。
+            val hasMirrorDiff = !hasPending && !hasQueued && withContext(Dispatchers.IO) {
+                mirrorDiffersFromBaseline(namespace, book, key, meta)
+            }
+            if (!hasPending && !hasQueued && !hasMirrorDiff) continue
+            val outcome = runCatching { syncNow(book, automatic = true) }.getOrElse { e ->
+                if (e is CancellationException) throw e
+                SyncOutcome.Failed(e.message ?: e.javaClass.simpleName)
+            }
+            when (outcome) {
+                // 只有真的写了服务器才算「推送」；UpToDate/Pull 也返回 Synchronized，
+                // 不能把「只拉了远端」算成推送（P1-1 状态语义）。
+                is SyncOutcome.Synchronized -> if (outcome.wroteRemote) pushed += 1
+                is SyncOutcome.Conflict -> conflicts += 1
+                else -> Unit
+            }
+        }
+        val remaining = withContext(Dispatchers.IO) {
+            runCatching { meta.pendingBookKeys().size }.getOrDefault(0)
+        }
+        return PushSummary(pushed, conflicts, remaining)
+    }
+
+    /**
+     * 拉服务器上比本机基线更新的阅读记录（手动同步 / 前台被动同步）。
+     *
+     * 与 iOS `pullRecords` 同口径：
+     * - 一次列目录拿到每份记录的修改时间，比基线还旧的书直接跳过，不逐本读；
+     * - 本机有 pending / 刚入队未写的书跳过，避免服务器旧副本盖回本机改动；
+     * - 读到的远端记录写进基线；服务器副本比本机基线还旧时不回退；
+     * - 通过 [onPulled] 把进度回写书架（首页由 home.json 管，这里不动 lastOpened）。
+     */
+    suspend fun pullRecords(
+        books: List<Book>,
+        onPulled: (bookId: String, record: BookRecord) -> Unit = { _, _ -> },
+    ): PullSummary {
+        val settings = runtime.currentSettings()
+        if (!settings.isConfigured) return PullSummary(0, 0)
+        val namespace = namespaceOf(settings) ?: return PullSummary(0, 0)
+        val password = runtime.passwordFor(settings)
+        val recordsPath = SidecarStore.join(
+            SidecarStore.join(settings.normalizedFolderPath(), SidecarStore.CONTAINER),
+            SidecarStore.RECORDS,
+        )
+        val remote = runtime.remoteFor(settings, password)
+        val modifiedByKey = try {
+            runtime.listEntries(settings, password, recordsPath)
+                .filter { !it.isDirectory && it.name.endsWith(".json") }
+                .associate { it.name.removeSuffix(".json") to it.modified }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            runtime.logW("拉取记录：列目录失败，本轮跳过：${e.message}", e)
+            return PullSummary(0, 0)
+        }
+        val meta = metaFor(namespace)
+        var pulled = 0
+        var failed = 0
+        for (book in books) {
+            if (namespaceOf() != namespace) break
+            if (!isSyncable(book)) continue
+            val key = keyFor(book) ?: continue
+            val result = withContext(Dispatchers.IO) {
+                bookLock(book.id).withLock {
+                    // 排队等待期间又写了未同步改动：这一轮不能拉。
+                    if (runCatching { meta.readPending(key) }.getOrNull() != null ||
+                        synchronized(guard) { queued.containsKey(book.id) }
+                    ) {
+                        return@withLock PullReadResult.Skip
+                    }
+                    val baseline = runCatching { meta.readBaseline(key) }.getOrNull()
+                    val modified = modifiedByKey[key]
+                    val baselineMillis = iso8601Parse(baseline?.updatedAt)?.toEpochMilli()
+                    if (baselineMillis != null && modified != null && modified <= baselineMillis + 2_000L) {
+                        return@withLock PullReadResult.Skip
+                    }
+                    val remoteRecord = try {
+                        remote.loadRecord(key)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        runtime.logW("拉取阅读记录失败（$key）：${e.message}", e)
+                        return@withLock PullReadResult.Failed
+                    }
+                    if (remoteRecord == null) return@withLock PullReadResult.Skip
+                    if (baseline != null && isRecordNewer(baseline.updatedAt, remoteRecord.updatedAt)) {
+                        return@withLock PullReadResult.Skip
+                    }
+                    // P0-1：镜像必须先落盘，baseline 才能推进。写镜像失败时 baseline 保持旧值，
+                    // 下一轮 pull 会重新读到这份远端记录；同时落 pending 让 pushAllPending 能重试。
+                    val mirror = readMirror(namespace, key)
+                        ?: runCatching { runtime.loadLocal(book.id) }.getOrNull()
+                    // 「镜像更新」不能只看 updatedAt：跨设备时钟偏差会让旧镜像看起来更新。
+                    // 只有镜像文件确实在 baseline 之后写过（本机 mtime 证据），才保留它；
+                    // 否则按远端整份覆盖，避免 pull 之后再被 pushAllPending 回推旧进度。
+                    //
+                    // P1-3：与主 planner（BookRecordSyncPlanner.plan）同口径 —— 判据是
+                    // 「镜像文件在 baseline 之后写过（本机 mtime 证据）」+「内容与基线不同
+                    // （真有本机改动）」，不再用严格 `updatedAt` 比大小。旧实现要求
+                    // mirror.updatedAt > remote.updatedAt：同秒、或本机时钟慢的真实翻页会被
+                    // 远端整份覆盖（planner 那边已经改过，这里漏了）。
+                    val localDiffersFromBase = mirror != null && (
+                        if (baseline != null) BookRecordSyncPlanner.bodyDiffers(mirror, baseline)
+                        else BookRecordSyncPlanner.bodyDiffers(mirror, remoteRecord)
+                        )
+                    val mirrorIsNewer = localDiffersFromBase &&
+                        mirrorModifiedAtOrAfterBaseline(namespace, key)
+                    if (mirror != null && mirrorIsNewer) {
+                        // 本机有尚未入队的更新镜像：保留它，baseline 推进到远端，交给 planner
+                        // 推送。状态不能报「已同步」，否则书架会漏报本机待推进度。
+                        //
+                        // P0-2：写序必须是「镜像确认 → pending → baseline → touch mtime」。
+                        // 旧实现先写 baseline 再 touch：两步之间被杀 / setLastModified 失败
+                        // 时，镜像 mtime 早于 baseline，下一轮会把它当旧镜像用 baseline 覆盖，
+                        // 且没有 pending 兜底 —— 静默丢本机进度。
+                        // 1) 先原子重写镜像并确认成功：旧镜像内容已读出，但不能假设盘上
+                        //    副本仍完整；写失败时 baseline 不动，并尽量落 pending 让下一轮重试。
+                        if (!writeMirror(namespace, key, mirror)) {
+                            val reason = "保留本机进度时镜像写入失败，稍后重试"
+                            runCatching {
+                                meta.writePending(key, PendingEdit(mirror, reason, iso8601Now()))
+                            }
+                            return@withLock PullReadResult.Unconfirmed(reason)
+                        }
+                        // 2) 先落 pending（并回读确认）：这是 baseline 与 mtime 之间的安全网。
+                        //    进程在 3) 之后、touch 之前被杀，或 touch 失败，下一轮
+                        //    pushAllPending 仍会按这份记录补推，不会被收敛成旧镜像。
+                        val stageReason = "本机有尚未推送的进度，等待下一轮推送"
+                        val staged = runCatching {
+                            meta.writePending(
+                                key,
+                                PendingEdit(mirror, stageReason, iso8601Now()),
+                            ) && meta.readPending(key)?.record?.let { sameSyncContent(it, mirror) } == true
+                        }.getOrDefault(false)
+                        if (!staged) {
+                            return@withLock PullReadResult.Unconfirmed(
+                                "保留本机进度时暂存失败，稍后重试",
+                            )
+                        }
+                        // 3) 镜像与 pending 都确认后才推进 baseline。
+                        // P1-2：确认必须是「写入成功 + 回读内容一致」。旧实现只判
+                        // `readBaseline != null`，而保留分支必然已有旧 baseline：写失败时
+                        // 旧文件同样非空 → 被当成成功，随后 touch 用旧 baseline 的 mtime
+                        // 比较也通过，下一轮就凭旧基线判成一次本不该有的冲突。
+                        val baselineOk = runCatching {
+                            meta.writeBaseline(key, remoteRecord) &&
+                                meta.readBaseline(key)?.let { sameSyncContent(it, remoteRecord) } == true
+                        }.getOrDefault(false)
+                        if (!baselineOk) {
+                            return@withLock PullReadResult.Unconfirmed(
+                                "保留本机进度时基线写入失败，稍后重试",
+                            )
+                        }
+                        // 4) baseline 在 mirror 之后写：touch 到不早于 baseline。失败时
+                        //    pending 已在盘上，不静默推进；上报未确认让下一轮补推。
+                        val touched = runCatching {
+                            touchMirror(mirrorFile(namespace, key)) &&
+                                mirrorModifiedAtOrAfterBaseline(namespace, key)
+                        }.getOrDefault(false)
+                        if (!touched) {
+                            return@withLock PullReadResult.Unconfirmed(
+                                "镜像时间戳未能晚于基线，进度已暂存，稍后重试",
+                            )
+                        }
+                        // 回写书架用「保留的本机镜像」而不是远端值，列表不会闪回旧进度。
+                        return@withLock PullReadResult.Got(mirror, needsPush = true)
+                    }
+                    val written = writeMirror(namespace, key, remoteRecord)
+                    if (!written) {
+                        val reason = "拉取到服务器记录但本机镜像写入失败，稍后重试"
+                        runCatching {
+                            meta.writePending(
+                                key,
+                                PendingEdit(
+                                    record = remoteRecord,
+                                    reason = reason,
+                                    stagedAt = iso8601Now(),
+                                ),
+                            )
+                        }
+                        return@withLock PullReadResult.Unconfirmed(reason)
+                    }
+                    meta.writeBaseline(key, remoteRecord)
+                    PullReadResult.Got(remoteRecord, needsPush = false)
+                }
+            }
+            when (result) {
+                is PullReadResult.Failed -> {
+                    failed += 1
+                    continue
+                }
+                is PullReadResult.Unconfirmed -> {
+                    failed += 1
+                    publish(
+                        book.id,
+                        RecordSyncUi(BookSyncState.NOT_SYNCED, reason = result.reason),
+                    )
+                    continue
+                }
+                is PullReadResult.Skip -> continue
+                is PullReadResult.Got -> {
+                    val record = result.record
+                    if (result.needsPush) {
+                        publish(
+                            book.id,
+                            RecordSyncUi(BookSyncState.NOT_SYNCED, reason = "有尚未推送的本机进度"),
+                        )
+                    } else {
+                        publish(book.id, RecordSyncUi(BookSyncState.UP_TO_DATE))
+                    }
+                    onPulled(book.id, record)
+                    pulled += 1
+                }
+            }
+        }
+        return PullSummary(pulled, failed)
+    }
+
+    private sealed interface PullReadResult {
+        data object Skip : PullReadResult
+        data object Failed : PullReadResult
+        data class Unconfirmed(val reason: String) : PullReadResult
+        data class Got(val record: BookRecord, val needsPush: Boolean) : PullReadResult
+    }
+
     /** 冷启动播种状态：有暂存 → 待重试；本机镜像与基线不同 → 未同步。 */
     fun seed(books: List<Book>) {
-        val settings = settingsStore.settings
+        val settings = runtime.currentSettings()
         if (!settings.isConfigured) return
         val namespace = namespaceOf(settings) ?: return
         scope.launch {
@@ -499,16 +916,12 @@ class RecordSyncCoordinator(
                     continue
                 }
                 val mirror = readMirror(namespace, key)
-                    ?: runCatching { local.loadRecord(book.id) }.getOrNull()
+                    ?: runCatching { runtime.loadLocal(book.id) }.getOrNull()
                     ?: continue
                 if (!hasBody(mirror)) continue
-                val base = runCatching { meta.readBaseline(key) }.getOrNull()
-                val differs = base == null ||
-                    BookRecordSyncPlanner.bodyDiffers(
-                        cleanRecord(mirror.copy(bookKey = key)),
-                        cleanRecord(base.copy(bookKey = key)),
-                    )
-                if (differs) seeded[book.id] = RecordSyncUi(BookSyncState.NOT_SYNCED, reason = "有尚未同步的进度")
+                if (mirrorDiffersFromBaseline(namespace, book, key, meta)) {
+                    seeded[book.id] = RecordSyncUi(BookSyncState.NOT_SYNCED, reason = "有尚未同步的进度")
+                }
             }
             // 以磁盘上的命名空间为准重建状态：切换服务器/目录后旧书不再残留图标。
             _ui.update { seeded }
@@ -522,6 +935,7 @@ class RecordSyncCoordinator(
         book: Book,
         localInput: BookRecord,
         choice: ConflictChoice?,
+        fromQueue: Boolean = false,
     ): Pair<String?, SyncOutcome> {
         val bookKey = mirrorKey(book)
             ?: return null to SyncOutcome.NotSyncable("这本书不在服务器上，记录只保存在本机")
@@ -532,11 +946,28 @@ class RecordSyncCoordinator(
                 title = book.title.ifEmpty { localInput.title },
             ),
         )
-        val snapshot = settingsStore.settings
+        val snapshot = runtime.currentSettings()
         val identity = identityFor(book, snapshot)
         // 命名空间跟随「书所属的服务器」，而不是写入瞬间的当前配置：切 profile 后
         // 旧服务器的书仍落旧命名空间，不会把进度串到新服务器/新 profile。
         val namespace = namespaceFor(book, snapshot)
+        // 队列里的记录是用户刚写的真实改动；盘上的镜像则要按「镜像文件是否晚于
+        // baseline 文件」判断，避免跨设备时钟偏差让旧镜像看起来更新（P0-1 残留）。
+        // 必须在 saveMirror 之前算：perform 会先把 localInput 写回镜像并刷新 mtime。
+        //
+        // P0-1 第二修：pending 同样是「本机有尚未确认的改动」的强证据。P0-2 的保留
+        // 镜像分支、退出 flush、断网暂存都会先落 pending；即使镜像 mtime 因进程被杀 /
+        // touch 失败没晚于 baseline，也必须信 pending，否则本次同步会把这份真实进度
+        // 当旧镜像收敛掉并清掉 pending（静默丢数据）。
+        val localTrusted = if (namespace == null) {
+            true
+        } else if (choice != null || fromQueue) {
+            true
+        } else {
+            withContext(Dispatchers.IO) {
+                runCatching { metaFor(namespace).readPending(bookKey) }.getOrNull() != null
+            } || mirrorModifiedAtOrAfterBaseline(namespace, bookKey)
+        }
         // 先写本机镜像：即使随后断网、被杀进程，这一份也在。
         saveMirror(book, prepared, namespace, bookKey)
 
@@ -556,38 +987,76 @@ class RecordSyncCoordinator(
             return namespace to SyncOutcome.NotSyncable(reason)
         }
         val remote = ServerScopedRemote(
-            SidecarStore(smb, snapshot, settingsStore.password),
-            isSameServer = { settingsStore.settings.isConfigured && namespaceOf() == namespace },
+            runtime.remoteFor(snapshot, runtime.passwordFor(snapshot)),
+            isSameServer = { runtime.currentSettings().isConfigured && namespaceOf() == namespace },
             changedMessage = "服务器配置已切换，本次未写入",
         )
         val meta = metaFor(namespace)
         val syncer = BookRecordSyncer(remote, meta)
 
         var local = prepared
-        var outcome = attempt(syncer, bookKey, local, choice)
+        var outcome = attempt(syncer, bookKey, local, choice, localTrusted)
         // 决策后远端被抢先写（Stale）：拿最新远端再跑一次，通常收敛为 Pull 或冲突。
         if (outcome is SyncOutcome.Stale && outcome.record != null) {
             local = outcome.record
-            outcome = attempt(syncer, bookKey, local, choice)
+            outcome = attempt(syncer, bookKey, local, choice, localTrusted = true)
         }
         return namespace to outcome
     }
+
+    /**
+     * 镜像文件是否在 baseline 文件之后（含同刻）写过。
+     *
+     * 这是同一台设备上的本地 mtime 比较，不受跨设备时钟偏差影响：
+     * - pull 的顺序是「先写 mirror、再写 baseline」→ 开书时 mirror 早于 baseline，
+     *   内容本来就是刚拉的，planner 会收敛为 UpToDate，不会误推；
+     * - 用户翻页写入 mirror → mirror 比 baseline 新，是真实本机改动；
+     * - 旧版本留下的 mirror 即使 `updatedAt` 因时钟偏差看起来更新，也判为不可信。
+     */
+    private fun mirrorModifiedAtOrAfterBaseline(namespace: String, bookKey: String): Boolean {
+        val mirror = mirrorFile(namespace, bookKey)
+        val baseline = baselineFile(namespace, bookKey)
+        // P1-1：镜像缺失不能当作「可信」。首同步（连 baseline 都没有）没有任何 mtime
+        // 证据也没有历史，取真；但 baseline 已存在说明这台设备曾经同步成功过，此时
+        // 镜像不在盘上只可能是被外部删掉 / 上次写失败 —— 调用方这时给出的往往是从
+        // 书架进度造的 stubRecord（page/locator 为空、updatedAt=1970），信它会把远端
+        // 的 page/locator 清空。返回 false 让 planner 按基线收敛。
+        if (!mirror.isFile) return !baseline.isFile
+        if (!baseline.isFile) return true
+        return mirror.lastModified() >= baseline.lastModified()
+    }
+
+    /**
+     * P1-2：回读确认 —— 盘上的记录与本次写入的期望内容一致。
+     * 只判「非空」会把早已存在的旧文件当成本次写入成功（baseline/pending 都可能有旧副本），
+     * 于是写失败也能通过确认。比对 updatedAt + 标量 + 集合，忽略 deviceName 等元数据。
+     */
+    private fun sameSyncContent(actual: BookRecord, expected: BookRecord): Boolean =
+        actual.updatedAt == expected.updatedAt &&
+            !BookRecordSyncPlanner.scalarDiffers(actual, expected) &&
+            BookRecordSyncPlanner.collectionsEqual(actual, expected)
 
     private suspend fun attempt(
         syncer: BookRecordSyncer,
         bookKey: String,
         local: BookRecord,
         choice: ConflictChoice?,
+        localTrusted: Boolean,
     ): SyncOutcome = try {
         if (choice != null) syncer.resolveConflict(bookKey, local, choice)
-        else syncer.sync(bookKey, local)
+        else syncer.sync(bookKey, local, localTrusted)
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
         SyncOutcome.Failed(e.message ?: e.javaClass.simpleName)
     }
 
-    private suspend fun handle(book: Book, namespace: String?, outcome: SyncOutcome) {
+    private suspend fun handle(
+        book: Book,
+        namespace: String?,
+        outcome: SyncOutcome,
+        automatic: Boolean = false,
+    ) {
         when (outcome) {
             is SyncOutcome.Synchronized -> {
                 saveMirror(book, outcome.record, namespace)
@@ -596,12 +1065,39 @@ class RecordSyncCoordinator(
                 publish(book.id, RecordSyncUi(BookSyncState.UP_TO_DATE))
             }
             is SyncOutcome.Conflict -> {
+                // 自动路径（阅读器保存 / 重试 / 前台同步）不能弹面板：把本机这一份
+                // 落成 pending，卡片图标显示冲突；用户下次手动点「同步阅读记录」
+                // 才会看到两份并选择保留哪一份。与 iOS handle(trigger:) 同口径。
+                if (automatic) {
+                    val key = mirrorKey(book)
+                    val targetNamespace = namespace ?: namespaceFor(book)
+                    if (key != null && targetNamespace != null) {
+                        val stagedAt = iso8601Now()
+                        runCatching {
+                            metaFor(targetNamespace).writePending(
+                                key,
+                                PendingEdit(
+                                    record = outcome.local.copy(updatedAt = stagedAt),
+                                    reason = "两端进度冲突，等待选择",
+                                    stagedAt = stagedAt,
+                                ),
+                            )
+                        }.onFailure {
+                            runtime.logW("冲突记录暂存失败：${it.message}", it)
+                        }
+                        markFailure(book.id)
+                    }
+                }
                 publish(
                     book.id,
                     RecordSyncUi(
                         BookSyncState.CONFLICT,
                         conflict = SyncConflict(outcome.local, outcome.remote),
-                        reason = "两端都更新了阅读进度，请选择保留哪一份",
+                        reason = if (automatic) {
+                            "两端进度冲突，已保留本机版本；点卡片「同步阅读记录」可选择"
+                        } else {
+                            "两端都更新了阅读进度，请选择保留哪一份"
+                        },
                     ),
                 )
             }
@@ -633,7 +1129,10 @@ class RecordSyncCoordinator(
     // -------------------------------------------------------------- helpers
 
     private fun mirrorFile(namespace: String, bookKey: String): File =
-        File(File(appContext.filesDir, "$META_ROOT/$namespace/mirror"), FileSyncMetaStore.fileName(bookKey) + ".json")
+        File(File(runtime.filesDir, "$META_ROOT/$namespace/mirror"), FileSyncMetaStore.fileName(bookKey) + ".json")
+
+    private fun baselineFile(namespace: String, bookKey: String): File =
+        File(File(runtime.filesDir, "$META_ROOT/$namespace/base"), FileSyncMetaStore.fileName(bookKey) + ".json")
 
     private fun readMirror(namespace: String, bookKey: String): BookRecord? {
         val file = mirrorFile(namespace, bookKey)
@@ -660,7 +1159,7 @@ class RecordSyncCoordinator(
                 written = runCatching {
                     AtomicJsonFile.write(file, mirrorJson.encodeToString(record.copy(bookKey = bookKey)))
                 }.onFailure { e ->
-                    android.util.Log.e("Bookself", "本机镜像写入失败：${e.message}", e)
+                    runtime.logE("本机镜像写入失败：${e.message}", e)
                 }.isSuccess
             }
         }
@@ -675,7 +1174,7 @@ class RecordSyncCoordinator(
     ): Boolean {
         val written = if (key == null || namespace == null) {
             // 服务器未配置 / 没有 remotePath：沿用 RecordRouter 的本机回退布局，离线仍能读到。
-            runCatching { local.saveRecord(record.copy(bookKey = book.id)) }.getOrDefault(false)
+            runCatching { runtime.saveLocal(record.copy(bookKey = book.id)) }.getOrDefault(false)
         } else {
             writeMirror(namespace, key, record)
         }
@@ -692,6 +1191,23 @@ class RecordSyncCoordinator(
             record.bookmarks.isNotEmpty() ||
             record.notes.isNotEmpty() ||
             record.highlights.isNotEmpty()
+    }
+
+    /**
+     * 本机镜像与基线是否有内容差异（与 [seed] 的「尚未同步」判定同一口径）。
+     * 用于 [pushAllPending] 扫描「退出时只落了镜像、远端未确认」的进度：这类改动
+     * 没有 pending 文件，旧逻辑会让 3 分钟轮询 / 手动同步都漏掉它（P1-1）。
+     */
+    private fun mirrorDiffersFromBaseline(
+        namespace: String,
+        book: Book,
+        key: String,
+        meta: FileSyncMetaStore,
+    ): Boolean {
+        val mirror = readMirror(namespace, key)
+            ?: runCatching { runtime.loadLocal(book.id) }.getOrNull()
+        val base = runCatching { meta.readBaseline(key) }.getOrNull()
+        return mirrorNeedsPush(mirror, base, key)
     }
 
     private fun bookLock(bookId: String): Mutex =
@@ -715,6 +1231,23 @@ class RecordSyncCoordinator(
     private fun clearFailure(bookId: String) {
         runCatching { prefs.edit().remove("$FAIL_FLAG_PREFIX$bookId").apply() }
     }
+}
+
+/**
+ * 本机镜像是否需要作为「远端未确认的遗漏改动」补推（P1-1 的扫描口径）：
+ * 镜像是唯一副本时没有 pending，[RecordSyncCoordinator.pushAllPending] 必须靠
+ * mirror != baseline 才能发现它。空记录（没有任何阅读内容）不算改动；缺基线视为
+ * 需要推（首次同步）。忽略 updatedAt / deviceName，只比「内容」。
+ */
+internal fun mirrorNeedsPush(mirror: BookRecord?, base: BookRecord?, key: String = ""): Boolean {
+    if (mirror == null) return false
+    val hasBody = mirror.progress > 0.0 || mirror.page != null || mirror.locator != null ||
+        mirror.bookmarks.isNotEmpty() || mirror.notes.isNotEmpty() || mirror.highlights.isNotEmpty()
+    if (!hasBody) return false
+    if (base == null) return true
+    fun rebind(record: BookRecord): BookRecord =
+        if (key.isEmpty()) record else cleanRecord(record.copy(bookKey = key))
+    return BookRecordSyncPlanner.bodyDiffers(rebind(mirror), rebind(base))
 }
 
 /**

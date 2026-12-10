@@ -38,6 +38,17 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        // 前台被动同步：启动即一次，之后每 ~3 分钟推 pending / 拉记录、计划与 home.json。
+        (application as BookselfApp).repository.setForegroundActive(true)
+    }
+
+    override fun onStop() {
+        (application as BookselfApp).repository.setForegroundActive(false)
+        super.onStop()
+    }
+
     /// 启动与每次回到前台都走一遍自动检查；内部按两小时节流，并尊重「自动检查更新」开关。
     override fun onResume() {
         super.onResume()

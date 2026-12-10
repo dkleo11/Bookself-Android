@@ -5,6 +5,8 @@ import com.leo.bookself.model.BookBookmark
 import com.leo.bookself.model.BookRecord
 import com.leo.bookself.model.ReaderLocator
 import com.leo.bookself.model.iso8601Parse
+import com.leo.bookself.services.ParsedChapter
+import com.leo.bookself.services.ReaderPage
 import com.leo.bookself.services.SyncOutcome
 import java.time.Instant
 
@@ -276,6 +278,81 @@ internal fun selectionLocator(
         length = end - start,
         quote = quote,
     )
+}
+
+// MARK: - 跳转返回栈（来路按跨排版定位存）
+
+/**
+ * 返回栈里的一条来路。
+ *
+ * [locator] 是压栈那一页的页首定位串（`ep:<章节 key>:<章内偏移>:0:<片段>`）。栈里存它而
+ * 不是裸页号：改字号 / 旋转重排之后，旧页号属于旧排版，按新排版解释会落到别的正文，还会
+ * 被 `goToReadingPage` 当成用户主动跳转写进阅读进度。没有章节 key（示例文本 / 老解析器）
+ * 时 [locator] 为 null，退回 [pageIndex]，重排时按旧页锚点重映射。
+ */
+internal data class JumpBackMark(
+    val pageIndex: Int,
+    val locator: String?,
+)
+
+/** 压栈用的来路：页首定位串优先；拿不到（无章节 key）时只留页号。 */
+internal fun jumpBackMarkFor(pageIndex: Int, page: ReaderPage?, locator: String?): JumpBackMark =
+    JumpBackMark(
+        pageIndex = pageIndex.coerceAtLeast(0),
+        locator = locator?.takeIf { it.isNotBlank() && page != null },
+    )
+
+/**
+ * 压一条来路。栈顶已经是同一个位置就不重复压——以前是 `lastOrNull() != pageIndex`，
+ * 现在优先按 locator 判等，重排后页号变了也不会把同一段文字压成两条。
+ */
+internal fun pushJumpBackMark(stack: List<JumpBackMark>, mark: JumpBackMark): List<JumpBackMark> {
+    val last = stack.lastOrNull() ?: return stack + mark
+    val same = if (last.locator != null && mark.locator != null) {
+        last.locator == mark.locator
+    } else {
+        last.pageIndex == mark.pageIndex
+    }
+    return if (same) stack else stack + mark
+}
+
+/**
+ * 来路 → 当前排版的页号：按 locator 里的「章节 key + 章内偏移」重解析（片段校验会纠正
+ * 跨端空白漂移），解析不出来才退回压栈时的页号并夹进范围。页数为空时无页可落，返回 null。
+ */
+internal fun resolveJumpBackPage(
+    mark: JumpBackMark,
+    chapters: List<ParsedChapter>,
+    anchors: List<ReaderLocator.PageAnchor>,
+    pageCount: Int,
+): Int? {
+    if (pageCount <= 0) return null
+    val byLocator = pageForRecordLocator(mark.locator, chapters, anchors)
+    if (byLocator != null && byLocator in 0 until pageCount) return byLocator
+    return clampPageIndex(mark.pageIndex, pageCount)
+}
+
+/**
+ * 重排后把整条返回栈挪到新排版：有 locator 的条目按章节偏移重解析，没有的按旧页
+ * 「章节 key + 章内起点 / 同章同页码」重映射（[restoreAfterRepagination] 同一口径），
+ * 最后夹进新页范围。这样「跳转 → 改字号 → 返回」回到的是原文字附近，而不是旧页号。
+ */
+internal fun remapJumpBackStack(
+    stack: List<JumpBackMark>,
+    previousPages: List<ReaderPage>,
+    newPages: List<ReaderPage>,
+    chapters: List<ParsedChapter>,
+    anchors: List<ReaderLocator.PageAnchor> = pageAnchorsOf(newPages),
+): List<JumpBackMark> {
+    if (stack.isEmpty()) return stack
+    if (newPages.isEmpty()) return emptyList()
+    return stack.map { mark ->
+        val resolved = pageForRecordLocator(mark.locator, chapters, anchors)
+            ?: previousPages.getOrNull(mark.pageIndex)
+                ?.let { restoreAfterRepagination(it, newPages, mark.pageIndex) }
+            ?: clampPageIndex(mark.pageIndex, newPages.size)
+        JumpBackMark(pageIndex = clampPageIndex(resolved, newPages.size), locator = mark.locator)
+    }
 }
 
 /** 书签 → 当前排版的页下标。新书签按章节偏移解析；旧书签保留 1 基页号口径。 */

@@ -4,9 +4,9 @@ import com.leo.bookself.design.RefDate
 import kotlinx.serialization.Serializable
 import java.security.MessageDigest
 import java.util.UUID
+import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.round
 
 @Serializable
 enum class BookFormat { epub, pdf }
@@ -56,13 +56,24 @@ data class Book(
     val originResolved: BookOrigin
         get() = origin ?: if (remotePath == null) BookOrigin.local else BookOrigin.server
 
+    /**
+     * 供 UI 显示的进度文案，四态：已读完 / 未读 / <1% / N%。
+     *
+     * 四舍五入规则沿用 iOS `Book.progressText`（`Int((clamped*100).rounded())`），
+     * 唯一差异是「有进度但不足半个百分点」：iOS 会显示 `0%`，在「继续阅读」卡上
+     * 与「未读」无法区分，因此 Android 显式显示 `<1%`（见
+     * docs/AGENT-ANDROID-CARD-P2-REPORT.md，待 iOS 侧对齐后再统一）。
+     */
     val progressText: String
         get() {
             if (isFinished) return "已读完"
             if (!progress.isFinite()) return "未读"
             val clamped = min(max(progress, 0.0), 1.0)
             if (clamped <= 0.0) return "未读"
-            return "${round(clamped * 100).toInt()}%"
+            // 与 Swift 的 `(clamped * 100).rounded()` 一致：正数 .5 向上进位
+            // （kotlin.math.round 是 ties-to-even，会在 0.045 → 4% 等处与 iOS 分叉）。
+            val percent = floor(clamped * 100 + 0.5).toInt()
+            return if (percent <= 0) "<1%" else "$percent%"
         }
 
     val authorText: String get() = author.ifEmpty { "未知作者" }

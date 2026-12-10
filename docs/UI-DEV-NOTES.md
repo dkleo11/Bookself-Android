@@ -66,8 +66,9 @@ fun SettingsScreen(
 
 ### 首页
 - 大标题「首页」+ 右上 34dp 阅读目标环（外圈 44dp 点击区），点击弹出「阅读计划」底部 sheet（今日分钟 / 目标 / 还差多少分钟）。
-- 「继续阅读」= `progress > 0 && !isFinished`，按 `lastOpened` 倒序；249×80dp 卡片（平板 280×84）、圆角 14、封面 37×56、`图书 · 18%`、右侧 ellipsis（菜单只有标记已读完/未读）。
+- 「继续阅读」= `progress > 0 && !isFinished`，按 `lastOpened` 倒序；249×92dp 卡片（平板 280×96）、圆角 14、封面 37×56、`图书 · 18%`、右侧 ellipsis（菜单只有标记已读完/未读）。卡片高度随系统 `fontScale` 自适应（`continueReadingCardHeightDp()`：1.0 时为 92/96dp，1.3 约 115dp，2.0 约 169dp），保证两行标题、作者行、进度行在大字号下都不被裁；同一 `LazyRow` 内高度一致。iOS 仍为 80/84pt（中文行盒更高，属有意补偿，见 `docs/AGENT-ANDROID-CARD-P2-REPORT.md`）。
 - 「待读」= `progress == 0 && !isFinished`；「已读完」= `isFinished`；两行均为 112dp 封面 + 13/11sp 文字。
+- 进度文案 `Book.progressText` 有四种：`已读完` / `未读` / `<1%` / `N%`。`0 < progress < 0.5%` 显示 `<1%`（iOS 同场景仍是 `0%`，Android 有意先改，避免继续阅读卡上的 `0%` 与「未读」混淆）；其余百分比与 iOS 同样四舍五入（`.5` 向上）。
 - 空态：`books.vertical` 对应 Material `Book` 图标 + 「书库还没有图书」；服务器失败时显示警告图标、`remote.failed.message` 和检查服务器提示。
 - 阅读计划通过 `SharedPreferences.OnSharedPreferenceChangeListener` 监听 `bookself.readingPlan.*`，阅读器/Settings 写入后会刷新圆环。
 
@@ -110,7 +111,7 @@ fun SettingsScreen(
 3. **书库没有导入入口**：任务明确只要两个圆钮且不允许死入口，`ImportService` 未在屏幕签名里提供回调，因此未放 iOS 的 `+` 菜单和「新增藏书…」。需要父代理在别处（例如底部导航/FAB/详情页）接 `ImportService.importUris`，否则当前构建无法从 UI 导入本地书。
 4. **书库「全部」通过筛选胶囊的 × 恢复**：父代理修正后的 `LibraryFilter` 没有 UNREAD，藏书 sheet 只有 想读/已读完/图书/PDF 四行（与任务一致），没有额外「全部」行；初始为全部。
 5. **详情没有「下载到本机」按钮和未缓存弹窗**：Android 文件获取/离线缓存由父代理阅读链路负责，屏幕只暴露 `onRead(book)`，避免再造一套下载状态与死入口。详情也没有「书已不在书库」弹窗（没有删除入口，正常不会出现）。
-6. **平板尺寸按 iOS 源码而非任务字面值**：详情封面 232×348、继续阅读卡片 280×84（iPhone 为 196×294 / 249×80）；书库列数按实测宽度公式（手机仍固定 2 列）。
+6. **平板尺寸按 iOS 源码而非任务字面值**：详情封面 232×348、继续阅读卡片 280×96（iPhone 为 196×294 / 249×92，高度随系统 `fontScale` 自适应）；书库列数按实测宽度公式（手机仍固定 2 列）。
 7. **搜索历史上限 4 条**：任务要求 4，iOS 源码是 6；key 与 JSON 格式保持不变。
 8. **设置页使用「共享名」**：任务字段名；iOS Form 写的是「共享」。其余文案保持 iOS。
 9. **设置文件夹显示刷新用 800ms 轮询 `settingsStore.settings`**：`ServerSettingsStore` 没有可观察的 StateFlow，父代理文件夹浏览器写入 store 后屏幕需要感知；轮询只在设置页处于组合期间运行。

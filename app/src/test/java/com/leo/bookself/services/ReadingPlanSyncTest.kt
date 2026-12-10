@@ -205,6 +205,30 @@ class ReadingPlanSyncTest {
         assertFalse(store.readingPlanPath.contains("/records/"))
     }
 
+    /**
+     * P1-2：写入途中的半份 JSON 解码为 null；调用方回退 `.bak` 后仍能拿到上一次
+     * 完整计划的 goalUpdatedAt/days，不会把「暂时不可读」当成「没有计划」重建覆盖。
+     */
+    @Test
+    fun halfWrittenPlanDecodesToNullAndBackupRecoversLastGoodCopy() {
+        val good = Json.encodeToString(
+            ReadingPlanRecord.serializer(),
+            plan(
+                goal = 45,
+                goalAt = "2026-12-08T00:00:00Z",
+                days = mapOf("2026-12-08" to mapOf("device-a" to 600.0)),
+            ),
+        )
+        assertNull(decodeReadingPlan(good.take(good.length / 2)))
+        assertNull(decodeReadingPlan(good.take(3)))
+        assertNull(decodeReadingPlan(null))
+        assertNull(decodeReadingPlan("   "))
+        val recovered = decodeReadingPlan(good)!!
+        assertEquals(45, recovered.dailyGoalMinutes)
+        assertEquals("2026-12-08T00:00:00Z", recovered.goalUpdatedAt)
+        assertEquals(600.0, recovered.days["2026-12-08"]!!["device-a"]!!, 0.0)
+    }
+
     @Test
     fun sameContentIgnoresUpdatedAtAndDeviceName() {
         val a = plan(goal = 45, goalAt = "2026-12-08T00:00:00Z", updatedAt = "2026-12-08T00:00:00Z")

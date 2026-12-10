@@ -121,6 +121,7 @@ fun SettingsScreen(
 ) {
     val context = LocalContext.current
     val uiState by library.state.collectAsState()
+    val syncStatus by library.syncStatus.collectAsState()
     val isWide = isWideLayout()
     val padding = BooksTheme.padding(isWide)
     val settingsStore = library.settingsStore
@@ -189,6 +190,9 @@ fun SettingsScreen(
         if (next != goalMinutes) {
             goalMinutes = next
             readingPlan.dailyGoalMinutes = next
+            // 目标改完 0.8 秒后自动并进服务器 `reading-plan.json`（goalUpdatedAt
+            // 用这一刻的 LWW 时间戳）；连续点 Stepper 只发最后一次，失败落 pending。
+            library.requestReadingPlanSync(force = true, delayMs = 800L)
         }
     }
 
@@ -281,6 +285,10 @@ fun SettingsScreen(
     val usageText = usage?.let {
         "${Formatter.formatFileSize(context, it.totalBytes)} · ${it.fileCount} 个文件"
     } ?: "–"
+    val lastSyncText = syncStatus.lastSyncAt?.let { millis ->
+        java.text.SimpleDateFormat("M月d日 HH:mm", java.util.Locale.getDefault())
+            .format(java.util.Date(millis))
+    } ?: "还没有同步过"
 
     // 软件更新的状态行：手动检查的即时结论优先，其次是自动检查的结论。
     val updateStatusText = manualMessage
@@ -484,6 +492,75 @@ fun SettingsScreen(
             // 应用图标（独立组件，只在这里插入一行）
             AppIconSection(cardColor = cardColor)
 
+            // 同步：与 iOS 设置页同口径的「立即同步」+ 上次同步时间/结果。
+            // 与「从服务器刷新书库」共用 repository.fullSync()，不会再出现
+            // 「只刷列表、记录与计划没动」的分叉。
+            SettingsSection(title = "同步", cardColor = cardColor) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(enabled = settings.isConfigured && !syncStatus.running) {
+                            scope.launch { library.fullSync() }
+                        }
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (syncStatus.running) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = BooksTheme.accent,
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Filled.Refresh,
+                            contentDescription = null,
+                            tint = BooksTheme.accent,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    Text(
+                        text = if (syncStatus.running) "正在同步…" else "立即同步",
+                        fontSize = 16.sp,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                HorizontalDivider(
+                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f),
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "上次同步",
+                        fontSize = 16.sp,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Spacer(Modifier.weight(1f))
+                    Text(
+                        text = lastSyncText,
+                        fontSize = 14.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.End,
+                    )
+                }
+                if (syncStatus.lastSummary.isNotBlank()) {
+                    Text(
+                        text = syncStatus.lastSummary,
+                        fontSize = 13.sp,
+                        lineHeight = 18.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                    )
+                }
+            }
+            SettingsFooter("立即同步会刷新服务器书库，并把阅读记录（进度 / 标注 / 书签）、阅读计划、首页记录与收藏夹一起推送和拉取。App 在前台时每约 3 分钟自动检查一次服务器：本机有未同步改动会先上传再拉取，失败只落本机待重试并显示图标，不会打断阅读。")
+
             // 服务器：主屏只显示每台配置的名称与地址摘要；用户名/密码在二级编辑页。
             SettingsSection(title = "服务器", cardColor = cardColor) {
                 if (profiles.isEmpty()) {
@@ -584,14 +661,16 @@ fun SettingsScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable(enabled = remote !is RemoteState.Loading) {
-                                scope.launch { library.refreshRemoteLibrary() }
+                            .clickable(enabled = remote !is RemoteState.Loading && !syncStatus.running) {
+                                // 与「立即同步」同一链路：刷新列表的同时推送/拉取记录、
+                                // 阅读计划、home.json 与收藏夹，不再只换列表。
+                                scope.launch { library.fullSync() }
                             }
                             .padding(horizontal = 16.dp, vertical = 14.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        if (remote is RemoteState.Loading) {
+                        if (remote is RemoteState.Loading || syncStatus.running) {
                             CircularProgressIndicator(
                                 modifier = Modifier.size(18.dp),
                                 strokeWidth = 2.dp,
@@ -702,23 +781,30 @@ fun SettingsScreen(
                     enabled = settings.isConfigured && !readingTimeBusy,
                     onClick = {
                         val target = settingsStore.settings
-                        val secret = settingsStore.password
                         readingTimeBusy = true
                         readingTimeStatus = null
                         scope.launch {
                             try {
-                                readingPlan.syncReadingTime(library.smb, target, secret) { settingsStore.settings == target }
-                                if (settingsStore.settings == target) readingTimeStatus = "阅读时长已同步"
+                                val result = library.syncQueue.syncReadingPlanNow(force = true)
+                                if (settingsStore.settings == target) {
+                                    readingTimeStatus = if (result.success) {
+                                        result.message
+                                    } else {
+                                        "${result.message}（已暂存本机，稍后重试）"
+                                    }
+                                }
                             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                                 throw cancelled
                             } catch (error: Exception) {
-                                if (settingsStore.settings == target) readingTimeStatus = "同步失败：${error.localizedMessage.orEmpty()}"
+                                if (settingsStore.settings == target) {
+                                    readingTimeStatus = "同步失败：${error.localizedMessage.orEmpty()}"
+                                }
                             } finally {
                                 readingTimeBusy = false
                             }
                         }
                     },
-                ) { Text(if (readingTimeBusy) "正在同步阅读时长…" else "同步阅读时长") }
+                ) { Text(if (readingTimeBusy) "正在同步阅读计划…" else "同步阅读计划") }
                 readingTimeStatus?.let { Text(it, modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) }
             }
             SettingsFooter("这是每日阅读目标。首页右上角的圆环显示「今日已读分钟 / 每日目标」的完成进度，跨天自动从零开始。")

@@ -9,6 +9,7 @@ import com.leo.bookself.model.mergeRecords
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import android.os.Build
+import java.io.IOException
 import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
@@ -290,7 +291,7 @@ data class ReadingPlanRecord(
  * same server folder is shared by both platforms.
  */
 class SidecarStore(
-    private val smb: SmbClient,
+    private val smb: SidecarFileSystem,
     private val settings: ServerSettings,
     private val password: String,
 ) : SidecarRemote {
@@ -304,6 +305,9 @@ class SidecarStore(
     companion object {
         const val CONTAINER = ".bookself"
         const val RECORDS = "records"
+
+        /** 阅读计划写回确认最多重试次数（与 iOS `readingPlanWriteAttempts` 一致）。 */
+        const val READING_PLAN_WRITE_ATTEMPTS = 3
 
         /**
          * 服务器书的侧车 key：与 iOS `SidecarStore.bookKey(forRelativePath:)` 逐字一致——
@@ -330,7 +334,8 @@ class SidecarStore(
                 legacyBookKeyForRelativePath(path.trim().removePrefix("/")),
             ).distinct()
 
-        fun deviceName(): String = Build.MODEL ?: "Android"
+        fun deviceName(): String =
+            runCatching { Build.MODEL }.getOrNull().orEmpty().ifBlank { "Android" }
 
         /** Join share-relative path: "/" and "" both mean share root. */
         fun join(base: String, component: String): String {
@@ -457,40 +462,103 @@ class SidecarStore(
     val readingPlanPath: String
         get() = join(containerPath, "reading-plan.json")
 
-    /** 读阅读计划；不存在 / 空文件 → null；坏 JSON → null（下次写入按本机重建）。 */
-    suspend fun loadReadingPlan(): ReadingPlanRecord? {
+    /**
+     * 读阅读计划；不存在 / 空文件 → null；坏 JSON → null。
+     *
+     * P1-2：主文件读失败或只有半份 JSON 时回退同目录 `.bak`（原子写/直接覆盖失败前
+     * 保留的上一次完整副本），避免把「主文件暂时不可读」误当成「服务器没有计划」，
+     * 进而用本机 plan 重建并覆盖另一台设备刚写的 goalUpdatedAt/days。
+     */
+    suspend fun loadReadingPlan(): ReadingPlanRecord? = loadReadingPlanSnapshot().record
+
+    /** 带来源的读取结果：写回确认只接受主文件（读到 `.bak` 说明主文件仍是坏的）。 */
+    internal suspend fun loadReadingPlanSnapshot(): ReadingPlanSnapshot {
+        val primary = try {
+            readPlanText(readingPlanPath)
+        } catch (e: Exception) {
+            logW("阅读计划主文件读取失败，回退 .bak：${e.message}", e)
+            null
+        }
+        val main = decodeReadingPlan(primary)
+        if (main != null) return ReadingPlanSnapshot(main, ReadingPlanSource.MAIN)
+        val backup = try {
+            readPlanText("$readingPlanPath.bak")
+        } catch (_: Exception) {
+            null
+        }
+        val recovered = decodeReadingPlan(backup)
+        if (recovered != null && primary != null) {
+            logW("阅读计划主文件损坏，已回退 .bak", null)
+        }
+        return ReadingPlanSnapshot(
+            record = recovered,
+            source = if (recovered != null) ReadingPlanSource.BACKUP else ReadingPlanSource.MISSING,
+        )
+    }
+
+    /** 日志在 JVM 单测里没有 Android Runtime：失败不能反过来把业务异常吞成崩溃。 */
+    private fun logW(message: String, error: Throwable?) {
+        runCatching { android.util.Log.w("Bookself", message, error) }
+    }
+
+    private suspend fun readPlanText(path: String): String? {
         val data = try {
-            smb.readFile(settings, password, readingPlanPath)
+            smb.readFile(settings, password, path)
         } catch (e: Exception) {
             if (isNotFound(e)) return null
             throw e
         }
-        if (data.isEmpty()) return null
-        return runCatching {
-            json.decodeFromString<ReadingPlanRecord>(data.decodeToString())
-        }.onFailure {
-            android.util.Log.w("Bookself", "阅读计划侧车损坏，按缺省处理：${it.message}", it)
-        }.getOrNull()
+        return if (data.isEmpty()) null else data.decodeToString()
     }
 
     /**
-     * 写阅读计划：写前再读一次服务器副本并合并（SMB 没有 CAS，尽量缩小与另一台设备的
-     * 覆盖窗口）。时间戳是 ISO-8601 无小数秒字符串。
+     * 写阅读计划：写前重读服务器副本并合并（SMB 没有 CAS，尽量缩小与另一台设备的
+     * 覆盖窗口；读取失败时 [loadReadingPlan] 会回退 `.bak`），写入走临时文件 + rename，
+     * 避免另一台设备/另一 Android 客户端读到半份 JSON。
+     *
+     * P1-2 与 iOS `performReadingPlanWrite` 同口径：
+     * - **每次写前**都刷新 `.bak`，且备份必须是一份可解码的完整计划；
+     * - 写完**回读主文件**重算 merge 确认；读到 `.bak` 或内容不一致就重读重合并，
+     *   最多 [READING_PLAN_WRITE_ATTEMPTS] 次，仍不收敛则抛错让调用方保留本机 pending。
      */
     suspend fun saveReadingPlan(plan: ReadingPlanRecord) {
-        var output = plan.copy(
+        var intended = plan.copy(
             version = maxOf(plan.version, 1),
             dailyGoalMinutes = ReadingPlanRecord.normalizedGoal(plan.dailyGoalMinutes),
             days = ReadingPlanRecord.sanitizedDays(plan.days),
         )
         ensureContainer()
-        val latest = runCatching { loadReadingPlan() }.getOrNull()
-        if (latest != null) output = ReadingPlanRecord.merged(output, latest)
-        output = output.copy(updatedAt = iso8601Now(), deviceName = deviceName())
-        smb.writeFile(
-            settings, password, readingPlanPath,
-            json.encodeToString(ReadingPlanRecord.serializer(), output).toByteArray(),
-        )
+        repeat(READING_PLAN_WRITE_ATTEMPTS) { attempt ->
+            val snapshot = loadReadingPlanSnapshot()
+            val latest = snapshot.record
+            val merged = if (latest == null) intended else ReadingPlanRecord.merged(intended, latest)
+            val output = merged.copy(
+                version = maxOf(intended.version, latest?.version ?: 1),
+                updatedAt = iso8601Now(),
+                deviceName = deviceName(),
+            )
+            // `.bak` 必须是可解码的一份：优先用服务器上现有的有效计划；主文件损坏时
+            // loadReadingPlanSnapshot 已回退 `.bak`；都没有就用本次输出。绝不能把
+            // 写坏的半份主文件复制成 `.bak`。
+            val backup = snapshot.record ?: output
+            smb.writeFileAtomically(
+                settings, password, readingPlanPath,
+                json.encodeToString(ReadingPlanRecord.serializer(), output).toByteArray(),
+                json.encodeToString(ReadingPlanRecord.serializer(), backup).toByteArray(),
+            )
+            // 等服务器释放临时文件 / 删除句柄（Samba 上立刻读偶尔会读到写前内容）。
+            kotlinx.coroutines.delay(100)
+            val readBack = loadReadingPlanSnapshot()
+            val confirmed = readBack.record
+            if (readBack.source == ReadingPlanSource.MAIN && confirmed != null &&
+                ReadingPlanRecord.sameContent(output, confirmed)
+            ) {
+                return
+            }
+            // 另一台设备同时在写：保留本次（含对方刚写进来的）内容再重试。
+            intended = output
+        }
+        throw IOException("阅读计划回读未确认（已重试 $READING_PLAN_WRITE_ATTEMPTS 次），保留本机待重试")
     }
 
     private fun isNotFound(e: Exception): Boolean {
@@ -508,6 +576,33 @@ class SidecarStore(
         }
         return false
     }
+}
+
+/**
+ * 阅读计划读取来源：写回确认只接受 [MAIN]；[BACKUP] 表示主文件仍损坏/缺失。
+ */
+internal enum class ReadingPlanSource { MAIN, BACKUP, MISSING }
+
+internal data class ReadingPlanSnapshot(
+    val record: ReadingPlanRecord?,
+    val source: ReadingPlanSource,
+)
+
+/**
+ * 阅读计划 JSON 解码（纯函数，便于单测）：
+ * `null` / 空文本 / 坏 JSON（含写入途中的半份文件）→ null，由调用方决定回退 `.bak`
+ * 还是按本机 plan 重建。
+ */
+internal fun decodeReadingPlan(text: String?): ReadingPlanRecord? {
+    if (text.isNullOrBlank()) return null
+    return runCatching { readingPlanJson.decodeFromString<ReadingPlanRecord>(text) }.getOrNull()
+}
+
+private val readingPlanJson = Json {
+    ignoreUnknownKeys = true
+    encodeDefaults = true
+    explicitNulls = false
+    prettyPrint = true
 }
 
 /**
@@ -566,13 +661,22 @@ interface SidecarRemote {
     suspend fun saveRecord(input: BookRecord)
 }
 
-/** 本机同步元数据端口：上次成功同步的基线 + 待重试记录。实现见 LocalRecordStore.kt。 */
+/**
+ * 本机同步元数据端口：上次成功同步的基线 + 待重试记录。实现见 LocalRecordStore.kt。
+ *
+ * P1-2：写入必须返回是否真的落盘（旧实现吞异常，调用方只回读「非空」确认，
+ * 旧文件会让写失败伪装成成功），调用方还应做内容回读比对。
+ */
 interface SyncMetaStore {
     fun readBaseline(bookKey: String): BookRecord?
-    fun writeBaseline(bookKey: String, record: BookRecord)
+
+    /** @return true 仅当原子写成功；失败不能让调用方当成已确认。 */
+    fun writeBaseline(bookKey: String, record: BookRecord): Boolean
     fun clearBaseline(bookKey: String)
     fun readPending(bookKey: String): PendingEdit?
-    fun writePending(bookKey: String, edit: PendingEdit)
+
+    /** @return true 仅当原子写成功；失败不能让调用方当成已暂存。 */
+    fun writePending(bookKey: String, edit: PendingEdit): Boolean
     fun clearPending(bookKey: String)
 }
 
@@ -624,7 +728,19 @@ sealed interface SyncOutcome {
  */
 object BookRecordSyncPlanner {
 
-    fun plan(local: BookRecord, remote: BookRecord?, base: BookRecord?): SyncPlan {
+    /**
+     * @param localTrusted 本机镜像是否在基线之后写过（协调器按 mirror/baseline 文件的
+     * 本地 mtime 判定，不受跨设备时钟偏差影响）。true 时 `updatedAt` 相等或偏慢都可能
+     * 是真实的本机改动，必须保留（同秒双端编辑落为冲突而不是静默 Pull）；只有 false
+     * （镜像文件确实早于基线文件，说明它不是上次同步之后写的）才按旧镜像收敛到基线，
+     * 不把旧进度以当前时间推回服务器（P0-1）。
+     */
+    fun plan(
+        local: BookRecord,
+        remote: BookRecord?,
+        base: BookRecord?,
+        localTrusted: Boolean = true,
+    ): SyncPlan {
         if (remote == null) return SyncPlan.Push(local)
 
         if (base == null) {
@@ -633,25 +749,37 @@ object BookRecordSyncPlanner {
             return if (sameBody(chosen, remote)) SyncPlan.Pull(remote) else SyncPlan.Push(chosen)
         }
 
-        val localChanged = bodyDiffers(local, base)
+        // P0-1 防护：以协调器的本机 mtime 证据（localTrusted）为唯一优先判据。
+        // 只有镜像文件确实早于基线文件（localTrusted == false）时，才把镜像当作旧副本
+        // 收敛到基线（保留本机独有的集合）。localTrusted == true 时，即使 updatedAt
+        // 与基线同秒或本机时钟偏慢，也是基线之后真实写下的本机改动，必须保留：
+        // 同秒双端都改会走冲突，不得被秒级时间戳压成静默 Pull（P0-1 第二修）。
+        val staleMirror = !localTrusted
+        val effectiveLocal = if (staleMirror) {
+            if (collectionsEqual(local, base)) base else mergeRecords(local, base)
+        } else {
+            local
+        }
+
+        val localChanged = bodyDiffers(effectiveLocal, base)
         val remoteChanged = bodyDiffers(remote, base)
         if (!localChanged && !remoteChanged) return SyncPlan.UpToDate(base)
-        if (localChanged && !remoteChanged) return SyncPlan.Push(mergeRecords(remote, local))
+        if (localChanged && !remoteChanged) return SyncPlan.Push(mergeRecords(remote, effectiveLocal))
         if (!localChanged && remoteChanged) return SyncPlan.Pull(remote)
 
         // 两端都改：集合并集；标量再按「是否都改且值不同」判断冲突。
-        val union = mergeRecords(local, remote)
-        val localSide = withScalars(union, local)
+        val union = mergeRecords(effectiveLocal, remote)
+        val localSide = withScalars(union, effectiveLocal)
         val remoteSide = withScalars(union, remote)
-        val localScalarChanged = scalarDiffers(local, base)
+        val localScalarChanged = scalarDiffers(effectiveLocal, base)
         val remoteScalarChanged = scalarDiffers(remote, base)
         return when {
-            localScalarChanged && remoteScalarChanged && scalarDiffers(local, remote) ->
+            localScalarChanged && remoteScalarChanged && scalarDiffers(effectiveLocal, remote) ->
                 SyncPlan.Conflict(localSide, remoteSide)
             localScalarChanged -> SyncPlan.Push(localSide)
             remoteScalarChanged -> SyncPlan.Push(remoteSide)
             // 只改了集合、或两端标量恰好一致：按时间取较新一方，集合已并集。
-            else -> SyncPlan.Push(if (isBodyNewer(local, remote)) localSide else remoteSide)
+            else -> SyncPlan.Push(if (isBodyNewer(effectiveLocal, remote)) localSide else remoteSide)
         }
     }
 
@@ -734,8 +862,8 @@ class BookRecordSyncer(
     }
 
     /** 手动同步 / 后台同步统一入口。`local` 是这台设备当前的记录。 */
-    suspend fun sync(bookKey: String, local: BookRecord): SyncOutcome =
-        runSync(bookKey, local, resolveChoice = null)
+    suspend fun sync(bookKey: String, local: BookRecord, localTrusted: Boolean = true): SyncOutcome =
+        runSync(bookKey, local, resolveChoice = null, localTrusted = localTrusted)
 
     /** 用户在冲突弹窗里选了某份进度后调用。集合仍取两份并集，不丢笔记书签。 */
     suspend fun resolveConflict(bookKey: String, local: BookRecord, choice: ConflictChoice): SyncOutcome =
@@ -754,6 +882,7 @@ class BookRecordSyncer(
         bookKey: String,
         localInput: BookRecord,
         resolveChoice: ConflictChoice?,
+        localTrusted: Boolean = true,
     ): SyncOutcome {
         remember(bookKey, BookSyncState.IN_PROGRESS)
         val local = mergePendingIntoLocal(bookKey, localInput)
@@ -781,7 +910,7 @@ class BookRecordSyncer(
                 SyncPlan.Push(chosen)
             }
         } else {
-            BookRecordSyncPlanner.plan(local, remoteNow, meta.readBaseline(bookKey))
+            BookRecordSyncPlanner.plan(local, remoteNow, meta.readBaseline(bookKey), localTrusted)
         }
 
         return execute(bookKey, plan, remoteNow)

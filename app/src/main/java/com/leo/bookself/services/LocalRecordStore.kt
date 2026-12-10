@@ -182,9 +182,8 @@ class FileSyncMetaStore(private val root: java.io.File) : SyncMetaStore {
     override fun readBaseline(bookKey: String): BookRecord? =
         readJson(fileFor(baseDir, bookKey))
 
-    override fun writeBaseline(bookKey: String, record: BookRecord) {
+    override fun writeBaseline(bookKey: String, record: BookRecord): Boolean =
         writeJson(fileFor(baseDir, bookKey), json.encodeToString(record))
-    }
 
     override fun clearBaseline(bookKey: String) {
         runCatching { fileFor(baseDir, bookKey).delete() }
@@ -193,13 +192,18 @@ class FileSyncMetaStore(private val root: java.io.File) : SyncMetaStore {
     override fun readPending(bookKey: String): PendingEdit? =
         readJson(fileFor(pendingDir, bookKey))
 
-    override fun writePending(bookKey: String, edit: PendingEdit) {
+    override fun writePending(bookKey: String, edit: PendingEdit): Boolean =
         writeJson(fileFor(pendingDir, bookKey), json.encodeToString(edit))
-    }
 
     override fun clearPending(bookKey: String) {
         runCatching { fileFor(pendingDir, bookKey).delete() }
     }
+
+    /** 当前命名空间下所有待重试 bookKey（文件名为安全化后的 key，正常是纯 hex）。 */
+    fun pendingBookKeys(): List<String> =
+        pendingDir.listFiles { file -> file.isFile && file.name.endsWith(".json") }
+            ?.map { it.name.removeSuffix(".json") }
+            .orEmpty()
 
     private inline fun <reified T> readJson(file: java.io.File): T? {
         if (!file.isFile) return null
@@ -209,11 +213,22 @@ class FileSyncMetaStore(private val root: java.io.File) : SyncMetaStore {
         }.getOrNull()
     }
 
-    private fun writeJson(file: java.io.File, text: String) {
+    /**
+     * 原子写一份 JSON；返回是否真的落盘。
+     *
+     * P1-2：旧实现把异常吞掉只打日志，`writeBaseline`/`writePending` 的调用方无法
+     * 知道失败；回读「非空」时旧文件会让失败伪装成成功。现在失败必须返回 false，
+     * 由调用方上报未确认并保留 pending。
+     */
+    private fun writeJson(file: java.io.File, text: String): Boolean {
         // 同 saveRecord：唯一临时名 + 原子替换，避免固定 `.tmp` 互相截断。
-        runCatching { AtomicJsonFile.write(file, text) }.onFailure { e ->
-            android.util.Log.e("Bookself", "同步元数据写入失败：${e.message}", e)
-        }
+        return runCatching { AtomicJsonFile.write(file, text) }
+            .onFailure { e ->
+                // android.util.Log 在纯 JVM 单测里会抛「not mocked」：日志自身绝不能把
+                // 「写失败」变成另一种异常（返回 false 才是调用方要的信号）。
+                runCatching { android.util.Log.e("Bookself", "同步元数据写入失败：${e.message}", e) }
+            }
+            .isSuccess
     }
 
     companion object {

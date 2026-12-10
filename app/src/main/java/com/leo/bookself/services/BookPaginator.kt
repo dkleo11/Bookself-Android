@@ -359,8 +359,11 @@ object BookPaginator {
     /**
      * 分页算法版本：改动页划分 / 链接换算 / 图片排页 / 正文解析口径时手工 +1，
      * 旧落盘结果整体失效（否则升级后会用上一版算法算出的页）。
+     *
+     * v2：行内图高度改为 ≤ 58% 页高，并修正行距倍数把图片行高乘成 2 倍的问题。
+     * v3：纯插图页（该页只有图 / 图注）的行内图放宽到 85%，与正文同页仍是 58%。
      */
-    internal const val PAGINATION_ALGORITHM_VERSION: Int = 1
+    internal const val PAGINATION_ALGORITHM_VERSION: Int = 3
 
     /** 字体度量指纹的探针（中文 + 西文 + 标点，覆盖不同字形的字宽与行高差异）。 */
     private val FONT_IDENTITY_PROBES = listOf("国国国国", "WWWW", "iiii", "MMM", "abc 123", "。（，）")
@@ -626,56 +629,24 @@ object BookPaginator {
         val chapterSpecs = ArrayList<List<PageSpec>>(chapters.size)
         // 占位符插图（正文里已有 1 个 U+FFFC 的条目型插图）原地渲染：尺寸由这里算好，
         // 测量与渲染共用同一份；没有占位符的图（data URI）仍走插图页。
-        val chapterInline = chapters.map { chapter ->
-            if (isCancelled()) throw PaginationCancelled()
-            inlinePlaceholderImages(chapter, imageSource, safeWidth, maxImageHeight, style)
-        }
+        val chapterInline = ArrayList<Map<Int, InlineImage>>(chapters.size)
         // 有任何一章退到「保守估算切页」就算降级：降级结果不写缓存。
         var degraded = false
         for ((chapterIndex, chapter) in chapters.withIndex()) {
             // 章节边界检查取消：被字号滑杆打断的旧排版在这里立刻退出，不把半本书排完。
             if (isCancelled()) throw PaginationCancelled()
-            val inline = chapterInline[chapterIndex]
-            // 真实分页；TextKit 给不出可用行范围（或抛异常）时对这一章改用保守估算切页。
-            // 页面内已经不允许滚动，整章一页必然丢字，估算切页至少保证每页装得下。
-            val measured = if (chapter.text.isEmpty()) {
-                emptyList()
-            } else {
-                // 取消信号必须穿透出去：runCatching 会把 CancellationException 当成
-                // 测量失败吞掉，旧排版就会「降级估算」继续跑完整本书。
-                try {
-                    pageRanges(
-                        chapter.text,
-                        style,
-                        safeWidth,
-                        paginateHeight,
-                        inline.mapValues { it.value.widthPx to it.value.attachmentHeightPx }
-                            .filterValues { it.first > 0 && it.second > 0 },
-                        isCancelled = isCancelled,
-                    )
-                } catch (e: PaginationCancelled) {
-                    throw e
-                } catch (e: Exception) {
-                    emptyList()
-                }
-            }
-            val ranges = when {
-                // 纯图版章：没有正文页，只有插图页。
-                chapter.text.isEmpty() && chapter.images.isNotEmpty() -> emptyList()
-                measured.isNotEmpty() -> measured
-                chapter.text.isNotEmpty() -> {
-                    degraded = true
-                    estimateRanges(
-                        text = chapter.text,
-                        widthPx = safeWidth,
-                        // 与 lastFittingLine 的 2 行余量同口径：估算也按扣掉 2 行后的高度算行容量。
-                        heightPx = (safeHeight - lineHeight * 2).toInt().coerceAtLeast(1),
-                        lineHeightPx = lineHeight,
-                        style = style,
-                    )
-                }
-                else -> emptyList()
-            }
+            val text = layoutChapterText(
+                chapter = chapter,
+                imageSource = imageSource,
+                width = safeWidth,
+                height = paginateHeight,
+                style = style,
+                isCancelled = isCancelled,
+            )
+            val inline = text.inline
+            val ranges = text.ranges
+            if (text.degraded) degraded = true
+            chapterInline.add(inline)
             chapterRanges.add(ranges)
             // 兜底：插图读不出来（文件缺失 / 非 EPUB）时也要留一页，否则这一章会从目录里消失。
             chapterSpecs.add(
@@ -690,6 +661,116 @@ object BookPaginator {
             )
         }
         return assemblePages(chapters, chapterSpecs, chapterInline, lineHeight, degraded, isCancelled)
+    }
+
+    /** 一章的正文页划分 + 行内图尺寸（现算路径的唯一入口）。 */
+    private data class ChapterTextLayout(
+        val ranges: List<Pair<Int, Int>>,
+        val inline: Map<Int, InlineImage>,
+        val degraded: Boolean,
+    )
+
+    /**
+     * 一章的正文页划分。行内图分两次定尺寸：
+     *  ① 先全部按「与正文同页 58%」排一遍，拿到**真实页范围**；
+     *  ② 从页范围反推真正独占一页的插图（[fullPageImageOffsets]），只把这些放宽到 85%
+     *     再排一遍；
+     *  ③ 复核：放大后若又有正文挤进同一页（这页不再是纯图页），立刻回落到 58% 再排。
+     *
+     * 「与正文同页 ≤ 58%」因此是最终状态的硬不变量：第五章那种「章首肖像 + 正文同页」
+     * 的图永远不会被放大，纯插图页也不会被压成 58%。轮数上限 [FULL_PAGE_IMAGE_LAYOUT_PASSES]，
+     * 收敛不了就停在最后一次结果上（此时上面的复核只收不放，只会更保守）。
+     *
+     * 只有带占位符插图的章节才会多排一轮；纯文字章仍是一次 StaticLayout 到底。
+     */
+    private fun layoutChapterText(
+        chapter: ParsedChapter,
+        imageSource: BookImageSource?,
+        width: Int,
+        height: Int,
+        style: PageTextStyle,
+        isCancelled: () -> Boolean,
+    ): ChapterTextLayout {
+        var fullPage: Set<Int> = emptySet()
+        var inline = inlinePlaceholderImages(chapter, imageSource, width, height, style, fullPage)
+        // 纯图版章：没有正文页，只有插图页（走 planImagePages 的 85% 预算）。
+        if (chapter.text.isEmpty()) return ChapterTextLayout(emptyList(), inline, degraded = false)
+        // 取消信号必须穿透出去：runCatching 会把 CancellationException 当成测量失败吞掉。
+        var ranges = measureChapterRanges(chapter, inline, width, height, style, isCancelled)
+            ?: return ChapterTextLayout(estimateFallbackRanges(chapter, width, height, style), inline, true)
+        if (inline.isNotEmpty()) {
+            var passes = 0
+            while (passes < FULL_PAGE_IMAGE_LAYOUT_PASSES) {
+                val next = fullPageImageOffsets(chapter.text, ranges, inline.keys)
+                if (next == fullPage) break
+                fullPage = next
+                inline = inlinePlaceholderImages(chapter, imageSource, width, height, style, fullPage)
+                ranges = measureChapterRanges(chapter, inline, width, height, style, isCancelled)
+                    ?: return ChapterTextLayout(
+                        estimateFallbackRanges(chapter, width, height, style), inline, true,
+                    )
+                passes += 1
+            }
+            // 复核：85% 的图必须真的在纯图页上。重排后页边界可能整体平移，只收不放。
+            val confirmed = fullPageImageOffsets(chapter.text, ranges, inline.keys)
+            if (confirmed != fullPage) {
+                fullPage = fullPage.intersect(confirmed)
+                inline = inlinePlaceholderImages(chapter, imageSource, width, height, style, fullPage)
+                ranges = measureChapterRanges(chapter, inline, width, height, style, isCancelled)
+                    ?: return ChapterTextLayout(
+                        estimateFallbackRanges(chapter, width, height, style), inline, true,
+                    )
+            }
+        }
+        return ChapterTextLayout(ranges, inline, degraded = false)
+    }
+
+    /** 真实页范围；整章连一行都量不出来（异常）时返回 null，交给保守估算。 */
+    private fun measureChapterRanges(
+        chapter: ParsedChapter,
+        inline: Map<Int, InlineImage>,
+        width: Int,
+        height: Int,
+        style: PageTextStyle,
+        isCancelled: () -> Boolean,
+    ): List<Pair<Int, Int>>? {
+        if (chapter.text.isEmpty()) return emptyList()
+        return try {
+            pageRanges(
+                chapter.text,
+                style,
+                width,
+                height,
+                inline.mapValues { it.value.widthPx to it.value.attachmentHeightPx }
+                    .filterValues { it.first > 0 && it.second > 0 },
+                isCancelled = isCancelled,
+            ).takeIf { it.isNotEmpty() }
+        } catch (e: PaginationCancelled) {
+            throw e
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /**
+     * 保守估算切页（真实测量失败时的降级路径）：页面内已经不允许滚动，整章一页必然丢字，
+     * 估算切页至少保证每页装得下。
+     */
+    private fun estimateFallbackRanges(
+        chapter: ParsedChapter,
+        width: Int,
+        height: Int,
+        style: PageTextStyle,
+    ): List<Pair<Int, Int>> {
+        val lineHeight = style.lineHeightPx(width)
+        return estimateRanges(
+            text = chapter.text,
+            widthPx = width,
+            // 与 lastFittingLine 的 2 行余量同口径：估算也按扣掉 2 行后的高度算行容量。
+            heightPx = (height - lineHeight * 2).toInt().coerceAtLeast(1),
+            lineHeightPx = lineHeight,
+            style = style,
+        )
     }
 
     /**
@@ -1112,6 +1193,12 @@ object BookPaginator {
      *
      * 图注并进同一个 attachment：测量用的 ImageSpan 高度 = 位图高度 + 图注高度，
      * 所以图片和图注永远落在同一页、同一行，跨页拆分从结构上不可能发生。
+     *
+     * [maxHeight] 是**正文版心高度**（不是插图页 85% 预算）：行内图必须给同页正文
+     * 留位置，高度上限见 [inlineImageHeightBudget]。
+     *
+     * [fullPageOffsets]：分页反推出的「这一页只有图 / 图注」的插图偏移（见
+     * [fullPageImageOffsets]）。只有这些图会拿到 85% 的整页预算，其余仍是 58%。
      */
     private fun inlinePlaceholderImages(
         chapter: ParsedChapter,
@@ -1119,6 +1206,7 @@ object BookPaginator {
         maxWidth: Int,
         maxHeight: Int,
         style: PageTextStyle,
+        fullPageOffsets: Set<Int> = emptySet(),
     ): Map<Int, InlineImage> {
         if (chapter.images.isEmpty()) return emptyMap()
         val result = HashMap<Int, InlineImage>()
@@ -1128,17 +1216,29 @@ object BookPaginator {
             val caption = image.caption?.trim()?.takeIf { it.isNotEmpty() }
             // 图注占位高度与渲染层共用同一份 captionLayout 规则（含间距、45% 页高上限）。
             val captionHeight = caption?.let { style.captionBlockHeight(it, maxWidth, maxHeight) } ?: 0
-            val imageBudget = (maxHeight - captionHeight).coerceAtLeast(1)
             val size = imageSource?.intrinsicSize(image.entry, image.inline)
-            val imageBox = size?.let { fitImageBox(it.first, it.second, maxWidth, imageBudget) } ?: (0 to 0)
+            // 行内图尺寸：与正文同页时高度 ≤ 58% 页高（图 + 图注 ≤ 70%）；分页确认
+            // 这一页只剩这张图时放宽到 85%。宽度按原图自然尺寸等比、绝不超过原图宽；
+            // 小图不放大，大图按高度封顶缩窄。分页测量与渲染共用这一份。
+            val box = size?.let {
+                fitInlineImageBox(
+                    intrinsicWidth = it.first,
+                    intrinsicHeight = it.second,
+                    maxWidthPx = maxWidth,
+                    contentHeightPx = maxHeight,
+                    captionHeightPx = captionHeight,
+                    allowFullPage = image.offset in fullPageOffsets,
+                )
+            }
             result[image.offset] = InlineImage(
                 image = image,
                 // 有图注时附件宽度取整栏（iOS `combinedSize = max(imageWidth, captionWidth)`），
                 // 图注居中；短图与图注共享同一个 glyph，绝不会被拆到两页。
-                widthPx = if (caption != null) maxOf(imageBox.first, maxWidth) else imageBox.first,
-                imageWidthPx = imageBox.first,
-                imageHeightPx = imageBox.second,
-                attachmentHeightPx = imageBox.second + captionHeight,
+                widthPx = box?.widthPx ?: if (caption != null) maxWidth else 0,
+                imageWidthPx = box?.imageWidthPx ?: 0,
+                imageHeightPx = box?.imageHeightPx ?: 0,
+                // 位图 + 图注无法测量时仍保留图注占位（旧行为：图 0 高、图注照画）。
+                attachmentHeightPx = box?.attachmentHeightPx ?: captionHeight,
                 caption = caption,
             )
         }
@@ -1214,7 +1314,10 @@ object BookPaginator {
                     val local = offset - consumed
                     if (local in chunk.indices && chunk[local] == '\uFFFC') local else null
                 }
-                layout = style.buildLayout(spannedChunk(chunk, consumed, imageBoxes), width)
+                layout = style.buildLayout(
+                    spannedChunk(chunk, consumed, imageBoxes, style.effectiveLineSpacingMultiplier),
+                    width,
+                )
                 lastLine = lastFittingLine(layout, height, spanLocals)
                 val fitsWholeWindow = lastLine == layout.lineCount - 1
                 if (fitsWholeWindow && consumed + window < text.length) {
@@ -1238,11 +1341,15 @@ object BookPaginator {
     /**
      * 给这一段文本里的图片占位符挂上同尺寸的 ImageSpan（用零成本 ColorDrawable，
      * 测量阶段不解码位图）。渲染层用的是同一份尺寸（PageImage.widthPx/heightPx）。
+     *
+     * [lineSpacingMultiplier] 必须传正文实际行距：静态布局会把图片行也乘上这个倍数，
+     * span 内部按 [imageLineAscentPx] 预先折算，图片真实行高才等于分页算的盒子高度。
      */
     private fun spannedChunk(
         chunk: String,
         base: Int,
         imageBoxes: Map<Int, Pair<Int, Int>>,
+        lineSpacingMultiplier: Float = 1f,
     ): CharSequence {
         if (imageBoxes.isEmpty()) return chunk
         val spannable = android.text.SpannableString(chunk)
@@ -1250,7 +1357,11 @@ object BookPaginator {
             val local = offset - base
             if (local !in chunk.indices || chunk[local] != '\uFFFC') continue
             spannable.setSpan(
-                MeasuredImageSpan(box.first.coerceAtLeast(1), box.second.coerceAtLeast(1)),
+                MeasuredImageSpan(
+                    box.first.coerceAtLeast(1),
+                    box.second.coerceAtLeast(1),
+                    lineSpacingMultiplier,
+                ),
                 local,
                 local + 1,
                 android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
@@ -1269,24 +1380,48 @@ object BookPaginator {
             if (layout.getLineBottom(line) <= height) last = line else break
         }
         if (last < 0) return 0
-        // 按这一页里「最高的那一行」留 2 行余量：纯汉字探针测不出西文/emoji 的更高行高，
-        // 只按探针估会让页底最后一行整体落到可视区之外（关掉滚动后就是裁字）。
+        // 按这一页里「最高的那一行正文」留 2 行余量：纯汉字探针测不出西文/emoji 的更高
+        // 行高，只按探针估会让页底最后一行整体落到可视区之外（关掉滚动后就是裁字）。
         // 含插图占位符的行不参与：那些行的行高就是图片高度，拿它当文字行高会把
         // 余量算成「2 张图的高度」，页高直接变负数、整页只剩一行。
         var maxLineHeight = 1
+        var hasTextLine = false
         for (line in 0..last) {
             val lineStart = layout.getLineStart(line)
             val lineEnd = layout.getLineEnd(line)
             if (imageLocals.any { it >= lineStart && it < lineEnd }) continue
+            // 空白行（段落间的空行）也不是「正文」，同样不参与余量：否则纯图页会为了
+            // 保护一条并不存在的正文行，把自己预留的空白也算成行高。
+            if (!lineHasVisibleText(layout.text, lineStart, lineEnd)) continue
+            hasTextLine = true
             val h = layout.getLineBottom(line) - layout.getLineTop(line)
             if (h > maxLineHeight) maxLineHeight = h
         }
-        val limit = height - maxLineHeight * 2
+        // 这一页没有任何可见正文（纯插图页 / 只剩空白）时没有「最后一行」要保护：
+        // 余量取 0，整页高度都留给图。否则 85% 的整页图会被自己保留的 2 行空白顶出页外，
+        // 分页退化成「一个字符一页」。
+        val limit = if (hasTextLine) height - maxLineHeight * 2 else height
         var fitted = 0
         for (line in 0..last) {
             if (layout.getLineBottom(line) <= limit) fitted = line else break
         }
         return fitted
+    }
+
+    /** 这一行（[start, end)）里是否有可见正文（空白 / 占位符 / 零宽字符都不算）。 */
+    private fun lineHasVisibleText(text: CharSequence, start: Int, end: Int): Boolean {
+        val from = start.coerceIn(0, text.length)
+        val to = end.coerceIn(from, text.length)
+        for (index in from until to) {
+            val character = text[index]
+            when {
+                character == INLINE_IMAGE_PLACEHOLDER -> Unit
+                character == '\u200B' || character == '\uFEFF' || character == '\u00AD' -> Unit
+                Character.isWhitespace(character) || Character.isSpaceChar(character) -> Unit
+                else -> return true
+            }
+        }
+        return false
     }
 
     /**
@@ -1448,6 +1583,175 @@ internal fun estimatedLineCount(text: String, charactersPerLine: Int): Int {
 }
 
 /**
+ * 行内插图的高度上限（不含图注）：与正文同页时 = 版心高度的 58%；整页插图（该页
+ * 只有图 / 图注，[allowFullPage] = true）= 85%。
+ *
+ * 行内图（正文里的 U+FFFC）不是整页图版：它要和同页正文分享版心。以前按插图页的
+ * 85% 预算算，大图几乎占满整页，正文只能另起一页；再叠加行距倍数后，占位甚至达到
+ * 页高的 1.7 倍，图片就被迫单独成页。58% 给标题/正文留下足够行数（真机 2.0 行距下
+ * 仍能同页放下十余行）。
+ *
+ * 另一面：分页排完以后**确实独占一页**的插图（纯插图章、整页图版）没有正文要挤，
+ * 再压到 58% 就是白白把插图缩水。这种页允许回到插图页的 85% 预算。判据不在这里
+ * 猜，而是由分页结果反推（[fullPageImageOffsets]），所以「正文同页」永远是 58%。
+ * 纯函数，JVM 可单测。
+ */
+internal fun inlineImageHeightBudget(
+    contentHeightPx: Int,
+    captionHeightPx: Int = 0,
+    allowFullPage: Boolean = false,
+): Int {
+    val height = contentHeightPx.coerceAtLeast(1)
+    val imageFraction = if (allowFullPage) {
+        FULL_PAGE_INLINE_IMAGE_MAX_HEIGHT_FRACTION
+    } else {
+        INLINE_IMAGE_MAX_HEIGHT_FRACTION
+    }
+    val attachmentFraction = if (allowFullPage) {
+        FULL_PAGE_INLINE_IMAGE_ATTACHMENT_FRACTION
+    } else {
+        INLINE_IMAGE_ATTACHMENT_FRACTION
+    }
+    val imageCap = (height * imageFraction).toInt().coerceAtLeast(1)
+    // 图 + 图注合起来也最多 70%（整页图 85%）：图注再长也不能把附件撑成整页。
+    val attachmentCap = (height * attachmentFraction).toInt().coerceAtLeast(1)
+    val caption = captionHeightPx.coerceAtLeast(0)
+    return minOf(imageCap, (attachmentCap - caption).coerceAtLeast(1))
+}
+
+/** 正文里的行内插图占位符（与 iOS 同一口径：1 个可点字符）。 */
+internal const val INLINE_IMAGE_PLACEHOLDER: Char = '\uFFFC'
+
+/** 行内图最多占版心高度的比例（不含图注）。 */
+internal const val INLINE_IMAGE_MAX_HEIGHT_FRACTION = 0.58f
+
+/** 行内图 + 图注附件最多占版心高度的比例。 */
+internal const val INLINE_IMAGE_ATTACHMENT_FRACTION = 0.70f
+
+/**
+ * 整页插图（该页只有图 / 图注）的位图高度上限：版心高度的 85%，与插图页
+ * [imagePageHeightBudget] 同一口径。
+ */
+internal const val FULL_PAGE_INLINE_IMAGE_MAX_HEIGHT_FRACTION = 0.85f
+
+/**
+ * 整页插图 + 图注的附件上限：仍是 85%。图注再长只会让位图变小，不会让
+ * 「图 + 图注」超过一页，也不会留下正文行挤进来的空间（否则这页就不再是纯插图页）。
+ */
+internal const val FULL_PAGE_INLINE_IMAGE_ATTACHMENT_FRACTION = 0.85f
+
+/** 「整页图」重排的最多轮数：58% 排一次 → 放大 → 复核；收敛不了就停在这里。 */
+private const val FULL_PAGE_IMAGE_LAYOUT_PASSES = 3
+
+/** 行内图排版结果：附件宽/高 = 分页测量与渲染共用的尺寸。 */
+internal data class InlineImageBox(
+    /** 附件宽度（有图注时 = 整栏，图片在栏内居中）。 */
+    val widthPx: Int,
+    /** 位图自身绘制宽度（≤ 原图宽度，绝不放大）。 */
+    val imageWidthPx: Int,
+    /** 位图自身绘制高度（≤ 页高 58%）。 */
+    val imageHeightPx: Int,
+    /** 位图 + 图注的合成高度（同一个 ReplacementSpan 的行高）。 */
+    val attachmentHeightPx: Int,
+)
+
+/**
+ * 行内插图尺寸（纯函数）：宽度按原图自然尺寸等比且不超过版心宽/原图宽，高度同时受
+ * [inlineImageHeightBudget] 与「图 + 图注 ≤ 70%（整页图 ≤ 85%）页高」约束。
+ * 分页测量与渲染共用。
+ *
+ * [allowFullPage]：这张图所在页是不是「只有图 / 图注」的整页插图。为 true 时高度上限
+ * 放宽到 85%（[FULL_PAGE_INLINE_IMAGE_MAX_HEIGHT_FRACTION]）；与正文同页时始终 58%。
+ *
+ * 图注高度已经包含间距；返回的 attachmentHeightPx 就是图片 + 图注同一个 glyph 的
+ * 高度，因此图注与图片在结构上不可能被拆到两页。
+ */
+internal fun fitInlineImageBox(
+    intrinsicWidth: Int,
+    intrinsicHeight: Int,
+    maxWidthPx: Int,
+    contentHeightPx: Int,
+    captionHeightPx: Int = 0,
+    allowFullPage: Boolean = false,
+): InlineImageBox? {
+    if (intrinsicWidth <= 0 || intrinsicHeight <= 0) return null
+    if (maxWidthPx <= 0 || contentHeightPx <= 0) return null
+    val imageBudget = inlineImageHeightBudget(contentHeightPx, captionHeightPx, allowFullPage)
+    val box = fitImageBox(intrinsicWidth, intrinsicHeight, maxWidthPx, imageBudget) ?: return null
+    val caption = captionHeightPx.coerceAtLeast(0)
+    return InlineImageBox(
+        widthPx = if (caption > 0) maxOf(box.first, maxWidthPx) else box.first,
+        imageWidthPx = box.first,
+        imageHeightPx = box.second,
+        attachmentHeightPx = box.second + caption,
+    )
+}
+
+/**
+ * 这一段页文本是不是「只有图 / 图注」：除了空白、图片占位符（U+FFFC）与零宽字符外
+ * 没有任何正文。图注不进正文（它并进图片 attachment），所以带图注的插图页仍然算纯图页。
+ *
+ * 纯函数，JVM 可单测；分页用它判断该页的插图能不能走 85% 的整页预算。
+ */
+internal fun pageShowsOnlyImages(pageText: CharSequence): Boolean {
+    for (character in pageText) {
+        when {
+            character == INLINE_IMAGE_PLACEHOLDER -> Unit
+            // 零宽 / 软连字符 / BOM：都不是可见正文。
+            character == '\u200B' || character == '\uFEFF' || character == '\u00AD' -> Unit
+            Character.isWhitespace(character) || Character.isSpaceChar(character) -> Unit
+            else -> return false
+        }
+    }
+    return true
+}
+
+/**
+ * 从分页结果反推「整页插图」的偏移集合：某页正文里只剩一个 U+FFFC（没有其它可见文字）
+ * 时，这一页就是纯图页，那张图允许 85% 页高。
+ *
+ * 为什么按页反推、而不是按图片尺寸猜：图片是不是「整页图」由排版结果决定，不由图本身
+ * 决定。同一张 784×1300 的图，夹在正文段落之间时和正文同页（必须 58%），单独成章时
+ * 独占一页（可以 85%）。两页以上的图（一页里挂多张占位符）不放大：一页只能有一个
+ * 85% 的主角。纯函数，JVM 可单测。
+ */
+internal fun fullPageImageOffsets(
+    text: String,
+    ranges: List<Pair<Int, Int>>,
+    imageOffsets: Collection<Int>,
+): Set<Int> {
+    if (ranges.isEmpty() || imageOffsets.isEmpty()) return emptySet()
+    val offsets = imageOffsets.toSet()
+    val result = HashSet<Int>()
+    for (range in ranges) {
+        val inPage = offsets.filter { it >= range.first && it < range.second }
+        if (inPage.size != 1) continue
+        val slice = text.subSequence(
+            range.first.coerceIn(0, text.length),
+            range.second.coerceIn(range.first.coerceIn(0, text.length), text.length),
+        )
+        if (pageShowsOnlyImages(slice)) result.add(inPage.single())
+    }
+    return result
+}
+
+/**
+ * ReplacementSpan 应该设置的 ascent（正整数），让 StaticLayout 乘完
+ * [lineSpacingMultiplier] 后的行高恰好等于 [boxHeightPx]。
+ *
+ * 根因：`StaticLayout` 会对**每一行**（包括只有图片占位符的行）再乘一次行距倍数。
+ * 用户把行距调到 2.0 时，761px 的图会被量成 1522px 的行高，分页以为它放不下而另起
+ * 一页；页面上就出现「图在页顶、下方整片空白」。分页测量与渲染的 span 都调用本函数，
+ * 两边行高一致。纯函数，JVM 可单测。
+ */
+internal fun imageLineAscentPx(boxHeightPx: Int, lineSpacingMultiplier: Float): Int {
+    val height = boxHeightPx.coerceAtLeast(1)
+    val multiplier = lineSpacingMultiplier.takeIf { it.isFinite() && it > 0f } ?: 1f
+    // 向上取整：宁可多 1px，也不让图片底部压到下一行。
+    return kotlin.math.ceil(height / multiplier).toInt().coerceAtLeast(1)
+}
+
+/**
  * 插图页的高度预算：版心高度的 85%，底部留一行呼吸位。
  *
  * 分页与渲染必须共用这一个函数 —— 以前 `paginate` 用它算好 PageImage 高度，渲染层
@@ -1559,11 +1863,17 @@ internal fun imageInsertIndex(ranges: List<Pair<Int, Int>>, offset: Int): Int {
  * 不能用 `ImageSpan + ColorDrawable`：`ColorDrawable.getIntrinsicWidth()` 是 **-1**，
  * `ImageSpan.getSize()` 取的就是 drawable 的 intrinsic 宽度，负宽会让 TextLine 的测量
  * 直接崩掉——表现就是每页只剩一行。渲染层同理，位图的 intrinsic 宽度也不是 box 宽。
+ *
+ * [lineSpacingMultiplier]：StaticLayout 会把行高再乘一次行距倍数；这里按
+ * [imageLineAscentPx] 先折算 ascent，使「图片行」的最终行高 = box 高，而不是 box × 行距。
  */
 internal class MeasuredImageSpan(
     private val widthPx: Int,
     private val heightPx: Int,
+    lineSpacingMultiplier: Float = 1f,
 ) : android.text.style.ReplacementSpan() {
+
+    private val ascentPx = imageLineAscentPx(heightPx, lineSpacingMultiplier)
 
     override fun getSize(
         paint: android.graphics.Paint,
@@ -1573,8 +1883,8 @@ internal class MeasuredImageSpan(
         fm: android.graphics.Paint.FontMetricsInt?,
     ): Int {
         fm?.apply {
-            ascent = -heightPx
-            top = -heightPx
+            ascent = -ascentPx
+            top = -ascentPx
             descent = 0
             bottom = 0
         }

@@ -164,6 +164,25 @@ class LibraryRepository(val context: Context) {
     private val _state = MutableStateFlow(LibraryUiState())
     val state: StateFlow<LibraryUiState> = _state.asStateFlow()
 
+    /**
+     * 设置页同步区状态：是否在跑「立即同步」、上次完成时间与结果摘要。
+     * 时间与摘要同时持久化在 SharedPreferences，重启 App 后仍显示。
+     */
+    private val _syncStatus = MutableStateFlow(
+        SyncStatus(
+            lastSyncAt = prefs.getLong(KEY_LAST_SYNC_AT, 0L).takeIf { it > 0L },
+            lastSummary = prefs.getString(KEY_LAST_SYNC_SUMMARY, "").orEmpty(),
+        ),
+    )
+    val syncStatus: StateFlow<SyncStatus> = _syncStatus.asStateFlow()
+
+    /** 全量同步与前台被动同步共用一把闸门，避免两条 home.json「读→合并→写」交错。 */
+    private val syncRunMutex = Mutex()
+    private val passiveRunning = java.util.concurrent.atomic.AtomicBoolean(false)
+    private var passiveLoop: Job? = null
+    @Volatile private var foregroundActive = false
+    private var planSyncJob: Job? = null
+
     private var loaded = false
 
     /**
@@ -832,6 +851,174 @@ class LibraryRepository(val context: Context) {
     }
 
     /**
+     * 前台被动同步：启动即跑一次，之后每 ~3 分钟一次（[PASSIVE_INTERVAL_MS]）。
+     *
+     * 顺序是硬要求：先推本机未同步改动（含断网 pending），再拉阅读计划 / home.json /
+     * 服务器记录。自动路径不弹冲突面板：失败落 pending + 卡片图标，下一轮再试。
+     */
+    fun setForegroundActive(active: Boolean) {
+        foregroundActive = active
+        if (active) startPassiveLoop() else stopPassiveLoop()
+    }
+
+    private fun startPassiveLoop() {
+        if (!foregroundActive) return
+        if (passiveLoop?.isActive == true) return
+        passiveLoop = scope.launch {
+            // 冷启动时 library.json 还在 IO 线程解码：先等 ready，保证第一次被动
+            // 同步拿到完整书单（启动即一次，不因空书架跳过记录拉取）。
+            while (!_state.value.ready) delay(200)
+            if (!foregroundActive) return@launch
+            runPassiveSync()
+            while (foregroundActive) {
+                delay(PASSIVE_INTERVAL_MS)
+                if (!foregroundActive) break
+                runPassiveSync()
+            }
+        }
+    }
+
+    private fun stopPassiveLoop() {
+        passiveLoop?.cancel()
+        passiveLoop = null
+    }
+
+    private suspend fun runPassiveSync() {
+        if (!settingsStore.settings.isConfigured) return
+        // 手动全量正在跑：让出一条路，避免两条 home.json「读→合并→写」交错。
+        if (_syncStatus.value.running) return
+        if (!passiveRunning.compareAndSet(false, true)) return
+        _syncStatus.update { it.copy(passiveRunning = true) }
+        try {
+            // 候选必须用「home 应用之前」的书快照比较，否则 lastOpened 已被服务器值覆盖。
+            val booksBefore = accessibleBooks()
+            syncQueue.pushAllPending(booksBefore)
+            syncQueue.syncReadingPlanNow(force = true)
+            val home = syncHomeIndexNow()
+            val candidates = passivePullCandidates(booksBefore, home.server, PASSIVE_PULL_LIMIT)
+            if (candidates.isNotEmpty()) {
+                syncQueue.pullRecords(candidates) { bookId, record ->
+                    applyRecordToShelf(bookId, record)
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w("Bookself", "前台被动同步失败（下一轮重试）：${e.message}", e)
+        } finally {
+            _syncStatus.update { it.copy(passiveRunning = false) }
+            passiveRunning.set(false)
+        }
+    }
+
+    /** 设置页修改阅读目标后调用：0.8 秒防抖，连续点 Stepper 只发最后一次。 */
+    fun requestReadingPlanSync(force: Boolean = true, delayMs: Long = 800L) {
+        planSyncJob?.cancel()
+        planSyncJob = scope.launch {
+            if (delayMs > 0) delay(delayMs)
+            syncQueue.syncReadingPlanNow(force)
+        }
+    }
+
+    /**
+     * 「立即同步」：刷新服务器书库 → 推本机待重试记录 → 阅读计划 → home.json →
+     * 拉服务器记录（全量）→ 读取收藏夹。任何一步失败都不阻断后面的步骤，
+     * 结果写进 [syncStatus] 供设置页显示。
+     *
+     * 同一时刻只允许一次；重复点击立即返回「正在同步，请稍候」，不排队。
+     */
+    suspend fun fullSync(): FullSyncReport {
+        val report = FullSyncReport()
+        if (!syncRunMutex.tryLock()) {
+            report.libraryError = "正在同步，请稍候"
+            report.finishedAt = System.currentTimeMillis()
+            return report
+        }
+        _syncStatus.update { it.copy(running = true) }
+        try {
+            performFullSync(report)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (report.libraryError == null) {
+                report.libraryError = e.message ?: e.javaClass.simpleName
+            }
+        } finally {
+            report.finishedAt = System.currentTimeMillis()
+            _syncStatus.update {
+                it.copy(
+                    running = false,
+                    lastSyncAt = report.finishedAt,
+                    lastSummary = report.summary,
+                )
+            }
+            prefs.edit()
+                .putLong(KEY_LAST_SYNC_AT, report.finishedAt)
+                .putString(KEY_LAST_SYNC_SUMMARY, report.summary)
+                .apply()
+            syncRunMutex.unlock()
+        }
+        return report
+    }
+
+    private suspend fun performFullSync(report: FullSyncReport) {
+        val settings = settingsStore.settings
+        if (!settings.isConfigured) {
+            report.libraryError = "还没有配置服务器"
+            report.planMessage = "还没有配置服务器"
+            return
+        }
+        // 1) 服务器书库刷新（同时会重置当前来源的列表状态）。
+        refreshRemoteLibrary()
+        when (val remote = _state.value.remote) {
+            is RemoteState.Loaded -> report.libraryCount = remote.count
+            is RemoteState.Failed -> {
+                // 离线：书库列表都读不到，不要再逐本读 547 份记录（每份都等超时）。
+                report.libraryError = remote.message
+                report.planMessage = "离线，未同步"
+                return
+            }
+            else -> {
+                report.libraryError = "服务器书库没有完成刷新"
+                return
+            }
+        }
+
+        val books = accessibleBooks()
+        // 2) 本机待重试先推：失败保留 pending，自动路径不弹面板。
+        val push = syncQueue.pushAllPending(books)
+        report.recordsPushed = push.pushed
+        report.recordConflicts = push.conflicts
+        report.recordsRemainingPending = push.remaining
+
+        // 3) 阅读计划：目标 LWW + 每天每设备 max，失败落 plan/pending。
+        val plan = syncQueue.syncReadingPlanNow(force = true)
+        report.planSynced = plan.success
+        report.planMessage = plan.message
+
+        // 4) home.json：本机快照先写离线镜像，再读服务器合并。
+        report.homeSynced = syncHomeIndexNow().completed
+
+        // 5) 阅读记录：全量读服务器（本机有 pending 的书跳过，避免覆盖本机改动）。
+        val pull = syncQueue.pullRecords(books) { bookId, record ->
+            applyRecordToShelf(bookId, record)
+        }
+        report.recordsPulled = pull.pulled
+        report.recordFailures += pull.failed
+
+        // 6) 收藏夹：整份读取服务器最新列表，失败只影响这一项。
+        try {
+            report.collectionsCount = ShelfCollectionStore(
+                context, smb, settings, settingsStore.passwordFor(settings),
+            ).load().size
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            report.collectionsError = e.message ?: e.javaClass.simpleName
+        }
+    }
+
+    /**
      * 最近阅读跨端同步：把「打开时间 + 当时进度」写进服务器
      * `<图书文件夹>/.bookself/home.json`，并在本机 `filesDir/Records/Home/`
      * 留离线镜像。阅读器每翻页都会 markOpened，这里 3 秒防抖合并成一次写入。
@@ -847,12 +1034,23 @@ class LibraryRepository(val context: Context) {
         }
     }
 
-    private suspend fun syncHomeIndex(settings: ServerSettings) = homeSyncMutex.withLock {
+    /**
+     * 全量 / 前台被动同步用：取消 3 秒防抖，立即做一次 home.json 推送 + 拉取合并。
+     * 返回服务器上读到的原始 home（供「哪些书被另一台设备更新过」筛记录候选）
+     * 以及是否完成（离线 / 配置改变时为 false）。
+     */
+    suspend fun syncHomeIndexNow(): HomeSyncResult {
+        val settings = settingsStore.settings
+        if (!settings.isConfigured) return HomeSyncResult(null, false)
+        return syncHomeIndex(settings)
+    }
+
+    private suspend fun syncHomeIndex(settings: ServerSettings): HomeSyncResult = homeSyncMutex.withLock {
         val identity = syncQueue.serverIdentity(settings)
         // 发起后切换了服务器：这份结果作废，绝不写到新服务器。
         if (!settingsStore.settings.isConfigured ||
             syncQueue.serverIdentity(settingsStore.settings) != identity
-        ) return@withLock
+        ) return@withLock HomeSyncResult(null, false)
 
         val folder = settings.normalizedFolderPath()
         val password = settingsStore.passwordFor(settings)
@@ -870,14 +1068,16 @@ class LibraryRepository(val context: Context) {
         } catch (e: Exception) {
             // 离线：只更新本机镜像，下次联网再合并。
             writeLocalHomeIndex(local, settings)
-            return@withLock
+            return@withLock HomeSyncResult(null, false)
         }
         val merged = HomeIndex.merged(local, remote)
         applyHomeIndex(merged, identity)
         writeLocalHomeIndex(merged, settings)
         // 服务器 home.json 才是首页应有内容的记录文件：拉到后整组刷新首页。
         publishHomeIndex(settings, merged)
-        if (syncQueue.serverIdentity(settingsStore.settings) != identity) return@withLock
+        if (syncQueue.serverIdentity(settingsStore.settings) != identity) {
+            return@withLock HomeSyncResult(remote, false)
+        }
         if (remote == null || remote.books != merged.books) {
             try {
                 SidecarStore(smb, settings, password).saveHomeIndex(merged)
@@ -887,6 +1087,7 @@ class LibraryRepository(val context: Context) {
                 Log.w("Bookself", "首页记录写入服务器失败，已保留本机镜像", e)
             }
         }
+        HomeSyncResult(remote, true)
     }
 
     /**
@@ -1343,6 +1544,12 @@ class LibraryRepository(val context: Context) {
         private const val KEY_LAST_REMOTE_ENDPOINT = "bookself.lastRemoteEndpoint"
         private const val KEY_SORT_ORDER = "bookself.sortOrder"
         private const val KEY_LIBRARY_SOURCE = "bookself.library.source"
+        private const val KEY_LAST_SYNC_AT = "bookself.sync.lastFullSyncAt"
+        private const val KEY_LAST_SYNC_SUMMARY = "bookself.sync.lastFullSyncSummary"
+        /** 前台被动同步间隔：用户口径「每 ~3 分钟」。 */
+        private const val PASSIVE_INTERVAL_MS = 180_000L
+        /** 被动拉取一轮最多读多少本记录，避免后台 SMB 一直忙。 */
+        private const val PASSIVE_PULL_LIMIT = 10
     }
 }
 

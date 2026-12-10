@@ -4,6 +4,7 @@ import com.leo.bookself.model.BookRecord
 import com.leo.bookself.services.SidecarRemote
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -78,6 +79,27 @@ class RecordSyncCoordinatorTest {
         assertEquals(1, fake.loads)
         assertEquals(1, fake.saves)
         assertEquals(0.5, fake.current!!.progress, 0.0)
+    }
+
+    /**
+     * P1-1：进程被杀在「镜像已落盘、远端未确认」之间时没有 pending 文件；
+     * pushAllPending 的 mirror-vs-baseline 扫描必须把这类改动识别出来（补推）。
+     */
+    @Test
+    fun mirrorOnlyProgressIsDetectedAsMissingPush() {
+        val base = record()
+        val newerMirror = base.copy(progress = 0.7, page = 7, updatedAt = "2026-01-02T00:00:00Z")
+        assertTrue(mirrorNeedsPush(newerMirror, base, "key"))
+        // 比基线还旧的镜像同样要被扫描到：planner 会收敛为拉取，而不是把旧值推回去。
+        val staleMirror = base.copy(progress = 0.2, page = 2, updatedAt = "2025-12-01T00:00:00Z")
+        assertTrue(mirrorNeedsPush(staleMirror, base, "key"))
+        // 镜像与基线一致 → 不需要额外 SMB 往返。
+        assertFalse(mirrorNeedsPush(base, base, "key"))
+        assertFalse(mirrorNeedsPush(null, base, "key"))
+        // 缺基线（首次同步）= 需要推。
+        assertTrue(mirrorNeedsPush(base, null, "key"))
+        // 空记录没有阅读内容，不算改动。
+        assertFalse(mirrorNeedsPush(BookRecord(bookKey = "key"), null, "key"))
     }
 
     private class RecordingRemote : SidecarRemote {

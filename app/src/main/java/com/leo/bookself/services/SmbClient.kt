@@ -16,6 +16,7 @@ import com.leo.bookself.model.ServerSettings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.IOException
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
@@ -33,6 +34,25 @@ data class RemoteEntry(
 ) {
     val fileExtension: String get() = name.substringAfterLast('.', "").lowercase()
     val isBookFile: Boolean get() = !isDirectory && (fileExtension == "epub" || fileExtension == "pdf")
+}
+
+/**
+ * `SidecarStore` 依赖的最小文件系统端口。生产实现是 [SmbClient]；单测用内存假实现，
+ * 这样 `loadReadingPlan` 的 `.bak` 回退 / 写回确认可以在 JVM 上验证，而不需要真实 NAS。
+ */
+interface SidecarFileSystem {
+    suspend fun exists(settings: ServerSettings, password: String, path: String): Boolean
+    suspend fun mkdirs(settings: ServerSettings, password: String, path: String)
+    suspend fun list(settings: ServerSettings, password: String, path: String): List<RemoteEntry>
+    suspend fun readFile(settings: ServerSettings, password: String, path: String): ByteArray
+    suspend fun writeFile(settings: ServerSettings, password: String, path: String, bytes: ByteArray)
+    suspend fun writeFileAtomically(
+        settings: ServerSettings,
+        password: String,
+        path: String,
+        bytes: ByteArray,
+        backupBytes: ByteArray? = null,
+    )
 }
 
 /** smbj 在「共享已被底层关闭」时使用的消息后缀（`DiskShare has already been closed`）。 */
@@ -146,7 +166,7 @@ internal class SmbShareCache<S : Any>(
  * 闸门内串行；缓存的共享只有在「key 未变且自身仍存活」时才复用，一旦底层把它关掉
  * （服务器踢会话 / 传输层断开）就丢弃重连一次再执行，不让一次性故障冒到 UI。
  */
-class SmbClient {
+class SmbClient : SidecarFileSystem {
     private var client: SMBClient? = null
     private var connection: Connection? = null
     private var session: Session? = null
@@ -282,7 +302,7 @@ class SmbClient {
         return false
     }
 
-    suspend fun list(settings: ServerSettings, password: String, path: String): List<RemoteEntry> =
+    override suspend fun list(settings: ServerSettings, password: String, path: String): List<RemoteEntry> =
         withShare(settings, password) { share ->
             val entries = share.list(path.trim('/').ifEmpty { "" })
             entries
@@ -306,7 +326,7 @@ class SmbClient {
                 }
         }
 
-    suspend fun readFile(settings: ServerSettings, password: String, path: String): ByteArray =
+    override suspend fun readFile(settings: ServerSettings, password: String, path: String): ByteArray =
         withShare(settings, password) { share ->
             val file = share.openFile(
                 smbPath(path),
@@ -357,29 +377,96 @@ class SmbClient {
         }
     }
 
-    suspend fun writeFile(settings: ServerSettings, password: String, path: String, bytes: ByteArray) =
-        withShare(settings, password) { share ->
-            mkdirsInternal(share, path.substringBeforeLast('/', "").trim('/'))
-            val file = share.openFile(
-                smbPath(path),
-                setOf(AccessMask.GENERIC_WRITE),
-                null,
-                SMB2ShareAccess.ALL,
-                SMB2CreateDisposition.FILE_OVERWRITE_IF,
-                null,
-            )
-            file.use { f ->
-                f.outputStream.use { out -> out.write(bytes) }
-            }
-        }
+    override suspend fun writeFile(settings: ServerSettings, password: String, path: String, bytes: ByteArray) =
+        withShare(settings, password) { share -> writeBytesInternal(share, smbPath(path), bytes) }
 
-    suspend fun exists(settings: ServerSettings, password: String, path: String): Boolean =
+    /**
+     * 小文件原子写：先刷新 `.bak`（默认取当前主文件整份；调用方可传 `backupBytes`
+     * 保证备份是一份可解码的内容），再写同目录唯一临时文件 + rename 覆盖目标。
+     *
+     * 申请 DELETE 权限的 `openFile` 失败 / rename 被服务器拒绝时退化为「直接覆盖目标」，
+     * 不会因为拿不到 DELETE 就把整次写入抛给调用方。读取端（`SidecarStore.loadReadingPlan`）
+     * 在半份/坏 JSON 时回退 `.bak`，最坏情况下仍有上一次完整内容可读。
+     * 临时文件无论成败都会清理。
+     *
+     * 只用于小 JSON；书籍正文仍走流式下载，不把整本读进内存。
+     */
+    override suspend fun writeFileAtomically(
+        settings: ServerSettings,
+        password: String,
+        path: String,
+        bytes: ByteArray,
+        backupBytes: ByteArray?,
+    ) = withShare(settings, password) { share ->
+        mkdirsInternal(share, path.substringBeforeLast('/', "").trim('/'))
+        val target = smbPath(path)
+        val tempPath = "$target.tmp-${UUID.randomUUID().toString().take(10)}"
+        writeFileAtomicallyWith(
+            target = target,
+            tempPath = tempPath,
+            bytes = bytes,
+            backupBytes = backupBytes,
+            openTemp = { withDelete ->
+                runCatching {
+                    val masks = if (withDelete) {
+                        setOf(AccessMask.GENERIC_WRITE, AccessMask.DELETE)
+                    } else {
+                        setOf(AccessMask.GENERIC_WRITE)
+                    }
+                    share.openFile(
+                        tempPath,
+                        masks,
+                        null,
+                        SMB2ShareAccess.ALL,
+                        SMB2CreateDisposition.FILE_OVERWRITE_IF,
+                        null,
+                    )
+                }.getOrNull()
+            },
+            writeTemp = { file, data -> file.outputStream.use { out -> out.write(data) } },
+            renameTemp = { file, destination ->
+                runCatching { file.rename(destination, true) }.isSuccess
+            },
+            closeTemp = { file -> runCatching { file.close() } },
+            readExisting = { readBytesInternal(share, it) },
+            writeDirect = { destination, data -> writeBytesInternal(share, destination, data) },
+            remove = { runCatching { share.rm(it) } },
+        )
+    }
+
+    override suspend fun exists(settings: ServerSettings, password: String, path: String): Boolean =
         withShare(settings, password) { share ->
             runCatching { share.fileExists(smbPath(path)) }.getOrElse { false }
         }
 
-    suspend fun mkdirs(settings: ServerSettings, password: String, path: String) =
+    override suspend fun mkdirs(settings: ServerSettings, password: String, path: String) =
         withShare(settings, password) { share -> mkdirsInternal(share, path.trim('/')) }
+
+    /** 同一 DiscShare 内读整份小文件；不存在 / 无权限等异常一律 null（仅回退路径用）。 */
+    private fun readBytesInternal(share: DiskShare, path: String): ByteArray? = runCatching {
+        val file = share.openFile(
+            path,
+            setOf(AccessMask.GENERIC_READ),
+            null,
+            SMB2ShareAccess.ALL,
+            SMB2CreateDisposition.FILE_OPEN,
+            null,
+        )
+        file.use { it.inputStream.readBytes() }
+    }.getOrNull()
+
+    /** 同一 DiscShare 内直接覆盖写（回退路径 / 原子写内部用，避免嵌套 withShare）。 */
+    private fun writeBytesInternal(share: DiskShare, path: String, bytes: ByteArray) {
+        val file = share.openFile(
+            path,
+            setOf(AccessMask.GENERIC_WRITE),
+            null,
+            SMB2ShareAccess.ALL,
+            SMB2CreateDisposition.FILE_OVERWRITE_IF,
+            null,
+        )
+        file.use { f -> f.outputStream.use { out -> out.write(bytes) } }
+    }
 
     private fun mkdirsInternal(share: DiskShare, path: String) {
         if (path.isEmpty() || path == ".") return
@@ -398,4 +485,53 @@ class SmbClient {
             runCatching { share.rm(smbPath(path)) }
             Unit
         }
+}
+
+/**
+ * 原子写策略核心（与 smbj 解耦，便于 JVM 单测）：
+ *
+ * 1. **先刷新 `.bak`**：默认是当前主文件整份；调用方给了 `backupBytes` 就用它
+ *    （阅读计划用它保证备份始终是一份可解码的 JSON）。
+ * 2. 临时文件句柄优先申请 DELETE（可 rename）；申请失败/为 null 时退化成普通
+ *    GENERIC_WRITE 句柄再试一次，仍拿不到就直接覆盖目标——绝不把「没有 DELETE
+ *    权限」变成整次写入失败。
+ * 3. rename 失败时直接覆盖目标；无论走哪条路径，临时文件都会清理。
+ */
+internal fun <H : Any> writeFileAtomicallyWith(
+    target: String,
+    tempPath: String,
+    bytes: ByteArray,
+    backupBytes: ByteArray?,
+    openTemp: (withDelete: Boolean) -> H?,
+    writeTemp: (H, ByteArray) -> Unit,
+    renameTemp: (H, String) -> Boolean,
+    closeTemp: (H) -> Unit,
+    readExisting: (String) -> ByteArray?,
+    writeDirect: (String, ByteArray) -> Unit,
+    remove: (String) -> Unit,
+) {
+    val previous = backupBytes ?: runCatching { readExisting(target) }.getOrNull()
+    if (previous != null) runCatching { writeDirect("$target.bak", previous) }
+
+    var handle: H? = null
+    var renamed = false
+    try {
+        try {
+            handle = openTemp(true) ?: openTemp(false)
+            val file = handle
+            if (file != null) {
+                writeTemp(file, bytes)
+                // 句柄关掉前 rename：SMB2ShareAccess.ALL 允许在打开状态改名。
+                renamed = runCatching { renameTemp(file, target) }.getOrDefault(false)
+            }
+        } finally {
+            runCatching { handle?.let(closeTemp) }
+        }
+        if (!renamed) {
+            // 回退：旧目标已在开头整份备份，这里直接覆盖；备份失败不阻断写入。
+            writeDirect(target, bytes)
+        }
+    } finally {
+        runCatching { remove(tempPath) }
+    }
 }

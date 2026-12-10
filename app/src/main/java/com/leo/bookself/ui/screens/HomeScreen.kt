@@ -50,6 +50,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -75,8 +76,9 @@ import com.leo.bookself.ui.components.isWideLayout
  * 首页 — Apple Books home tab: large title + reading goal ring, a horizontally
  * scrolling 继续阅读 shelf, then 待读 and 已读完 cover shelves.
  *
- * Metrics follow docs/APPLE_BOOKS_UI.md: 32dp iPhone / 40dp tablet insets,
- * 249×80 cards (280×84 on tablets), 112dp cover tiles, 34pt goal ring.
+ * Metrics follow docs/UI-DEV-NOTES.md: 32dp iPhone / 40dp tablet insets,
+ * 249×92 cards (280×96 on tablets; height grows with the user's font scale so
+ * two-line titles stay readable), 112dp cover tiles, 34pt goal ring.
  */
 @Composable
 fun HomeScreen(
@@ -320,6 +322,34 @@ private fun HomeCoverShelf(
 
 // MARK: - Continue-reading card
 
+/** Card vertical padding (6dp top + 6dp bottom) around the text column. */
+private const val CardVerticalPaddingDp = 12f
+
+/** Text column at fontScale 1.0: 2×38.9 title + 19.0 author + 17.1 progress + 2dp spacing. */
+private const val CardTextBlockBaseDp = 77f
+
+/** Baseline bottom slack the 92/96dp cards already had (80dp content vs 77dp text). */
+private const val CardTextSlackDp = 3f
+
+/**
+ * Height of a continue-reading card, in dp.
+ *
+ * The text inside the card is sized in sp, so its height grows linearly with the
+ * user's font scale while the 12dp vertical padding stays fixed. Scaling the
+ * measured text block and keeping the baseline slack gives the two-line title,
+ * author and progress line enough room at every scale:
+ * 1.0 → 92 (content 80 ≥ 77), 1.3 → 115.1 (103.1 ≥ 100.1), 2.0 → 169 (157 ≥ 154).
+ *
+ * The same inputs always produce the same height, so every card in a LazyRow is
+ * the same size at any font scale. Font scales below 1.0 do not shrink the card.
+ */
+internal fun continueReadingCardHeightDp(isWide: Boolean, fontScale: Float): Float {
+    val base = if (isWide) 96f else 92f
+    val scale = if (fontScale.isFinite() && fontScale > 1f) fontScale else 1f
+    val scaledTextDp = CardTextBlockBaseDp * scale + CardTextSlackDp
+    return maxOf(base, CardVerticalPaddingDp + scaledTextDp)
+}
+
 @Composable
 private fun ContinueReadingCard(
     book: Book,
@@ -328,7 +358,18 @@ private fun ContinueReadingCard(
     onToggleFinished: (Book) -> Unit,
 ) {
     val width = if (isWide) 280.dp else 249.dp
-    val height = if (isWide) 84.dp else 80.dp
+    // 80dp 是照 iOS 点值抄来的：iOS 的 SF 字体三行（2×17.9 + 15.5 + 14.3）刚好
+    // 塞进 80−12=68pt。Android 中文字体的行盒更高，实测标题两行 38.9dp、
+    // 作者 19.0dp、进度 17.1dp，加 2dp 行距共 77dp，68dp 里放不下，
+    // Column 的最后一行「图书 · N%」被卡片内容区从底部硬裁掉。
+    // 百分比修复给了 92/96dp 后默认字号够用了，但文字块随 fontScale 线性变高，
+    // 固定 dp 高度在系统字号 1.3 就把标题第二行压掉、2.0 连作者/进度行都保不住。
+    // 因此按「实测文字块 × fontScale + 原有 3dp 余量」定高，默认 1.0 仍是 92/96dp；
+    // 同一 fontScale 下所有卡片高度一致，LazyRow 仍对齐。
+    val height = continueReadingCardHeightDp(
+        isWide = isWide,
+        fontScale = LocalDensity.current.fontScale,
+    ).dp
     val tint = BooksTheme.cardTint(book.title)
 
     Box(
@@ -362,6 +403,10 @@ private fun ContinueReadingCard(
             ) {
                 Text(
                     text = book.title,
+                    // 标题只拿作者行和进度行剩下的高度。算出的卡片高度已保证
+                    // 1.0/1.3/2.0 两行标题放得下；weight 只作为极端字号下
+                    // 保护「图书 · N%」不被挤出的最后一道闸。
+                    modifier = Modifier.weight(1f, fill = false),
                     fontSize = 15.sp,
                     lineHeight = 17.sp,
                     fontWeight = FontWeight.SemiBold,

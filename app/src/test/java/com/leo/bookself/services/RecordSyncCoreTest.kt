@@ -50,10 +50,18 @@ class RecordSyncCoreTest {
         val bases = mutableMapOf<String, BookRecord>()
         val pendings = mutableMapOf<String, PendingEdit>()
         override fun readBaseline(bookKey: String) = bases[bookKey]
-        override fun writeBaseline(bookKey: String, record: BookRecord) { bases[bookKey] = record }
+        override fun writeBaseline(bookKey: String, record: BookRecord): Boolean {
+            bases[bookKey] = record
+            return true
+        }
+
         override fun clearBaseline(bookKey: String) { bases.remove(bookKey) }
         override fun readPending(bookKey: String) = pendings[bookKey]
-        override fun writePending(bookKey: String, edit: PendingEdit) { pendings[bookKey] = edit }
+        override fun writePending(bookKey: String, edit: PendingEdit): Boolean {
+            pendings[bookKey] = edit
+            return true
+        }
+
         override fun clearPending(bookKey: String) { pendings.remove(bookKey) }
     }
 
@@ -157,6 +165,189 @@ class RecordSyncCoreTest {
         assertEquals(0, remote.saveCount)
         assertEquals(0.9, outcome.record.progress, 0.0)
         assertEquals(0.9, meta.bases["key"]!!.progress, 0.0)
+    }
+
+    /**
+     * P0-1（回归）：pullRecords 已把 baseline 推进到 0.9，但本机镜像仍是打开前的 0.3。
+     * 协调器按 mtime 判定镜像早于 baseline（localTrusted=false）→ 下次开书 syncNow
+     * 必须拉取服务器版本，绝不能把 0.3 以当前时间推回。
+     */
+    @Test
+    fun staleMirrorAfterPull_pullsInsteadOfPushingBackOldProgress() = runBlocking {
+        val base = rec(
+            progress = 0.9, page = 90, locator = "page:90",
+            updatedAt = "2026-01-20T00:00:00Z",
+        )
+        val remote = FakeRemote(current = base)
+        val meta = MemMeta().apply { bases["key"] = base }
+        val syncer = newSyncer(remote, meta)
+        val staleMirror = rec(
+            progress = 0.3, page = 30, locator = "page:30",
+            updatedAt = "2026-01-01T00:00:00Z",
+        )
+
+        val outcome = syncer.sync("key", staleMirror, localTrusted = false)
+
+        assertTrue(outcome is SyncOutcome.Synchronized)
+        outcome as SyncOutcome.Synchronized
+        assertFalse("旧镜像不得写回服务器", outcome.wroteRemote)
+        assertEquals(0, remote.saveCount)
+        assertEquals(0.9, outcome.record.progress, 0.0)
+        assertEquals(90, outcome.record.page)
+        assertEquals(0.9, remote.current!!.progress, 0.0)
+        assertEquals(0.9, meta.bases["key"]!!.progress, 0.0)
+    }
+
+    /** 同一场景 planner 本身就不能给出 Push：本地比基线旧且 mtime 不可信时收敛到基线。 */
+    @Test
+    fun planner_staleMirrorOlderThanBaseNeverPushes() {
+        val base = rec(progress = 0.9, page = 90, locator = "page:90", updatedAt = "2026-01-20T00:00:00Z")
+        val staleMirror = rec(progress = 0.3, page = 30, locator = "page:30", updatedAt = "2026-01-01T00:00:00Z")
+
+        val plan = BookRecordSyncPlanner.plan(staleMirror, base, base, localTrusted = false)
+
+        assertFalse("旧镜像不得触发 Push", plan is SyncPlan.Push)
+        val record = when (plan) {
+            is SyncPlan.UpToDate -> plan.record
+            is SyncPlan.Pull -> plan.record
+            else -> null
+        }
+        assertEquals(0.9, record!!.progress, 0.0)
+    }
+
+    /**
+     * P0-1 残留（planner 级契约）：远端只改了集合、本机镜像与基线同秒，但 mtime
+     * 证明镜像早于 baseline（旧副本）→ 集合取并集可以 Push，但标量必须是基线的 0.9。
+     */
+    @Test
+    fun planner_remoteCollectionOnlyWithSameSecondLocalScalars_neverPushesOldProgress() {
+        val base = rec(progress = 0.9, page = 90, locator = "page:90", updatedAt = "2026-01-20T00:00:00Z")
+        val local = rec(
+            progress = 0.3, page = 30, locator = "page:30",
+            updatedAt = "2026-01-20T00:00:00Z",
+            bookmarks = listOf(bookmark("bm-local", page = 30)),
+        )
+        val remote = base.copy(bookmarks = listOf(bookmark("bm-remote")), updatedAt = "2026-01-20T00:00:00Z")
+
+        val plan = BookRecordSyncPlanner.plan(local, remote, base, localTrusted = false)
+
+        val record = when (plan) {
+            is SyncPlan.UpToDate -> plan.record
+            is SyncPlan.Pull -> plan.record
+            is SyncPlan.Push -> plan.record
+            else -> null
+        }
+        assertEquals("旧进度不得写回", 0.9, record!!.progress, 0.0)
+        assertEquals(90, record.page)
+        assertEquals("page:90", record.locator)
+        // 本机独有的书签不能丢。
+        assertEquals(setOf("bm-local", "bm-remote"), record.bookmarks.map { it.id }.toSet())
+    }
+
+    /**
+     * P0-1 第二修（planner 级契约）：mtime 证明镜像是 baseline 之后写的（localTrusted=true）
+     * → 与基线同秒的真实翻页必须保留，不能被秒级时间戳压成 UpToDate/Pull。
+     */
+    @Test
+    fun planner_sameSecondTrustedLocalFlipIsKept() {
+        val base = rec(progress = 0.4, page = 40, locator = "page:40", updatedAt = "2026-01-20T00:00:00Z")
+        val local = rec(progress = 0.5, page = 50, locator = "page:50", updatedAt = "2026-01-20T00:00:00Z")
+
+        val plan = BookRecordSyncPlanner.plan(local, base, base, localTrusted = true)
+
+        assertTrue("同秒真实翻页必须 Push", plan is SyncPlan.Push)
+        assertEquals(0.5, (plan as SyncPlan.Push).record.progress, 0.0)
+        assertEquals(50, plan.record.page)
+    }
+
+    /**
+     * P0-1 第二修（慢时钟）：本机 updatedAt 比基线早，但镜像 mtime 在 baseline 之后
+     * → 整段阅读进度必须保留并推送，不能被「时间戳不比基线新」压回基线。
+     */
+    @Test
+    fun planner_slowClockTrustedLocalProgressIsKept() {
+        val base = rec(progress = 0.9, page = 90, locator = "page:90", updatedAt = "2026-01-20T12:00:00Z")
+        val local = rec(progress = 0.5, page = 50, locator = "page:50", updatedAt = "2026-01-20T11:58:00Z")
+
+        val plan = BookRecordSyncPlanner.plan(local, base, base, localTrusted = true)
+
+        assertTrue("慢时钟下的真实本机进度必须 Push", plan is SyncPlan.Push)
+        assertEquals(0.5, (plan as SyncPlan.Push).record.progress, 0.0)
+    }
+
+    /**
+     * P0-1 第二修（冲突不被降级）：同秒双端都改了进度且值不同，mtime 可信
+     * → 必须 Conflict（两份待选），不能压成本机已同步后的静默 Pull。
+     */
+    @Test
+    fun planner_sameSecondTrustedBothSidesConflictInsteadOfSilentPull() {
+        val base = rec(progress = 0.4, page = 40, locator = "page:40", updatedAt = "2026-01-20T00:00:00Z")
+        val local = rec(progress = 0.5, page = 50, locator = "page:50", updatedAt = "2026-01-20T00:00:00Z")
+        val remote = rec(progress = 0.9, page = 90, locator = "page:90", updatedAt = "2026-01-20T00:00:00Z")
+
+        val plan = BookRecordSyncPlanner.plan(local, remote, base, localTrusted = true)
+
+        assertTrue("同秒双端编辑必须走冲突", plan is SyncPlan.Conflict)
+        plan as SyncPlan.Conflict
+        assertEquals(0.5, plan.local.progress, 0.0)
+        assertEquals(0.9, plan.remote.progress, 0.0)
+    }
+
+    /**
+     * P0-1 第二修：远端只改集合、本机同秒真实翻页 + 独有书签，且 mtime 可信
+     * → 本机标量保留，集合仍并集，不能因为「远端变了」就把本机进度压回基线。
+     */
+    @Test
+    fun planner_remoteCollectionOnlyWithTrustedSameSecondLocalFlipKeepsProgress() {
+        val base = rec(progress = 0.4, page = 40, locator = "page:40", updatedAt = "2026-01-20T00:00:00Z")
+        val local = rec(
+            progress = 0.5, page = 50, locator = "page:50",
+            updatedAt = "2026-01-20T00:00:00Z",
+            bookmarks = listOf(bookmark("bm-local", page = 50)),
+        )
+        val remote = base.copy(bookmarks = listOf(bookmark("bm-remote")), updatedAt = "2026-01-20T00:00:00Z")
+
+        val plan = BookRecordSyncPlanner.plan(local, remote, base, localTrusted = true)
+
+        assertTrue(plan is SyncPlan.Push)
+        val record = (plan as SyncPlan.Push).record
+        assertEquals(0.5, record.progress, 0.0)
+        assertEquals(50, record.page)
+        assertEquals(setOf("bm-local", "bm-remote"), record.bookmarks.map { it.id }.toSet())
+    }
+
+    /** 远端与基线完全相同、本机镜像同秒但 mtime 早于 baseline：旧副本收敛 UpToDate，不写服务器。 */
+    @Test
+    fun planner_untrustedSameSecondMirrorConvergesToBase() {
+        val base = rec(progress = 0.9, page = 90, locator = "page:90", updatedAt = "2026-01-20T00:00:00Z")
+        val local = rec(progress = 0.3, page = 30, locator = "page:30", updatedAt = "2026-01-20T00:00:00Z")
+
+        val plan = BookRecordSyncPlanner.plan(local, base, base, localTrusted = false)
+
+        assertEquals(SyncPlan.UpToDate(base), plan)
+    }
+
+    /** 旧镜像里若有本机独有的书签：集合保留，但进度必须用基线，不能回退。 */
+    @Test
+    fun staleMirrorWithLocalBookmark_keepsCollectionWithoutProgressRegression() = runBlocking {
+        val base = rec(progress = 0.9, page = 90, locator = "page:90", updatedAt = "2026-01-20T00:00:00Z")
+        val remote = FakeRemote(current = base)
+        val meta = MemMeta().apply { bases["key"] = base }
+        val syncer = newSyncer(remote, meta)
+        val staleMirror = rec(
+            progress = 0.3, page = 30, locator = "page:30",
+            updatedAt = "2026-01-01T00:00:00Z",
+            bookmarks = listOf(bookmark("bm-local", page = 30)),
+        )
+
+        val outcome = syncer.sync("key", staleMirror, localTrusted = false)
+
+        assertTrue(outcome is SyncOutcome.Synchronized)
+        outcome as SyncOutcome.Synchronized
+        assertEquals(0.9, outcome.record.progress, 0.0)
+        assertEquals(setOf("bm-local"), ids(outcome.record))
+        assertEquals(0.9, remote.current!!.progress, 0.0)
+        assertEquals(setOf("bm-local"), ids(remote.current!!))
     }
 
     /** 两侧内容都与基线一致 → UpToDate，且不发任何写。 */
@@ -273,7 +464,13 @@ class RecordSyncCoreTest {
         val remote = FakeRemote(current = base).apply { failOnSave = RuntimeException("SMB write failed") }
         val meta = MemMeta().apply { bases["key"] = base }
         val syncer = newSyncer(remote, meta)
-        val local = base.copy(progress = 0.7, page = 7, locator = "page:7", notes = listOf(note("n-local")))
+        // 真实保存路径每次落盘都会把 updatedAt 推进到「写入时刻」；本地改动比基线新才算
+        // 本机新改动（与基线同秒会被判成旧镜像，见 P0-1 的 staleMirror 规则）。
+        val local = base.copy(
+            progress = 0.7, page = 7, locator = "page:7",
+            updatedAt = "2026-01-02T00:00:00Z",
+            notes = listOf(note("n-local")),
+        )
 
         val outcome = syncer.sync("key", local)
 
@@ -293,7 +490,10 @@ class RecordSyncCoreTest {
         val remote = FakeRemote(current = base).apply { failOnSave = RuntimeException("timeout") }
         val meta = MemMeta().apply { bases["key"] = base }
         val syncer = newSyncer(remote, meta)
-        val local = base.copy(progress = 0.7, page = 7, locator = "page:7")
+        val local = base.copy(
+            progress = 0.7, page = 7, locator = "page:7",
+            updatedAt = "2026-01-02T00:00:00Z",
+        )
 
         syncer.sync("key", local) // 先失败暂存
         assertEquals(BookSyncState.PENDING, syncer.status("key"))

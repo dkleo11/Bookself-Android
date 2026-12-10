@@ -178,7 +178,7 @@ internal object ReadingTimeSync {
         settings: ServerSettings,
         password: String,
         local: ReadingPlanRecord,
-    ): ReadingPlanRecord {
+    ): PlanRunOutcome {
         // 吸收旧版快照（混合版本期间旧客户端只写 reading-time-v1），
         // 这样升级后历史时长不会从统计里消失；同设备按 max 合并，不重复计数。
         val legacy = legacySegments(smb, settings, password)
@@ -189,9 +189,16 @@ internal object ReadingTimeSync {
         val store = SidecarStore(smb, settings, password)
         val remote = store.loadReadingPlan()
         val merged = if (remote == null) seeded else ReadingPlanRecord.merged(seeded, remote)
-        if (remote == null || !ReadingPlanRecord.sameContent(remote, merged)) {
+        val wroteRemote = remote == null || !ReadingPlanRecord.sameContent(remote, merged)
+        if (wroteRemote) {
             store.saveReadingPlan(merged)
         }
-        return merged
+        return PlanRunOutcome(merged, wroteRemote)
     }
+
+    /** 一次计划同步的合并结果 + 是否真的写了服务器（设置页给结论用）。 */
+    data class PlanRunOutcome(
+        val plan: ReadingPlanRecord,
+        val wroteRemote: Boolean,
+    )
 }

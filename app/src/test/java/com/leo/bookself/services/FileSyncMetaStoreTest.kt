@@ -3,6 +3,7 @@ package com.leo.bookself.services
 import com.leo.bookself.model.BookRecord
 import java.nio.file.Files
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -54,6 +55,29 @@ class FileSyncMetaStoreTest {
         assertEquals(0.2, FileSyncMetaStore(root).readBaseline(key)!!.progress, 0.0)
         store.clearBaseline(key)
         assertNull(store.readBaseline(key))
+    }
+
+    /**
+     * P1-2：写失败必须返回 false，不能吞异常。调用方原来只回读「非空」，而 baseline /
+     * pending 早就有旧文件时，失败会被伪装成成功（P0-2 的「每步确认」空转）。
+     */
+    @Test
+    fun writeFailureIsReportedAndOldContentStaysReadable() {
+        val root = Files.createTempDirectory("syncfail").toFile()
+        val key = "cafebabecafebabecafebabe"
+        val store = FileSyncMetaStore(root)
+        assertTrue(store.writeBaseline(key, record(0.2)))
+        val baseDir = java.io.File(root, "base")
+        assertTrue(baseDir.setWritable(false))
+        try {
+            assertFalse("写失败必须返回 false", store.writeBaseline(key, record(0.9)))
+            // 旧基线保持完整可读（不会被半份写入破坏）。
+            assertEquals(0.2, FileSyncMetaStore(root).readBaseline(key)!!.progress, 0.0)
+        } finally {
+            baseDir.setWritable(true)
+        }
+        assertTrue(store.writeBaseline(key, record(0.9)))
+        assertEquals(0.9, store.readBaseline(key)!!.progress, 0.0)
     }
 
     @Test

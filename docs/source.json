@@ -11,6 +11,14 @@
       "localizedDescription": "Bookself 的 Android 移植：本地书库 + SMB 家庭服务器 + EPUB/PDF 阅读，界面与 iOS 版 1:1 对齐。",
       "versions": [
         {
+          "version": "1.1.0",
+          "buildVersion": "4",
+          "date": "2026-12-10",
+          "downloadURL": "https://github.com/dkleo11/Bookself-Android/releases/download/v1.1.0/Bookself-1.1.0.apk",
+          "size": 27789056,
+          "localizedDescription": "跨端同步重构（删除不再复活、记录不再串库、失败不再假装成功）、行内图排版（58%/85% 高度策略）、首页卡片跟随系统字号、阅读器按文字返回原位。"
+        },
+        {
           "version": "1.0.2",
           "buildVersion": "3",
           "date": "2026-12-10",

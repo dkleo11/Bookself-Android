@@ -230,8 +230,9 @@ object FontNameTable {
     private const val NAME_TAG = 0x6E616D65 // 'name'
 
     fun read(bytes: ByteArray): FontFaceInfo {
-        val nameOffset = tableOffset(bytes, NAME_TAG) ?: return emptyInfo()
-        val os2Offset = tableOffset(bytes, OS2_TAG)
+        val base = sfntBaseOffset(bytes) ?: return emptyInfo()
+        val nameOffset = tableOffset(bytes, NAME_TAG, base) ?: return emptyInfo()
+        val os2Offset = tableOffset(bytes, OS2_TAG, base)
         val fsType = os2Offset?.let { readU16(bytes, it + 8) } ?: 0
         val embeddable = (fsType and 0x000F) == 0
         val entries = readNameEntries(bytes, nameOffset)
@@ -249,6 +250,21 @@ object FontNameTable {
         )
     }
 
+    /**
+     * SFNT 起始表目录：普通 TTF/OTF 从 0 开始；TTC/OTC 字体集合是 `ttcf` 头 +
+     * 第 0 个字体表的偏移。Android `Typeface.createFromFile` 对 TTC 默认取第一张字面，
+     * 这里也按第一张读 name 表，保证「导入校验的名字」与「实际渲染的字面」一致。
+     */
+    private fun sfntBaseOffset(bytes: ByteArray): Int? {
+        if (bytes.size < 12) return null
+        if (readU32(bytes, 0) == 0x74746366) { // 'ttcf'
+            if (bytes.size < 16) return null
+            val first = readU32(bytes, 12)
+            return first.takeIf { it in 0 until bytes.size }
+        }
+        return 0
+    }
+
     private data class NameEntry(
         val nameId: Int,
         val platformId: Int,
@@ -258,11 +274,11 @@ object FontNameTable {
 
     private fun emptyInfo() = FontFaceInfo("", "", "", false, 0)
 
-    private fun tableOffset(bytes: ByteArray, tag: Int): Int? {
-        if (bytes.size < 12) return null
-        val numTables = readU16(bytes, 4)
+    private fun tableOffset(bytes: ByteArray, tag: Int, base: Int = 0): Int? {
+        if (base < 0 || base + 12 > bytes.size) return null
+        val numTables = readU16(bytes, base + 4)
         for (i in 0 until numTables) {
-            val record = 12 + i * 16
+            val record = base + 12 + i * 16
             if (record + 16 > bytes.size) return null
             val recordTag = readU32(bytes, record)
             if (recordTag == tag) {

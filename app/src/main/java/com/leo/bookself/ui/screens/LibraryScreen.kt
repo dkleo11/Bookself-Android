@@ -60,6 +60,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -142,14 +143,19 @@ fun LibraryScreen(
     }
     var showCollections by remember { mutableStateOf(false) }
     var showSources by remember { mutableStateOf(false) }
-    var showServer by remember { mutableStateOf(false) }
-    var filter by remember { mutableStateOf(ShelfFilter.ALL) }
+    // 来源存在 LibraryRepository（持久化）：以前是 `remember { false }`，页面一重建就回「本机」。
+    val source = uiState.source
+    // 筛选/收藏夹选中态放到 saveable：切 Tab 或旋转后不再静默回到「全部」。
+    var filter by rememberSaveable { mutableStateOf(ShelfFilter.ALL) }
     val settings = library.settingsStore.settings
-    val serverLabel = "${settings.serverURLText} · ${settings.folderDisplay}"
-    val usingServer = showServer && settings.isConfigured
+    // 选择器与次级说明都先显示用户起的服务器名，未命名才回退地址。
+    val serverLabel = "${settings.selectorTitle} · ${settings.folderDisplay}"
+    val usingServer = source == com.leo.bookself.data.LibrarySource.SERVER && settings.isConfigured
     var showImportMenu by remember { mutableStateOf(false) }
     var importNotice by remember { mutableStateOf<ImportNotice?>(null) }
-    var isImporting by remember { mutableStateOf(false) }
+    // 导入状态放在仓库（长生命周期）：切页/旋转不会取消，也不会留下孤儿书。
+    val importRunning by library.importRunning.collectAsState()
+    val importResult by library.importResult.collectAsState()
     val scope = rememberCoroutineScope()
 
     // 阅读记录同步：状态图标 / 手动同步 / 失败与冲突弹窗。
@@ -160,12 +166,14 @@ fun LibraryScreen(
 
     // 收藏夹：切换书库时重新 load；旧来源的结果不得更新当前 UI。
     var collections by remember { mutableStateOf<List<ShelfCollection>>(emptyList()) }
-    var selectedCollectionId by remember { mutableStateOf<String?>(null) }
+    var selectedCollectionId by rememberSaveable { mutableStateOf<String?>(null) }
     var collectionBusy by remember { mutableStateOf(false) }
     var collectionError by remember { mutableStateOf<String?>(null) }
     var showCreateCollection by remember { mutableStateOf(false) }
     var createCollectionFor by remember { mutableStateOf<Book?>(null) }
     var newCollectionName by remember { mutableStateOf("") }
+    // 收藏夹读写由仓库的长生命周期串行队列执行，页面只观察结果。
+    val collectionRepoState by library.collectionState.collectAsState()
 
     fun settingsNow() = library.settingsStore.settings
 
@@ -185,23 +193,10 @@ fun LibraryScreen(
         return ShelfCollection.bookKey(book.id, book.remotePath, folder)
     }
 
-    fun collectionStoreFor(book: Book?): ShelfCollectionStore {
+    fun useServerFor(book: Book?): Boolean {
         val now = settingsNow()
         val wantsServer = book?.let { it.originResolved == BookOrigin.server } ?: usingServer
-        val useServer = wantsServer && now.isConfigured
-        return ShelfCollectionStore(
-            context,
-            library.smb,
-            if (useServer) now else null,
-            if (useServer) library.settingsStore.password else "",
-        )
-    }
-
-    fun applyCollections(updated: List<ShelfCollection>, requestedSource: String) {
-        if (sourceTag() != requestedSource) return
-        collections = updated
-        selectedCollectionId = selectedCollectionId?.takeIf { id -> updated.any { it.id == id } }
-        if (collectionError != null) collectionError = null
+        return wantsServer && now.isConfigured
     }
 
     fun surfaceOutcome(book: Book, outcome: SyncOutcome) {
@@ -256,49 +251,49 @@ fun LibraryScreen(
             collectionError = "服务器未配置，无法读写收藏夹"
             return
         }
-        val requested = sourceTag()
-        collectionBusy = true
-        scope.launch {
-            try {
-                val updated = collectionStoreFor(book).toggle(key, collection.id)
-                applyCollections(updated, requested)
-            } catch (e: Exception) {
-                collectionError = "收藏夹保存失败：${e.message ?: "未知错误"}"
-            } finally {
-                collectionBusy = false
-            }
+        if (book.originResolved == BookOrigin.server && !settingsNow().isConfigured) {
+            collectionError = "服务器未配置，无法读写收藏夹"
+            return
         }
+        // 服务器写操作交给仓库的长生命周期串行队列：页面离开/旋转不会取消，
+        // 结果经 collectionState 回传；sourceTag 防止切书库后把旧结果写进新列表。
+        collectionBusy = true
+        val now = settingsNow()
+        val useServer = useServerFor(book)
+        library.toggleCollection(
+            tag = sourceTag(),
+            useServer = useServer,
+            settings = now,
+            password = if (useServer) library.settingsStore.passwordFor(now) else "",
+            bookKey = key,
+            collectionId = collection.id,
+        )
     }
 
     fun createCollection(name: String) {
         val trimmed = name.trim()
         if (trimmed.isEmpty() || collectionBusy) return
-        val requested = sourceTag()
         val pendingBook = createCollectionFor
         if (pendingBook != null && pendingBook.originResolved == BookOrigin.server && !settingsNow().isConfigured) {
             collectionError = "服务器未配置，无法读写收藏夹"
             return
         }
         collectionBusy = true
-        scope.launch {
-            try {
-                val updated = collectionStoreFor(pendingBook)
-                    .create(trimmed, pendingBook?.let { bookKeyOf(it) })
-                applyCollections(updated, requested)
-                showCreateCollection = false
-                createCollectionFor = null
-                newCollectionName = ""
-            } catch (e: Exception) {
-                collectionError = e.message ?: "收藏夹创建失败"
-            } finally {
-                collectionBusy = false
-            }
-        }
+        val now = settingsNow()
+        val useServer = useServerFor(pendingBook)
+        library.createCollection(
+            tag = sourceTag(),
+            useServer = useServer,
+            settings = now,
+            password = if (useServer) library.settingsStore.passwordFor(now) else "",
+            name = trimmed,
+            bookKey = pendingBook?.let { bookKeyOf(it) },
+        )
     }
 
     // 切换书库（本机 ↔ 服务器，或换服务器/目录）时重载收藏夹；旧请求结果丢弃。
     LaunchedEffect(
-        showServer,
+        source,
         settings.serverURLText,
         settings.normalizedFolderPath(),
         settings.isConfigured,
@@ -307,45 +302,65 @@ fun LibraryScreen(
         collections = emptyList()
         selectedCollectionId = null
         collectionError = null
-        if (showServer && !settings.isConfigured) return@LaunchedEffect
-        val result = runCatching { collectionStoreFor(null).load() }
-        if (sourceTag() != requested) return@LaunchedEffect
-        result.onSuccess { applyCollections(it, requested) }
-            .onFailure { collectionError = "收藏夹读取失败：${it.message ?: "未知错误"}" }
+        collectionBusy = false
+        if (source == com.leo.bookself.data.LibrarySource.SERVER && !settings.isConfigured) {
+            return@LaunchedEffect
+        }
+        val now = settingsNow()
+        library.loadCollections(
+            tag = requested,
+            useServer = usingServer,
+            settings = now,
+            password = if (usingServer) library.settingsStore.passwordFor(now) else "",
+        )
+    }
+
+    // 仓库回传的收藏夹结果：只接受当前书库标签，切库/离线切换后旧结果不会污染新列表。
+    LaunchedEffect(collectionRepoState, sourceTag()) {
+        val state = collectionRepoState ?: return@LaunchedEffect
+        if (state.tag != sourceTag()) return@LaunchedEffect
+        collectionBusy = state.busy
+        if (state.loaded) {
+            collections = state.collections
+            selectedCollectionId = selectedCollectionId?.takeIf { id -> state.collections.any { it.id == id } }
+        }
+        if (state.error != null) collectionError = state.error
+        if (state.created && !state.busy) {
+            showCreateCollection = false
+            createCollectionFor = null
+            newCollectionName = ""
+            collectionError = null
+        }
     }
 
     val importLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
-        if (uris.isNotEmpty() && !isImporting) {
-            isImporting = true
-            scope.launch {
-                try {
-                    val result = library.importer.importUris(uris)
-                    library.upsertImported(result.imported)
-                    val title = when {
-                        result.failures.isEmpty() -> "导入完成"
-                        result.imported.isNotEmpty() -> "已导入 ${result.imported.size} 本，部分文件失败"
-                        else -> "导入失败"
-                    }
-                    importNotice = ImportNotice(
-                        title = title,
-                        message = buildString {
-                            if (result.imported.isNotEmpty()) {
-                                append("成功导入 ${result.imported.size} 本。")
-                            }
-                            if (result.failures.isNotEmpty()) {
-                                if (isNotEmpty()) append("\n\n")
-                                append("失败 ${result.failures.size} 本：\n")
-                                append(result.failures.joinToString("\n"))
-                            }
-                        },
-                    )
-                } finally {
-                    isImporting = false
-                }
-            }
+        if (uris.isNotEmpty() && !importRunning) {
+            library.startImport(uris)
         }
+    }
+
+    // 导入结果由仓库返回（可能在页面已经离开之后）：回来时补弹一次结果。
+    LaunchedEffect(importResult) {
+        val result = importResult ?: return@LaunchedEffect
+        val title = when {
+            result.failures.isEmpty() -> "导入完成"
+            result.importedCount > 0 -> "已导入 ${result.importedCount} 本，部分文件失败"
+            else -> "导入失败"
+        }
+        importNotice = ImportNotice(
+            title = title,
+            message = buildString {
+                if (result.importedCount > 0) append("成功导入 ${result.importedCount} 本。")
+                if (result.failures.isNotEmpty()) {
+                    if (isNotEmpty()) append("\n\n")
+                    append("失败 ${result.failures.size} 本：\n")
+                    append(result.failures.joinToString("\n"))
+                }
+            },
+        )
+        library.clearImportResult()
     }
 
     val sourceBooks = if (usingServer) library.booksForCurrentServer(uiState.books)
@@ -359,6 +374,16 @@ fun LibraryScreen(
         }
     )
     val failure = if (usingServer) (uiState.remote as? RemoteState.Failed)?.message else null
+
+
+    // 来源恢复成服务器但这次启动还没刷新过（书架可能是空的）→ 自动拉一次。
+    LaunchedEffect(usingServer) {
+        if (usingServer && library.booksForCurrentServer(uiState.books).isEmpty() &&
+            uiState.remote is RemoteState.Idle
+        ) {
+            library.refreshRemoteLibrary()
+        }
+    }
 
     fun setListMode(value: Boolean) {
         isList = value
@@ -410,19 +435,32 @@ fun LibraryScreen(
                             }
                             DropdownMenu(expanded = showSources, onDismissRequest = { showSources = false }) {
                                 DropdownMenuItem(text = { Text("本机") }, onClick = {
-                                    showServer = false
+                                    library.setSource(com.leo.bookself.data.LibrarySource.LOCAL)
                                     filter = ShelfFilter.ALL
                                     selectedCollectionId = null
                                     showSources = false
                                 })
                                 if (settings.isConfigured) {
                                     DropdownMenuItem(text = { Text(serverLabel) }, onClick = {
-                                        showServer = true
+                                        library.setSource(com.leo.bookself.data.LibrarySource.SERVER)
                                         filter = ShelfFilter.ALL
                                         selectedCollectionId = null
                                         showSources = false
                                     })
                                 }
+                                // 口径说明：这里只筛选「书库」列表；首页三个分区始终跟随
+                                // 设置里当前激活的服务器（docs/PARITY.md）。
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            "只筛选书库；首页跟随当前服务器",
+                                            fontSize = 11.sp,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    },
+                                    enabled = false,
+                                    onClick = {},
+                                )
                             }
                         },
                         actions = {
@@ -436,15 +474,18 @@ fun LibraryScreen(
                                     DropdownMenuItem(
                                         text = {
                                             Text(
-                                                if (isImporting) "正在导入…" else "从「文件」导入",
+                                                if (importRunning) "正在导入…" else "从「文件」导入",
                                                 fontSize = 15.sp,
                                             )
                                         },
-                                        enabled = !isImporting,
+                                        enabled = !importRunning,
                                         onClick = {
                                             showImportMenu = false
                                             importLauncher.launch(
-                                                arrayOf("application/epub+zip", "application/pdf")
+                                                // 选择器不按 MIME 硬过滤：不少 DocumentProvider 把
+                                                // EPUB 报成 application/octet-stream 或空 MIME；
+                                                // 真正的类型校验在 ImportService 内按扩展名/文件头做。
+                                                arrayOf("*/*")
                                             )
                                         },
                                     )
@@ -516,18 +557,35 @@ fun LibraryScreen(
                 }
             }
 
+            // 服务器书库刷新中 / 本机书库还在读盘时，不要显示「这里还没有图书」：
+            // 用户会以为书被删/导入失败。
+            val loadingLibrary = !uiState.ready
+            val loadingServer = usingServer && uiState.remote is RemoteState.Loading
             if (visibleBooks.isEmpty()) {
                 item(span = { GridItemSpan(maxLineSpan) }) {
                     EmptyShelf(
-                        title = if (failure == null) "这里还没有图书" else "无法载入服务器书库",
-                        message = failure
-                            ?: "从「藏书」中选择其他分组，或导入新的图书。",
+                        title = when {
+                            loadingLibrary -> "正在载入书库…"
+                            loadingServer -> "正在载入服务器书库…"
+                            failure == null -> "这里还没有图书"
+                            else -> "无法载入服务器书库"
+                        },
+                        message = when {
+                            loadingLibrary -> "正在读取本机书库，请稍候。"
+                            loadingServer -> "正在从服务器读取图书列表，请稍候。"
+                            failure != null -> failure
+                            else -> "从「藏书」中选择其他分组，或导入新的图书。"
+                        },
                         extraMessage = if (failure != null) {
                             "到「设置」检查服务器与图书文件夹，然后点「从服务器刷新书库」。"
                         } else {
                             null
                         },
-                        icon = if (failure != null) Icons.Filled.Warning else Icons.Filled.Book,
+                        icon = when {
+                            loadingServer -> Icons.Filled.Book
+                            failure != null -> Icons.Filled.Warning
+                            else -> Icons.Filled.Book
+                        },
                         modifier = Modifier.padding(top = 64.dp),
                     )
                 }
@@ -542,8 +600,12 @@ fun LibraryScreen(
                     items = visibleBooks,
                     key = { _, book -> book.id },
                 ) { index, book ->
+                    // 真实封面按需拉取：格子被组合（真正滚到眼前）才去 SMB 取，刷新整库时不抓全库。
+                    LaunchedEffect(book.id) { library.requestRemoteCovers(listOf(book)) }
                     var needsDownload by remember(book.id) { mutableStateOf(false) }
-                    LaunchedEffect(book.id, book.remotePath) {
+                    // key 里带上 coverName：详情页「下载到本机」成功后会把封面写回书架，
+                    // 只监听 id/path 时这个 cell 不会重查，icloud 角标会一直残留。
+                    LaunchedEffect(book.id, book.remotePath, book.coverName) {
                         if (book.originResolved == BookOrigin.server) {
                             // touch = false：列表渲染只是探测，不能刷新缓存 LRU。
                             needsDownload = withContext(Dispatchers.IO) {
@@ -706,6 +768,15 @@ fun LibraryScreen(
                             "创建后会把《${book.title}》加入这个收藏夹。",
                             fontSize = 12.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 8.dp),
+                        )
+                    }
+                    // 失败原因就地显示在对话框内：对话框不关，用户知道为什么失败。
+                    collectionError?.let { message ->
+                        Text(
+                            message,
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.error,
                             modifier = Modifier.padding(top = 8.dp),
                         )
                     }

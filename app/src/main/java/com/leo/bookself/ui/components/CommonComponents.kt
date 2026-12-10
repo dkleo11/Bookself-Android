@@ -36,6 +36,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import com.leo.bookself.services.BookSyncState
@@ -233,6 +237,11 @@ fun BookOverflowMenu(
             modifier = Modifier
                 .size(width = touchWidth, height = touchHeight)
                 .clip(RoundedCornerShape(6.dp))
+                // onClickLabel 只是动作名，节点本身没名字，TalkBack 只读「双击以更多操作」。
+                .semantics {
+                    contentDescription = "${book.title} 更多操作"
+                    role = Role.Button
+                }
                 .clickable(onClickLabel = "更多操作") { expanded = true },
             contentAlignment = Alignment.Center,
         ) {

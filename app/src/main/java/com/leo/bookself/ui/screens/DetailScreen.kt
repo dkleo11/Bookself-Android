@@ -33,11 +33,12 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -54,10 +55,13 @@ import com.leo.bookself.design.RefDate
 import com.leo.bookself.model.Book
 import com.leo.bookself.model.BookFormat
 import com.leo.bookself.model.BookOrigin
+import com.leo.bookself.services.CoverStore
 import com.leo.bookself.ui.components.BookCover
 import com.leo.bookself.ui.components.HeaderCircleButton
 import com.leo.bookself.ui.components.isWideLayout
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * 详情 — cover over a cover-tinted gradient, centred title, filled capsule
@@ -73,6 +77,8 @@ fun DetailScreen(
 ) {
     val uiState by library.state.collectAsState()
     val current = uiState.books.firstOrNull { it.id == book.id } ?: book
+    // 详情页大封面：服务器书按需拉真实封面。
+    androidx.compose.runtime.LaunchedEffect(current.id) { library.requestRemoteCovers(listOf(current)) }
     val isWide = isWideLayout()
     val padding = BooksTheme.padding(isWide)
     val dark = MaterialTheme.colorScheme.background.luminance() < 0.5f
@@ -81,32 +87,64 @@ fun DetailScreen(
     val background = MaterialTheme.colorScheme.background
     val coverWidth = if (isWide) 232.dp else 196.dp
     val coverHeight = coverWidth * 1.5f
+    var showDownloadPrompt by remember { mutableStateOf(false) }
+    // 点「阅读」自动下载后，等仓库状态变 DONE 再进阅读页；失败清掉，不自动重试。
+    var pendingOpenAfterDownload by remember(current.id) { mutableStateOf(false) }
+    // 下载状态放在仓库（长生命周期）：离开详情页不会取消，重进页面还能看到「正在下载」。
+    val downloadStates by library.downloadStates.collectAsState()
+    val downloadState = downloadStates[book.id] ?: LibraryRepository.DownloadState.IDLE
+    val downloading = downloadState == LibraryRepository.DownloadState.RUNNING
     val actionTitle = when {
+        downloading -> "正在下载…"
         current.isFinished -> "重新阅读"
         current.progress > 0.0 -> "继续阅读"
         else -> "阅读"
     }
-    val scope = rememberCoroutineScope()
-    var downloading by remember { mutableStateOf(false) }
-    var downloadError by remember { mutableStateOf<String?>(null) }
-    var showDownloadPrompt by remember { mutableStateOf(false) }
     // 下载成功后本地立即放行阅读，不依赖 library 状态流是否恰好发射（封面未变时
     // StateFlow 会合并相等值，needsDownload 就永远不会重算）。
-    var downloadedNow by remember(book.id) { mutableStateOf(false) }
-    val needsDownload = !downloadedNow &&
-        current.originResolved == BookOrigin.server &&
-        library.parser.fileFor(current) == null
+    val downloadError = if (downloadState == LibraryRepository.DownloadState.FAILED) {
+        "下载失败，请重试"
+    } else null
+    // 未下载探测不能在组合里做 File.isFile（每次重组一次主线程磁盘 IO，还会误 touch
+    // 缓存 LRU）；用 produceState 在 IO 上按书/封面/下载状态重算一次。
+    val needsDownload by produceState(
+        initialValue = false,
+        current.id,
+        current.remotePath,
+        current.coverName,
+        downloadState,
+    ) {
+        value = if (downloadState == LibraryRepository.DownloadState.DONE) {
+            false
+        } else if (current.originResolved != BookOrigin.server) {
+            false
+        } else {
+            withContext(Dispatchers.IO) {
+                library.parser.cachedFile(current, touch = false) == null
+            }
+        }
+    }
+
+    // 自动下载完成后由这里进阅读页（下载状态在仓库里，离开页面也继续）。
+    LaunchedEffect(downloadState) {
+        when (downloadState) {
+            LibraryRepository.DownloadState.DONE -> {
+                if (pendingOpenAfterDownload) {
+                    pendingOpenAfterDownload = false
+                    library.markOpened(current)
+                    onRead(current)
+                }
+            }
+            LibraryRepository.DownloadState.FAILED -> {
+                // 失败一次就不自动重试：保持 PDF 占位，按钮回到「下载到本机」。
+                pendingOpenAfterDownload = false
+            }
+            else -> Unit
+        }
+    }
 
     fun startDownload() {
-        if (downloading) return
-        downloading = true
-        downloadError = null
-        scope.launch {
-            library.downloadBook(current)
-                .onSuccess { downloadedNow = true }
-                .onFailure { downloadError = "下载失败：${it.message ?: it.javaClass.simpleName}" }
-            downloading = false
-        }
+        library.startDownload(current)
     }
 
     Box(
@@ -173,7 +211,24 @@ fun DetailScreen(
                 Button(
                     onClick = {
                         if (needsDownload) {
-                            if (!downloading) showDownloadPrompt = true
+                            // C：用户真正打开的服务器 PDF 自动整本下载（只下载这一本），
+                            // 成功后由上面的 LaunchedEffect 进阅读页；失败过就只提示，
+                            // 不无限重试，用户可点「下载到本机」手动重来。
+                            if (!downloading) {
+                                val autoDownload = CoverStore.shouldAutoDownloadOnOpen(
+                                    format = current.format,
+                                    cached = false,
+                                    configured = library.settingsStore.settings.isConfigured,
+                                    previouslyFailed =
+                                        downloadState == LibraryRepository.DownloadState.FAILED,
+                                )
+                                if (autoDownload) {
+                                    pendingOpenAfterDownload = true
+                                    startDownload()
+                                } else {
+                                    showDownloadPrompt = true
+                                }
+                            }
                         } else {
                             library.markOpened(current)
                             onRead(current)

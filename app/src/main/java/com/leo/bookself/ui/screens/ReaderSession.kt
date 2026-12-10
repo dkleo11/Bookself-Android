@@ -11,12 +11,84 @@ import java.time.Instant
 internal fun readingPageChange(current: Int, target: Int, pageCount: Int): Int? =
     target.takeIf { it != current && it in 0 until pageCount }
 
+/**
+ * 这次落页是否应写阅读记录：只有用户主动翻页 / 跳转（UserTurn / UserJump）才写；
+ * 启动恢复、旋转重排、排版完成补落一律不写（iOS `ReaderPageLogic.canWriteProgress`
+ * 的 userMovedPage 口径）。
+ */
+internal fun pageChangePersistsRecord(origin: PageChangeOrigin): Boolean =
+    origin != PageChangeOrigin.Programmatic
+
+/**
+ * 一次落页的完整决定：落哪一页、算不算「用户动过页」、要不要写进度。
+ *
+ * 把三件事收成一个纯函数，是为了让「恢复记录 / 重排 / 排版完成补落」与「用户翻页」
+ * 走同一条闸门，不给程序化落页留下单独置位 `userMovedPage` 的机会（P2-19：
+ * 以前重排后的 scroll 回调把 0 偏移当成用户滚动，退出时反而把新排版页号写进记录）。
+ */
+internal data class PageLanding(
+    val index: Int,
+    val userMovedPage: Boolean,
+    val persistsRecord: Boolean,
+)
+
+/**
+ * 落页计划；目标与当前页相同或越界返回 null（调用方据此跳过，不写记录、不挪页）。
+ * [userMovedPage] 是「这次之前用户是否已经动过页」——程序化落页即使之前动过，
+ * 也只保留原值，不会因为重排本身再刷新一次进度。
+ */
+internal fun planPageLanding(
+    current: Int,
+    target: Int,
+    pageCount: Int,
+    origin: PageChangeOrigin,
+    userMovedPage: Boolean = false,
+): PageLanding? {
+    val next = readingPageChange(current, target, pageCount) ?: return null
+    val persists = pageChangePersistsRecord(origin)
+    return PageLanding(
+        index = next,
+        userMovedPage = userMovedPage || persists,
+        persistsRecord = persists,
+    )
+}
+
+/**
+ * 这次分页结果能不能接到 UI 上（换页 / 进备忘 / 落盘）。
+ *
+ * 不要把「取消」当成「排版失败」：取消是被新参数主动打断（P2-17），结果里 pages 为空，
+ * 接上去会让阅读器白白清页再等下一次重排；而失败（null / 空页）要保留上一份可读的页。
+ */
+internal fun acceptPaginationResult(result: com.leo.bookself.services.BookPaginator.Result?): Boolean =
+    result != null && !result.cancelled && result.pages.isNotEmpty()
+
+/** 只有用户自己翻页才计入 10 秒快速翻页窗口；跳转 / 程序化落页都不计。 */
+internal fun pageChangeCountsForRewind(origin: PageChangeOrigin): Boolean =
+    origin == PageChangeOrigin.UserTurn
+
+/**
+ * 记录 → 打开时的页下标（0 基）。
+ *
+ * `BookRecord.page` 是 `Int?`、`progress` 是 `Double = 0.0`（不可空），所以「老记录没有
+ * 进度字段」与「新书进度就是 0」在数据上不可区分。判据只能取一致性：
+ *
+ *  - `progress == 0` 且 `page > 1` → **不自洽**。新下载的书刚建记录（只有页码、没有进度）、
+ *    服务器/迁移写坏记录（页码写满但进度留 0）都是这个形态；此时信页码会把新书直接
+ *    落在末页（实测 356/356）。一律落第 1 页。
+ *  - `progress == 0` 且 `page <= 1` → 真的停在开头的老记录，按页码落首段（等价第 1 页）。
+ *  - `progress > 0` → 页码越界，或页码与进度算出的页相差超过 1.5 页（排版变了、记录被
+ *    别的设备写过），都不自洽，退回进度。
+ */
 internal fun restoreReadingPage(pageNumber: Int?, progress: Double, pageCount: Int): Int {
     val count = pageCount.coerceAtLeast(1)
     val fraction = if (progress.isFinite()) progress.coerceIn(0.0, 1.0) else 0.0
     if (pageNumber != null && pageNumber > 0) {
-        if (fraction == 0.0) return (pageNumber - 1).coerceAtMost(count - 1)
-        if (pageNumber <= count && kotlin.math.abs(pageNumber.toDouble() - fraction * count) <= 1.5) {
+        if (fraction == 0.0) {
+            // 只有「进度 0 且就停在第 1 页」才认页码；page > 1 一律视为新书/污染记录。
+            if (pageNumber <= 1) return 0
+        } else if (pageNumber <= count &&
+            kotlin.math.abs(pageNumber.toDouble() - fraction * count) <= 1.5
+        ) {
             return pageNumber - 1
         }
     }
@@ -108,7 +180,12 @@ internal fun bookmarkPageNumber(bookmark: BookBookmark): Int? {
 internal fun isBookmarked(bookmarks: List<BookBookmark>, pageIndex: Int): Boolean =
     bookmarks.any { bookmarkPageNumber(it) == pageNumberForIndex(pageIndex) }
 
-internal data class BookmarkToggle(val bookmarks: List<BookBookmark>, val removed: Boolean)
+internal data class BookmarkToggle(
+    val bookmarks: List<BookBookmark>,
+    val removed: Boolean,
+    /** 被删掉的书签 id：调用方据此写删除墓碑，否则另一台设备会把它们并集回来（删除复活）。 */
+    val removedIds: List<String> = emptyList(),
+)
 
 /** 切换当前页书签；同一页的重复书签一并清掉（老数据会留下 page 为 null 的同页项）。 */
 internal fun toggleBookmark(bookmarks: List<BookBookmark>, pageIndex: Int): BookmarkToggle =
@@ -132,7 +209,11 @@ internal fun toggleBookmark(
     val page = pageNumberForIndex(pageIndex)
     val matches = bookmarks.filter { pageOf(it) == pageIndex }
     return if (matches.isNotEmpty()) {
-        BookmarkToggle(bookmarks.filterNot { pageOf(it) == pageIndex }, removed = true)
+        BookmarkToggle(
+            bookmarks.filterNot { pageOf(it) == pageIndex },
+            removed = true,
+            removedIds = matches.map { it.id },
+        )
     } else {
         BookmarkToggle(
             bookmarks + BookBookmark(locator = locator ?: "page:$page", page = page, label = "第 $page 页"),

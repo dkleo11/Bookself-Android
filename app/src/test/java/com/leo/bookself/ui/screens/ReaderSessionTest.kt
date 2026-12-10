@@ -31,7 +31,37 @@ class ReaderSessionTest {
     @Test fun restorePositionAcrossLayouts() {
         assertEquals(99, restoreReadingPage(300, 0.5, 200))
         assertEquals(119, restoreReadingPage(20, 0.6, 200))
-        assertEquals(29, restoreReadingPage(30, 0.0, 100))
+        // progress 为 0 却记着第 30 页：新书 / 污染记录形态，落第 1 页（旧实现返回 29）。
+        assertEquals(0, restoreReadingPage(30, 0.0, 100))
+    }
+
+    // ---------------------------------------------------------- 打开时落页判据
+
+    @Test
+    fun brandNewBookWithoutRecordStartsAtFirstPage() {
+        assertEquals(0, restoreReadingPage(pageNumber = null, progress = 0.0, pageCount = 356))
+    }
+
+    @Test
+    fun zeroProgressWithLastPageNumberDoesNotLandOnTheLastPage() {
+        // 实测《社会的麦当劳化》：新下载 PDF 记录里 page=356 / progress=0，曾直接落 356/356。
+        assertEquals(0, restoreReadingPage(pageNumber = 356, progress = 0.0, pageCount = 356))
+        // 页码没到末页但 > 1，同样不自洽。
+        assertEquals(0, restoreReadingPage(pageNumber = 2, progress = 0.0, pageCount = 356))
+        // 真的停在开头的老记录仍落首段。
+        assertEquals(0, restoreReadingPage(pageNumber = 1, progress = 0.0, pageCount = 356))
+    }
+
+    @Test
+    fun pageNumberConsistentWithProgressIsTrusted() {
+        // 0.5 × 400 = 200 → 第 200 页（下标 199）。
+        assertEquals(199, restoreReadingPage(pageNumber = 200, progress = 0.5, pageCount = 400))
+    }
+
+    @Test
+    fun outOfRangePageNumberFallsBackToProgress() {
+        // 旧排版 500 页的记录配 356 页的书：越界 → 按 progress 0.25 落第 89 页（下标 88）。
+        assertEquals(88, restoreReadingPage(pageNumber = 500, progress = 0.25, pageCount = 356))
     }
 
 
@@ -113,6 +143,7 @@ class ReaderSessionTest {
         val result = toggleBookmark(listOf(legacy), pageIndex = 6)
         assertTrue(result.removed)
         assertTrue(result.bookmarks.isEmpty())
+        assertEquals(listOf(legacy.id), result.removedIds)
     }
 
     @Test
@@ -137,6 +168,8 @@ class ReaderSessionTest {
         val result = toggleBookmark(listOf(first, second), pageIndex = 6)
         assertTrue(result.removed)
         assertTrue(result.bookmarks.isEmpty())
+        // 被删书签的 id 必须交回调用方，否则写不出删除墓碑（跨端会复活）。
+        assertEquals(listOf(first.id, second.id), result.removedIds)
     }
 
     // ---------------------------------------------------------- 跨排版续读 / 书签
@@ -314,5 +347,103 @@ class ReaderSessionTest {
             readerLifecycleActions("ON_START"),
         )
         assertTrue(readerLifecycleActions("ON_CREATE").isEmpty())
+    }
+
+    // ---------------------------------------------------------- 落页来源
+
+    @Test
+    fun programmaticLandingsNeverPersistRecord() {
+        // 启动恢复 / 旋转重排 / 排版完成补落：写回记录会把旧排版的页号当成
+        // 用户位置（最典型的是越界夹到最后一页 → 100% → 已读完）。
+        assertTrue(!pageChangePersistsRecord(PageChangeOrigin.Programmatic))
+    }
+
+    @Test
+    fun userTurnsAndJumpsPersistRecord() {
+        assertTrue(pageChangePersistsRecord(PageChangeOrigin.UserTurn))
+        assertTrue(pageChangePersistsRecord(PageChangeOrigin.UserJump))
+    }
+
+    @Test
+    fun onlyUserTurnsCountTowardsRewindWindow() {
+        assertTrue(pageChangeCountsForRewind(PageChangeOrigin.UserTurn))
+        // 目录/内链/搜索/进度条/页码/回跳都不计入快速翻页窗口。
+        assertTrue(!pageChangeCountsForRewind(PageChangeOrigin.UserJump))
+        assertTrue(!pageChangeCountsForRewind(PageChangeOrigin.Programmatic))
+    }
+
+    // ---------------------------------------------------------- 落页闸门（P2-19）
+
+    @Test
+    fun repaginationLandingNeverDirtiesUserMovedPage() {
+        // 改字号/旋转后的落页是程序化的：即使新排版页号变了，也不算用户动过页。
+        // 以前重排后的滚动回调把「程序化清零偏移」当成用户滚动，退出时反而写进度。
+        val landing = planPageLanding(
+            current = 12,
+            target = 9,
+            pageCount = 40,
+            origin = PageChangeOrigin.Programmatic,
+            userMovedPage = false,
+        )!!
+        assertEquals(9, landing.index)
+        assertFalse(landing.userMovedPage)
+        assertFalse(landing.persistsRecord)
+    }
+
+    @Test
+    fun repaginationKeepsEarlierUserMoveWithoutRefreshingProgress() {
+        // 用户先翻了几页再改字号：闸门保持「动过页」，但这次落页本身不写记录。
+        val landing = planPageLanding(
+            current = 30,
+            target = 24,
+            pageCount = 60,
+            origin = PageChangeOrigin.Programmatic,
+            userMovedPage = true,
+        )!!
+        assertTrue(landing.userMovedPage)
+        assertFalse(landing.persistsRecord)
+    }
+
+    @Test
+    fun userTurnDirtyAndPersistsThroughTheSameGate() {
+        val landing = planPageLanding(3, 4, 20, PageChangeOrigin.UserTurn)!!
+        assertTrue(landing.userMovedPage)
+        assertTrue(landing.persistsRecord)
+    }
+
+    @Test
+    fun landingOnSamePageOrOutOfRangeIsANoOp() {
+        // 同页/越界：不出计划，调用方据此跳过（不写记录、不压回跳栈）。
+        assertNull(planPageLanding(5, 5, 20, PageChangeOrigin.UserTurn))
+        assertNull(planPageLanding(5, -1, 20, PageChangeOrigin.UserTurn))
+        assertNull(planPageLanding(5, 20, 20, PageChangeOrigin.UserTurn))
+    }
+
+    // ---------------------------------------------------------- 分页结果闸门（P2-17）
+
+    @Test
+    fun cancelledPaginationIsNotAcceptedEvenThoughItHasAResult() {
+        val cancelled = com.leo.bookself.services.BookPaginator.Result(
+            pages = emptyList(),
+            chapterStartPage = emptyList(),
+            lineHeightPx = 0f,
+            cancelled = true,
+        )
+        assertFalse(acceptPaginationResult(cancelled))
+        assertFalse(acceptPaginationResult(null))
+
+        val usable = com.leo.bookself.services.BookPaginator.Result(
+            pages = listOf(
+                com.leo.bookself.services.ReaderPage(
+                    chapterIndex = 0,
+                    chapterTitle = "第一章",
+                    pageInChapter = 0,
+                    pagesInChapter = 1,
+                    text = "正文",
+                )
+            ),
+            chapterStartPage = listOf(0),
+        )
+        assertTrue(acceptPaginationResult(usable))
     }
 }

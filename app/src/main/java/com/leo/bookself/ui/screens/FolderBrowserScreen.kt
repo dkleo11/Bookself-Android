@@ -58,15 +58,23 @@ fun FolderBrowserScreen(
     smb: SmbClient,
     onBack: () -> Unit,
     onSelect: (String) -> Unit,
+    /** 编辑某台（可能不是当前的）服务器时传入它的草稿配置；默认浏览当前配置。 */
+    profile: com.leo.bookself.model.ServerSettings? = null,
+    /** 与 profile 配套的密码；默认读当前服务器已保存的密码。 */
+    overridePassword: String? = null,
 ) {
-    val settings = settingsStore.settings
+    val settings = profile ?: settingsStore.settings
+    val password = overridePassword ?: settingsStore.password
     val initialPath = settings.normalizedFolderPath()
     var path by rememberSaveable(initialPath) { mutableStateOf(initialPath) }
     var retry by remember { mutableStateOf(0) }
     var loadedPath by remember { mutableStateOf<String?>(null) }
     val canGoBack = path != initialPath && path.startsWith(initialPath.trimEnd('/') + "/")
     val parent = { path = path.substringBeforeLast('/', "").ifEmpty { "/" } }
-    BackHandler(enabled = canGoBack, onBack = parent)
+    // 返回键与左上角箭头走同一条路：能向上就上一层，否则退出选择器回到编辑页。
+    // 原来只在「能向上」时注册，根目录按返回会直落 NavHost 把整个设置页弹出，
+    // 服务器编辑草稿（serverView 是 remember）随之丢失。
+    BackHandler { if (canGoBack) parent() else onBack() }
     var entries by remember { mutableStateOf<List<RemoteEntry>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -78,7 +86,7 @@ fun FolderBrowserScreen(
         error = null
         try {
             val all = withContext(Dispatchers.IO) {
-                smb.list(settings, settingsStore.password, requestedPath)
+                smb.list(settings, password, requestedPath)
             }
             entries = all.filter { it.isDirectory }.sortedBy { it.name.lowercase() }
             loadedPath = requestedPath

@@ -183,6 +183,9 @@ class UpdateChecker(context: Context) {
         const val KEY_AUTO = "autoUpdateCheck"
         const val KEY_LAST_CHECK = "updateLastCheckAt"
         const val KEY_PROMPTED = "updatePromptedVersion"
+        /** 用户可编辑的软件源 / 发布页；键缺失时用官方地址，显式清空则不请求网络。 */
+        const val KEY_FEED_URL = "updateFeedUrl"
+        const val KEY_RELEASE_PAGE_URL = "updateReleasePageUrl"
     }
 
     data class Prompt(
@@ -222,13 +225,26 @@ class UpdateChecker(context: Context) {
         prefs.edit().putBoolean(KEY_AUTO, enabled).apply()
     }
 
-    /** 当前生效的软件源：官方地址硬编码，设置里不可更改。 */
+    /**
+     * 当前生效的软件源：设置页可编辑（`updateFeedUrl`）。
+     *
+     * 键不存在 → 官方默认地址；用户显式清空成空串 → 视为「未配置更新源」，
+     * 自动检查与手动检查都不发任何网络请求，状态行显示原因。
+     */
     val feedUrl: String
-        get() = OFFICIAL_FEED_URL
+        get() = prefs.getString(KEY_FEED_URL, null)?.trim() ?: OFFICIAL_FEED_URL
 
-    /** 发布页（硬编码官方地址；弹窗「前往下载」跳这里）。 */
+    fun setFeedUrl(value: String) {
+        prefs.edit().putString(KEY_FEED_URL, value.trim()).apply()
+    }
+
+    /** 发布页（设置页可编辑；弹窗「前往下载」跳这里）。 */
     val releasePageUrl: String
-        get() = OFFICIAL_RELEASE_PAGE_URL
+        get() = prefs.getString(KEY_RELEASE_PAGE_URL, null)?.trim() ?: OFFICIAL_RELEASE_PAGE_URL
+
+    fun setReleasePageUrl(value: String) {
+        prefs.edit().putString(KEY_RELEASE_PAGE_URL, value.trim()).apply()
+    }
 
     val versionName: String
         get() = runCatching {
@@ -252,9 +268,13 @@ class UpdateChecker(context: Context) {
         _prompt.value = null
     }
 
-    /** 自动检查（启动 / 回前台调用）：开关关闭或处于节流窗口时直接跳过。 */
+    /** 自动检查（启动 / 回前台调用）：开关关闭、未配置软件源或处于节流窗口时直接跳过。 */
     suspend fun checkIfDue() {
         if (busy.get()) return
+        if (feedUrl.isBlank()) {
+            _lastOutcome.value = "未配置更新源，未发起更新检查。"
+            return
+        }
         val last = if (prefs.contains(KEY_LAST_CHECK)) prefs.getLong(KEY_LAST_CHECK, 0L) else null
         if (!UpdateLogic.isDue(last, System.currentTimeMillis(), autoCheckEnabled, AUTO_INTERVAL_MS)) return
         runCheck()
@@ -270,6 +290,12 @@ class UpdateChecker(context: Context) {
         try {
             val url = feedUrl
             _checking.value = true
+            if (url.isBlank()) {
+                // 「未配置更新源」不是网络失败：不 fetch、不记录节流时间。
+                val message = "未配置更新源，未发起更新检查。"
+                _lastOutcome.value = message
+                return ManualResult.Failed(message)
+            }
             // 先落检查时间再发请求：无论成败，节流窗口都从这次尝试算起。
             prefs.edit().putLong(KEY_LAST_CHECK, System.currentTimeMillis()).apply()
             return try {
@@ -307,6 +333,9 @@ class UpdateChecker(context: Context) {
                 val message = "更新源返回 HTTP ${error.code}，请稍后重试。"
                 _lastOutcome.value = message
                 ManualResult.Failed(message)
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                // 取消不是网络失败：离开设置页 / 协程收尾时不能把取消写成「检查失败」。
+                throw error
             } catch (error: Exception) {
                 val message = "暂时无法检查更新，请确认网络后重试。"
                 _lastOutcome.value = message

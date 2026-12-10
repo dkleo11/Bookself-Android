@@ -13,6 +13,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -42,10 +44,11 @@ import java.io.File
 @Composable
 fun BookCover(book: Book, modifier: Modifier = Modifier) {
     val context = LocalContext.current
-    val coverName = book.coverName
-    if (coverName != null && CoverStore.coverFileExists(context, coverName)) {
+    // 封面名还在但文件被清掉时等同于没有封面，PDF 同样显示占位。
+    val usableCoverName = book.coverName?.takeIf { CoverStore.coverFileExists(context, it) }
+    if (usableCoverName != null) {
         AsyncImage(
-            model = File(CoverStore.fileFor(context, coverName).absolutePath),
+            model = File(CoverStore.fileFor(context, usableCoverName).absolutePath),
             contentDescription = book.title,
             contentScale = ContentScale.Crop,
             modifier = modifier
@@ -53,12 +56,22 @@ fun BookCover(book: Book, modifier: Modifier = Modifier) {
                 .background(MaterialTheme.colorScheme.surfaceVariant),
         )
     } else {
-        GeneratedCover(book.title, book.author, modifier)
+        GeneratedCover(
+            title = book.title,
+            author = book.author,
+            modifier = modifier,
+            showPdfBadge = CoverStore.showsPDFPlaceholder(book.format, usableCoverName),
+        )
     }
 }
 
 @Composable
-fun GeneratedCover(title: String, author: String, modifier: Modifier = Modifier) {
+fun GeneratedCover(
+    title: String,
+    author: String,
+    modifier: Modifier = Modifier,
+    showPdfBadge: Boolean = false,
+) {
     val (start, end) = BooksTheme.palette(title)
     BoxWithConstraints(
         modifier = modifier
@@ -66,8 +79,11 @@ fun GeneratedCover(title: String, author: String, modifier: Modifier = Modifier)
             .background(Brush.linearGradient(listOf(start, end))),
     ) {
         val widthDp = maxWidth.value.takeIf { it.isFinite() && it > 1f } ?: 100f
+        val heightDp = maxHeight.value.takeIf { it.isFinite() && it > 1f } ?: 150f
         val titleSize = (widthDp * 0.115f).coerceAtLeast(11f)
         val authorSize = (widthDp * 0.072f).coerceAtLeast(8f)
+        // 列表小缩略图（约 52×78dp）放不下图标 + 书名 + 作者：只显示 PDF 图标与角标。
+        val compact = heightDp < 100f
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -75,32 +91,73 @@ fun GeneratedCover(title: String, author: String, modifier: Modifier = Modifier)
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
         ) {
-            Text(
-                text = title,
-                color = Color.White,
-                fontSize = titleSize.sp,
-                lineHeight = (titleSize * 1.3f).sp,
-                fontWeight = FontWeight.SemiBold,
-                textAlign = TextAlign.Center,
-                maxLines = 5,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Spacer(Modifier.height(6.dp))
-            Box(
-                Modifier
-                    .fillMaxWidth(0.28f)
-                    .height(1.dp)
-                    .background(Color.White.copy(alpha = 0.35f))
-            )
-            Spacer(Modifier.height(6.dp))
-            Text(
-                text = author,
-                color = Color.White.copy(alpha = 0.85f),
-                fontSize = authorSize.sp,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                textAlign = TextAlign.Center,
-            )
+            if (showPdfBadge) {
+                Box(
+                    modifier = Modifier
+                        .size((widthDp * 0.30f).coerceAtLeast(18f).dp)
+                        .background(
+                            Color.Black.copy(alpha = 0.22f),
+                            RoundedCornerShape((widthDp * 0.06f).dp),
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.PictureAsPdf,
+                        contentDescription = "PDF 尚未下载",
+                        tint = Color.White,
+                        modifier = Modifier.size((widthDp * 0.20f).coerceAtLeast(12f).dp),
+                    )
+                }
+                Spacer(Modifier.height((widthDp * 0.045f).coerceAtLeast(4f).dp))
+            }
+            if (!compact) {
+                Text(
+                    text = title,
+                    color = Color.White,
+                    fontSize = titleSize.sp,
+                    lineHeight = (titleSize * 1.3f).sp,
+                    fontWeight = FontWeight.SemiBold,
+                    textAlign = TextAlign.Center,
+                    maxLines = if (showPdfBadge) 4 else 5,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(6.dp))
+                Box(
+                    Modifier
+                        .fillMaxWidth(0.28f)
+                        .height(1.dp)
+                        .background(Color.White.copy(alpha = 0.35f))
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = author,
+                    color = Color.White.copy(alpha = 0.85f),
+                    fontSize = authorSize.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center,
+                )
+            }
+        }
+        if (showPdfBadge) {
+            Surface(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding((widthDp * 0.05f).coerceAtLeast(3f).dp),
+                shape = CircleShape,
+                color = Color.Black.copy(alpha = 0.35f),
+                contentColor = Color.White,
+            ) {
+                Text(
+                    text = "PDF",
+                    fontSize = (widthDp * 0.075f).coerceAtLeast(9f).sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(
+                        horizontal = (widthDp * 0.07f).coerceAtLeast(4f).dp,
+                        vertical = (widthDp * 0.028f).coerceAtLeast(1.5f).dp,
+                    ),
+                )
+            }
         }
     }
 }

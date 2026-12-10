@@ -2,15 +2,23 @@ package com.leo.bookself
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -24,10 +32,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -35,7 +47,9 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.leo.bookself.data.LibraryRepository
+import com.leo.bookself.design.BooksTheme
 import com.leo.bookself.services.UpdateChecker
+import com.leo.bookself.ui.components.EmptyShelf
 import com.leo.bookself.ui.screens.DetailScreen
 import com.leo.bookself.ui.screens.FolderBrowserScreen
 import com.leo.bookself.ui.screens.HomeScreen
@@ -135,14 +149,25 @@ fun BookselfRoot(
                     arguments = listOf(navArgument("bookId") { type = NavType.StringType }),
                 ) { entry ->
                     val bookId = entry.arguments?.getString("bookId").orEmpty()
-                    val book = repository.bookById(bookId)
-                    if (book != null) {
+                    // 书库状态一变（服务器刷新 / 切目录 / 换 profile）就重算：书被移除时
+                    // 这条路由必须自己有出口，不能只剩背景（P2-33）。
+                    val ui by repository.state.collectAsState()
+                    val book = repository.accessibleBooks(ui.books).firstOrNull { it.id == bookId }
+                    if (!ui.ready) {
+                        // 冷启动 / 进程被回收后书库还没读完：不能先判「书不在书库」，
+                        // 否则每次恢复详情路由都会闪一下空态。
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator()
+                        }
+                    } else if (book != null) {
                         DetailScreen(
                             book = book,
                             library = repository,
                             onBack = { nav.popBackStack() },
                             onRead = { b -> nav.navigate("reader/${b.id}") },
                         )
+                    } else {
+                        MissingBookRoute(onBack = { nav.popBackStack() })
                     }
                 }
                 composable(
@@ -174,6 +199,37 @@ fun BookselfRoot(
     }
 
     UpdateAlert(updateChecker)
+}
+
+/**
+ * 详情路由的空态（P2-33）：书因服务器刷新、切目录、换 profile 而不再可访问时，
+ * 以前这条路由整块空白（底栏也隐藏），用户只能靠系统返回键退出。这里给标题、原因与
+ * 「返回书库」按钮，和书库空态用同一套 EmptyShelf 外观。
+ */
+@Composable
+private fun MissingBookRoute(onBack: () -> Unit) {
+    Column(
+        modifier = Modifier.fillMaxSize().padding(horizontal = 24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        EmptyShelf(
+            title = "这本书已不在书库",
+            message = "可能已被服务器刷新移除，或属于另一个服务器配置。",
+            extraMessage = "返回书库后会重新载入当前服务器的书架。",
+        )
+        Spacer(Modifier.height(20.dp))
+        Button(
+            onClick = onBack,
+            shape = RoundedCornerShape(22.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = BooksTheme.accent,
+                contentColor = Color.White,
+            ),
+        ) {
+            Text("返回书库", fontWeight = FontWeight.SemiBold)
+        }
+    }
 }
 
 /// 「发现新版本」弹窗：只提示，不下载。「前往下载」固定跳官方发布页。

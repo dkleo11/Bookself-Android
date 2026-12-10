@@ -70,31 +70,45 @@ object ReaderTypefaces {
         return file.takeIf { it.isFile }
     }
 
-    fun load(context: Context, requestedId: String?, bold: Boolean): Loaded {
+    fun load(context: Context, requestedId: String?, bold: Boolean): Loaded =
+        load(context, requestedId, bold, fallbackAllowed = true)
+
+    private fun load(context: Context, requestedId: String?, bold: Boolean, fallbackAllowed: Boolean): Loaded {
         val plan = planFor(context, requestedId)
         val key = CacheKey(plan.effectiveId, bold)
         cache[key]?.let { if (!it.isFallback) return it }
         val option = ReaderFonts.option(plan.effectiveId) ?: ReaderFonts.option(ReaderFonts.DEFAULT_ID)!!
+        val imported = if (plan.source == ReaderFontSource.Imported) importedFile(context, option) else null
+        if (plan.source == ReaderFontSource.Imported && imported == null) {
+            // `importedIds()` 与 `importedFile()` 之间存在 TOCTOU：字体文件被清缓存 / 迁移
+            // 删掉后，原来的 `!!` 会在开书瞬间抛 NPE。退回默认字体重来一次；默认字体
+            // 文件也缺时直接用系统字体，绝不因为一个可选装饰崩掉阅读页。
+            if (fallbackAllowed) return load(context, ReaderFonts.DEFAULT_ID, bold, fallbackAllowed = false)
+            return Loaded(
+                plan = plan,
+                typeface = if (bold) Typeface.create("sans-serif", Typeface.BOLD) else Typeface.SANS_SERIF,
+                faceName = option.faceName,
+                sourceLabel = "系统默认字体（字体文件已丢失）",
+                filePath = null,
+            )
+        }
         val base: Typeface = when (plan.source) {
             ReaderFontSource.Bundled -> Typeface.createFromAsset(context.assets, option.assetPath!!)
-            ReaderFontSource.Imported -> {
-                val file = importedFile(context, option)!!
-                Typeface.createFromFile(file)
-            }
+            ReaderFontSource.Imported -> Typeface.createFromFile(imported!!)
             ReaderFontSource.SystemFamily, ReaderFontSource.SystemDefault ->
                 Typeface.create(option.systemFamily ?: "sans-serif", Typeface.NORMAL)
         }
         val typeface = if (bold) Typeface.create(base, Typeface.BOLD) else base
         val filePath = when (plan.source) {
             ReaderFontSource.Bundled -> "asset://${option.assetPath}"
-            ReaderFontSource.Imported -> importedFile(context, option)?.absolutePath
+            ReaderFontSource.Imported -> imported?.absolutePath
             else -> null
         }
         val faceName = when {
             plan.source == ReaderFontSource.Bundled ->
                 faceNameOf { context.assets.open(option.assetPath!!).use { it.readBytes() } } ?: option.faceName
             plan.source == ReaderFontSource.Imported ->
-                faceNameOf { (filePath?.let(::File) ?: error("missing")).readBytes() } ?: option.faceName
+                faceNameOf { imported!!.readBytes() } ?: option.faceName
             else -> option.faceName
         }
         val loaded = Loaded(
@@ -130,6 +144,9 @@ object ReaderTypefaces {
             val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
                 ?: return ImportResult.Failed("读不到字体文件")
             if (bytes.size < 4096) return ImportResult.Failed("字体文件过小，不是有效字体")
+            if (!isSupportedFontFormat(bytes)) {
+                return ImportResult.Failed("不支持这个字体格式，请选 TTF / OTF / TTC（字体集合）")
+            }
             val info = FontNameTable.read(bytes)
             if (info.familyName.isBlank()) return ImportResult.Failed("字体文件缺少 name 表，无法核对")
             if (!ReaderFonts.matchesTargetFamily(optionId, info.familyName)) {
@@ -139,8 +156,8 @@ object ReaderTypefaces {
             val file = File(dir, target)
             val temp = File(dir, "$target.tmp")
             temp.writeBytes(bytes)
-            val probe = Typeface.createFromFile(temp)
-            if (probe == null) return ImportResult.Failed("字体无法解析")
+            runCatching { Typeface.createFromFile(temp) }.getOrNull()
+                ?: return ImportResult.Failed("字体无法解析（Android 只支持 TTF/OTF/TTC 字面）")
             if (!temp.renameTo(file)) {
                 file.writeBytes(bytes)
                 temp.delete()
@@ -150,6 +167,19 @@ object ReaderTypefaces {
         }.getOrElse { error ->
             ImportResult.Failed(error.message ?: "导入失败")
         }
+    }
+
+    /**
+     * Android `Typeface.createFromFile` 真正认得的是 SFNT 容器：TrueType/OpenType
+     * （`0x00010000` / `OTTO` / `true` / `typ1`）与字体集合（`ttcf`）。
+     * 文件扩展名不可靠（.ttf 也可能是坏文件，.otf/.ttc 也能直接读），所以按内容头判定；
+     * WOFF/WOFF2 不在支持范围，直接给出可理解的失败文案。
+     */
+    private fun isSupportedFontFormat(bytes: ByteArray): Boolean {
+        if (bytes.size < 4) return false
+        val tag = String(bytes.copyOfRange(0, 4), Charsets.US_ASCII)
+        if (tag == "OTTO" || tag == "ttcf" || tag == "true" || tag == "typ1") return true
+        return bytes[0].toInt() == 0 && bytes[1].toInt() == 1 && bytes[2].toInt() == 0 && bytes[3].toInt() == 0
     }
 
     private inline fun faceNameOf(bytes: () -> ByteArray): String? = runCatching {

@@ -42,6 +42,13 @@ data class Book(
     var blurb: String = "",
     var language: String = "zh",
     var progressBeforeFinish: Double? = null,
+    /**
+     * 「已读完/未读完」状态的最后修改时间（2001 起秒数，与其它日期一致）。
+     * 只有服务器书会随 home.json 的 `updatedAt` 跨端同步；本机书保持本机。
+     * 普通翻页只刷新 [lastOpened]，不碰这个时间，另一台设备更晚的完成状态
+     * 才不会被自己的普通阅读覆盖。
+     */
+    var finishedUpdatedAt: Double? = null,
     var origin: BookOrigin? = null,
     var remoteShelfIdentity: String? = null,
 ) {

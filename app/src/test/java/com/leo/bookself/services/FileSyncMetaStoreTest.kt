@@ -75,4 +75,46 @@ class FileSyncMetaStoreTest {
         val unsafe = FileSyncMetaStore.fileName("../../etc/passwd")
         assertTrue(unsafe.none { it == '/' || it == '.' })
     }
+
+    /**
+     * 并发写同一个 pending：固定临时名 `x.json.tmp` 会互相截断，rename 后把半份 JSON
+     * 变成正式文件（下次同步读到坏数据等于丢进度）。每次写必须用唯一临时名 + 原子替换。
+     */
+    @Test
+    fun concurrentPendingWritesLeaveOneCompletePayload() {
+        val root = Files.createTempDirectory("syncmeta-concurrent").toFile()
+        val key = "00112233445566778899aabb"
+        val store = FileSyncMetaStore(root)
+        val writers = 6
+        val rounds = 15
+        val payloads = (0 until writers).map { writer ->
+            record(progress = (writer + 1) / 100.0)
+                .copy(title = "书-$writer", deviceName = "device-$writer")
+        }
+        val ready = java.util.concurrent.CountDownLatch(writers)
+        val start = java.util.concurrent.CountDownLatch(1)
+        val done = java.util.concurrent.CountDownLatch(writers)
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(writers)
+        repeat(writers) { writer ->
+            pool.execute {
+                ready.countDown()
+                start.await()
+                repeat(rounds) { store.writePending(key, PendingEdit(payloads[writer], "boom", "2026-01-01T00:00:01Z")) }
+                done.countDown()
+            }
+        }
+        assertTrue(ready.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        start.countDown()
+        assertTrue(done.await(30, java.util.concurrent.TimeUnit.SECONDS))
+        pool.shutdownNow()
+
+        val pending = FileSyncMetaStore(root).readPending(key)
+        assertNotNull(pending)
+        val titles = payloads.map { it.title }
+        assertTrue("必须是一份完整写入的 payload：${pending!!.record}", pending.record.title in titles)
+        assertEquals("boom", pending.reason)
+        val leftovers = java.io.File(root, "pending").listFiles().orEmpty()
+            .filter { it.name.endsWith(".tmp") }
+        assertTrue("临时文件必须清理干净：$leftovers", leftovers.isEmpty())
+    }
 }

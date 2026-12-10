@@ -1,6 +1,7 @@
 package com.leo.bookself.services
 
 import android.content.Context
+import com.leo.bookself.data.AtomicJsonFile
 import com.leo.bookself.model.BookRecord
 import com.leo.bookself.model.cleanRecord
 import com.leo.bookself.model.iso8601Parse
@@ -37,14 +38,28 @@ class LocalRecordStore(context: Context) {
     }
 
     /** 只读记录文件，不触发旧 UserDefaults 迁移（saveRecord 内部使用，避免递归）。 */
-    private fun readRecordFile(bookId: String): BookRecord? =
-        runCatching {
-            json.decodeFromString<BookRecord>(fileFor(bookId).readText())
-        }.getOrNull()
-
-    fun saveRecord(record: BookRecord) {
-        synchronized(writeLock) {
+    private fun readRecordFile(bookId: String): BookRecord? {
+        val file = fileFor(bookId)
+        if (!file.isFile) return null
+        return runCatching {
+            json.decodeFromString<BookRecord>(file.readText())
+        }.getOrElse { error ->
+            // 「文件损坏」与「没有记录」不能合并成同一个 null：前者若被当成空起点，
+            // 下一次翻页就把原记录整条覆盖，进度静默清零。归档留现场，本次返回 null
+            // 让调用方回退到服务器/镜像。
+            android.util.Log.e("Bookself", "本机记录损坏，已归档：${file.name}", error)
             runCatching {
+                file.renameTo(File(dir, "${file.nameWithoutExtension}.corrupt-${System.currentTimeMillis()}.json"))
+            }
+            // 置一次性提示位：Reader 开书时消费（与同步失败共用同一枚键）。
+            prefs.edit().putBoolean("bookself.reader.syncFailed.$bookId", true).apply()
+            null
+        }
+    }
+
+    fun saveRecord(record: BookRecord): Boolean {
+        synchronized(writeLock) {
+            return runCatching {
                 val local = cleanRecordForWrite(record).copy(
                     deviceName = record.deviceName.ifBlank { android.os.Build.MODEL ?: "Android" }
                 )
@@ -56,23 +71,18 @@ class LocalRecordStore(context: Context) {
                 // 记录）也可能自带 NaN 进度 / 负页码，必须保证落库前是干净的。
                 val cleaned = cleanRecordForWrite(mergeLocalRecordForSave(local, existing))
                 val file = fileFor(cleaned.bookKey)
-                val temp = File(dir, file.name + ".tmp")
-                temp.writeText(json.encodeToString(cleaned))
-                runCatching {
-                    java.nio.file.Files.move(
-                        temp.toPath(), file.toPath(),
-                        java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-                        java.nio.file.StandardCopyOption.ATOMIC_MOVE,
-                    )
-                }.onFailure {
-                    java.nio.file.Files.move(
-                        temp.toPath(), file.toPath(),
-                        java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-                    )
-                }
-            }.onFailure {
-                android.util.Log.e("Bookself", "本机记录写入失败：${it.message}", it)
-            }
+                // 固定临时名（`xxx.tmp`）在并发写时会互相截断，rename 后可能把半份 JSON
+                // 变成正式记录。统一走 AtomicJsonFile：每次唯一临时名 + 原子替换。
+                AtomicJsonFile.write(file, json.encodeToString(cleaned))
+            }.fold(
+                onSuccess = { true },
+                onFailure = { error ->
+                    android.util.Log.e("Bookself", "本机记录写入失败：${error.message}", error)
+                    // 写入失败不再静默：阅读器开书时读同一枚标志位并提示用户。
+                    prefs.edit().putBoolean("bookself.reader.syncFailed.${record.bookKey}", true).apply()
+                    false
+                },
+            )
         }
     }
 
@@ -200,23 +210,8 @@ class FileSyncMetaStore(private val root: java.io.File) : SyncMetaStore {
     }
 
     private fun writeJson(file: java.io.File, text: String) {
-        runCatching {
-            file.parentFile?.mkdirs()
-            val temp = java.io.File(file.parentFile, file.name + ".tmp")
-            temp.writeText(text)
-            runCatching {
-                java.nio.file.Files.move(
-                    temp.toPath(), file.toPath(),
-                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-                    java.nio.file.StandardCopyOption.ATOMIC_MOVE,
-                )
-            }.onFailure {
-                java.nio.file.Files.move(
-                    temp.toPath(), file.toPath(),
-                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-                )
-            }
-        }.onFailure { e ->
+        // 同 saveRecord：唯一临时名 + 原子替换，避免固定 `.tmp` 互相截断。
+        runCatching { AtomicJsonFile.write(file, text) }.onFailure { e ->
             android.util.Log.e("Bookself", "同步元数据写入失败：${e.message}", e)
         }
     }

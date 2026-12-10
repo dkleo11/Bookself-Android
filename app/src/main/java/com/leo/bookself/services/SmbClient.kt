@@ -8,16 +8,17 @@ import com.hierynomus.mssmb2.SMB2ShareAccess
 import com.hierynomus.smbj.SMBClient
 import com.hierynomus.smbj.SmbConfig
 import com.hierynomus.smbj.auth.AuthenticationContext
+import com.hierynomus.smbj.common.SMBRuntimeException
 import com.hierynomus.smbj.connection.Connection
 import com.hierynomus.smbj.session.Session
 import com.hierynomus.smbj.share.DiskShare
 import com.leo.bookself.model.ServerSettings
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 class SmbError(message: String, cause: Throwable? = null) : IOException(message, cause)
 
@@ -34,18 +35,130 @@ data class RemoteEntry(
     val isBookFile: Boolean get() = !isDirectory && (fileExtension == "epub" || fileExtension == "pdf")
 }
 
+/** smbj 在「共享已被底层关闭」时使用的消息后缀（`DiskShare has already been closed`）。 */
+private const val STALE_SHARE_MESSAGE_SUFFIX = "has already been closed"
+
+/**
+ * 异常链里是否有「这个共享已经关了」。
+ *
+ * smbj 0.13 的 `Share.send()` 在 `disconnected` 置位后抛
+ * `SMBRuntimeException("<类名> has already been closed")`；置位点只有 `Share.close()`，
+ * 而 `Session.close()/logoff()` 会把该会话下所有共享一起关掉（`Connection.close()` 会调到）。
+ * 关键：**共享失效与会话/TCP 连接失效是两件独立的事**，`Connection.isConnected()` 在
+ * `Connection.close()` 里要等所有 Session 关闭（含一次 LOGOFF 往返）之后才会变 false，
+ * 所以「连接还连着、共享已经死了」是一个真实存在且不短的窗口。
+ *
+ * 这种错误不是业务错误，而是缓存陈旧：丢弃连接重连一次就能好，绝不能直接报给 UI。
+ */
+internal fun Throwable.isStaleShareError(): Boolean {
+    var cause: Throwable? = this
+    while (cause != null) {
+        if (cause is SMBRuntimeException &&
+            cause.message.orEmpty().contains(STALE_SHARE_MESSAGE_SUFFIX, ignoreCase = true)
+        ) {
+            return true
+        }
+        cause = cause.cause
+    }
+    return false
+}
+
+/**
+ * 单次外部调用的固定序列：取缓存的共享 → 执行 → 若共享已被底层关闭，丢弃并重连后**重试一次**。
+ *
+ * 抽成与 smbj 无关的纯函数，是为了让根因「缓存的 DiskShare 已关闭却仍被复用」能用
+ * fake 共享在 JVM 单测里稳定复现（真实触发依赖服务器/传输层的时机，线上只能偶发看到）。
+ */
+internal fun <S, T> withStaleShareRetry(
+    isStale: (Throwable) -> Boolean,
+    open: () -> S,
+    discard: () -> Unit,
+    block: (S) -> T,
+): T {
+    try {
+        return block(open())
+    } catch (failure: Exception) {
+        if (!isStale(failure)) throw failure
+    }
+    // 共享已死：先丢掉整个连接（含半关状态），再重建一次。重连后仍失败就让异常照常上抛。
+    discard()
+    return block(open())
+}
+
+/**
+ * 单个 SMB 共享的缓存 + 生命周期闸门（纯逻辑，不依赖 smbj，可用 fake 共享单测）。
+ *
+ * 三条不变量：
+ * 1. **复用条件 = key 相同 且 共享仍存活**。只看 `Connection.isConnected()` 不够：
+ *    Session 被关掉时 `Share.disconnected` 会先置位，此时复用就必然拿到已关闭的共享。
+ * 2. **「使用中」与「关闭」互斥**。[locked] 同时包住 block 与 discard，A 关闭时不可能
+ *    有 B 正在用（这正是 `DiskShare has already been closed` 的历史成因）。
+ * 3. **关闭异常一律吞掉**：清理失败不该变成用户可见的横幅。
+ *
+ * 用阻塞 `ReentrantLock` 而不是协程 `Mutex`：block 里跑的是 smbj 的阻塞 IO，本来就要独占
+ * 一个 IO 线程；而「关闭」必须能无条件地与在途操作共用同一把锁——协程 Mutex 只在挂起点
+ * 上生效，非协程的关闭路径（清理、测试、将来的配置切换）很容易漏掉。
+ */
+internal class SmbShareCache<S : Any>(
+    private val isOpen: (S) -> Boolean,
+    private val close: (S) -> Unit,
+) {
+    private val gate = ReentrantLock()
+    private var key: String? = null
+    private var handle: S? = null
+
+    /** 当前缓存的句柄（诊断/测试用）。 */
+    internal val cached: S? get() = handle
+
+    /** 在闸门内执行。所有对共享的使用与关闭都必须走这里。 */
+    internal fun <T> locked(block: () -> T): T = gate.withLock(block)
+
+    /** key 相同且共享仍存活才复用；否则返回 null，由调用方重建。 */
+    internal fun reusable(key: String): S? {
+        val share = handle ?: return null
+        if (this.key != key || !isOpen(share)) return null
+        return share
+    }
+
+    /** 安装新句柄（调用方须持有 [locked]）。旧句柄先关掉，避免泄漏 tree connect。 */
+    internal fun install(key: String, share: S) {
+        if (handle !== share) discard()
+        this.key = key
+        handle = share
+    }
+
+    /** 关闭并丢弃缓存；关闭异常吞掉。调用方须持有 [locked]。 */
+    internal fun discard() {
+        val share = handle
+        handle = null
+        key = null
+        if (share != null) runCatching { close(share) }
+    }
+}
+
 /**
  * Single-connection SMB client, semantics identical to iOS `SMBClient`:
  * one reusable connection per (host, port, share, user, password), reconnect
  * on failure, serialize all operations, map "not found" to null.
+ *
+ * 并发模型（Android 侧补充）：收藏夹、（书库刷新）、记录同步、封面抽取、阅读器各自
+ * 在不同协程里访问同一个实例。所有 SMB 往返（含 [disconnect]）都在 [shares] 的同一把
+ * 闸门内串行；缓存的共享只有在「key 未变且自身仍存活」时才复用，一旦底层把它关掉
+ * （服务器踢会话 / 传输层断开）就丢弃重连一次再执行，不让一次性故障冒到 UI。
  */
 class SmbClient {
     private var client: SMBClient? = null
     private var connection: Connection? = null
     private var session: Session? = null
-    private var share: DiskShare? = null
-    private var connectionKey: String? = null
-    private val mutex = Mutex()
+
+    /**
+     * 共享缓存：key = host|port|share|user|password，只缓存一个 tree connect。
+     * 存活判定同时看 `DiskShare` 自己和 `Connection`：前者会被 Session 关闭单独置死。
+     */
+    private val shares = SmbShareCache<DiskShare>(
+        isOpen = { share -> share.isConnected && connection?.isConnected == true },
+        close = { share -> share.close() },
+    )
 
     private fun smbPath(path: String): String = path.trim('/').replace('/', '\\')
 
@@ -73,17 +186,22 @@ class SmbClient {
         settings: ServerSettings,
         password: String,
         block: (DiskShare) -> T,
-    ): T = mutex.withLock {
-        withContext(Dispatchers.IO) {
+    ): T = withContext(Dispatchers.IO) {
+        shares.locked {
             try {
-                val target = ensureConnected(settings, password)
-                try {
-                    block(target)
-                } catch (e: Exception) {
-                    // A dropped socket surfaces as a generic IOException/transport
-                    // error; drop the connection so the next call reconnects.
-                    if (isConnectionError(e)) disconnectInternal()
-                    throw e
+                withStaleShareRetry(
+                    isStale = Throwable::isStaleShareError,
+                    open = { ensureConnected(settings, password) },
+                    discard = { disconnectInternal() },
+                ) { share ->
+                    try {
+                        block(share)
+                    } catch (e: Exception) {
+                        // A dropped socket surfaces as a generic IOException/transport
+                        // error; drop the connection so the next call reconnects.
+                        if (isConnectionError(e)) disconnectInternal()
+                        throw e
+                    }
                 }
             } catch (e: SmbError) {
                 throw e
@@ -95,7 +213,10 @@ class SmbClient {
 
     private fun ensureConnected(settings: ServerSettings, password: String): DiskShare {
         val key = listOf(settings.host, settings.port, settings.share, settings.username, password).joinToString("|")
-        share?.let { if (connectionKey == key && connection?.isConnected == true) return it }
+        // 复用条件包含共享自身的存活状态：smbj 的 Session/DiskShare 可能先于 TCP 连接被关，
+        // 那种情况下 connection.isConnected 仍是 true，复用就会拿到一个已关闭的 DiskShare
+        // 并抛出 "DiskShare has already been closed"。
+        shares.reusable(key)?.let { return it }
         disconnectInternal()
 
         val config = SmbConfig.builder()
@@ -104,33 +225,45 @@ class SmbClient {
             .build()
         val newClient = SMBClient(config)
         val newConnection = newClient.connect(settings.host, settings.port)
-        val auth = AuthenticationContext(settings.username, password.toCharArray(), null)
-        val newSession = newConnection.authenticate(auth)
-        val newShare = newSession.connectShare(settings.share) as? DiskShare
-            ?: throw SmbError("「${settings.share}」不是可访问的共享文件夹")
+        try {
+            val auth = AuthenticationContext(settings.username, password.toCharArray(), null)
+            val newSession = newConnection.authenticate(auth)
+            val newShare = newSession.connectShare(settings.share) as? DiskShare
+                ?: throw SmbError("「${settings.share}」不是可访问的共享文件夹")
 
-        client = newClient
-        connection = newConnection
-        session = newSession
-        share = newShare
-        connectionKey = key
-        return newShare
+            client = newClient
+            connection = newConnection
+            session = newSession
+            shares.install(key, newShare)
+            return newShare
+        } catch (e: Exception) {
+            // 半途失败（认证 / tree connect）：把刚建好的连接收掉，免得留下一条
+            // 没登记的会话（它会继续占着服务器的会话额度，下次调用再撞上服务器踢人）。
+            runCatching { newConnection.close() }
+            runCatching { newClient.close() }
+            throw e
+        }
     }
 
-    fun disconnect() {
-        disconnectInternal()
+    /**
+     * 丢弃缓存的连接与共享。与 [withShare] 共用同一把闸门：关闭不会落在别的协程
+     * 「正在用」中间；关闭过程中的异常只吞掉，不抛给调用方。
+     */
+    suspend fun disconnect() {
+        withContext(Dispatchers.IO) { shares.locked { disconnectInternal() } }
     }
 
+    /** 调用方必须持有闸门（[SmbShareCache.locked]）；[withShare] 与 [disconnect] 都满足。 */
     private fun disconnectInternal() {
-        runCatching { share?.close() }
+        // 顺序与 smbj 的 close 链一致：共享(tree connect) → 会话 → 连接 → client。
+        // 每一步都 runCatching：关闭失败不影响后续清理，也不会抛出。
+        shares.discard()
         runCatching { session?.close() }
         runCatching { connection?.close() }
         runCatching { client?.close() }
-        share = null
         session = null
         connection = null
         client = null
-        connectionKey = null
     }
 
     private fun isConnectionError(e: Exception): Boolean {
@@ -139,6 +272,7 @@ class SmbClient {
             val name = t.javaClass.simpleName
             if (name.contains("Transport", true) ||
                 name.contains("SMBApi", true) ||
+                name.contains("SMBRuntime", true) ||
                 name.contains("BrokenPipe", true) ||
                 name.contains("Socket", true) ||
                 name.contains("EOF", true)
@@ -184,6 +318,44 @@ class SmbClient {
             )
             file.use { f -> f.inputStream.readBytes() }
         }
+
+    /** 服务器文件大小（字节）；文件不存在 / 无权限时抛出 SmbError。 */
+    suspend fun fileSize(settings: ServerSettings, password: String, path: String): Long =
+        withShare(settings, password) { share ->
+            share.getFileInformation(smbPath(path)).standardInformation.endOfFile
+        }
+
+    /**
+     * 只读一段字节：封面预览靠它读 ZIP 的尾部中央目录与封面条目，不必把整本书下载下来
+     * （与 iOS `SMBClient.readRange` 同语义）。越界时返回实际读到的部分（可能为空）。
+     */
+    suspend fun readRange(
+        settings: ServerSettings,
+        password: String,
+        path: String,
+        offset: Long,
+        length: Int,
+    ): ByteArray = withShare(settings, password) { share ->
+        if (length <= 0) return@withShare ByteArray(0)
+        val file = share.openFile(
+            smbPath(path),
+            setOf(AccessMask.GENERIC_READ),
+            null,
+            SMB2ShareAccess.ALL,
+            SMB2CreateDisposition.FILE_OPEN,
+            null,
+        )
+        file.use { f ->
+            val buffer = ByteArray(length)
+            var total = 0
+            while (total < length) {
+                val read = f.read(buffer, offset + total, total, length - total)
+                if (read <= 0) break
+                total += read
+            }
+            if (total == length) buffer else buffer.copyOf(total)
+        }
+    }
 
     suspend fun writeFile(settings: ServerSettings, password: String, path: String, bytes: ByteArray) =
         withShare(settings, password) { share ->

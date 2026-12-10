@@ -27,10 +27,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -46,9 +44,6 @@ import com.leo.bookself.design.BooksTheme
 import com.leo.bookself.services.AppIconCatalog
 import com.leo.bookself.services.AppIconController
 import com.leo.bookself.services.AppIconOption
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 /**
  * 设置页的「应用图标」分区：六款（棕色默认 / 蓝色 / 四张 renders）。
@@ -64,24 +59,17 @@ fun AppIconSection(
 ) {
     val context = LocalContext.current
     val controller = remember(context) { AppIconController(context.applicationContext) }
-    val scope = rememberCoroutineScope()
-    var currentId by remember { mutableStateOf(controller.currentId()) }
-    var pendingId by remember { mutableStateOf<String?>(null) }
-    var errorMessage by remember { mutableStateOf<String?>(null) }
+    // 切换在控制器自己的进程级 scope 里跑，页面只观察结果（P2-32）。
+    // `currentId` 初值来自系统实际启用的 alias，切完由 controller 复核后回写；
+    // 离开设置页再回来重新读一次系统状态，不会出现「图标换了、界面不知道」。
+    val state by controller.switchState.collectAsState()
+    val currentId = state.currentId
+    val pendingId = state.pendingId
+    val errorMessage = state.errorMessage
 
     fun choose(option: AppIconOption) {
-        if (pendingId != null || option.id == currentId) return
-        pendingId = option.id
-        errorMessage = null
-        scope.launch {
-            val landedId = withContext(Dispatchers.IO) { controller.select(option) }
-            val actualId = withContext(Dispatchers.IO) { controller.currentId() }
-            currentId = actualId
-            pendingId = null
-            if (actualId != option.id || landedId != option.id) {
-                errorMessage = "图标没有更换成功，请稍后再试。"
-            }
-        }
+        // 失败/成功都由 controller 落进 switchState；页面不再自己起协程写状态。
+        controller.selectAsync(option)
     }
 
     Spacer(Modifier.height(28.dp))

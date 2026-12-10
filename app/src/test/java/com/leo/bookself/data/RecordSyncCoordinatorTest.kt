@@ -36,6 +36,20 @@ class RecordSyncCoordinatorTest {
     }
 
     @Test
+    fun bookIdentityNamespaceMatchesProfileNamespace() {
+        // Book.remoteShelfIdentity 与 ServerSettings 的 profile 身份都是「URL|目录」。
+        val identity = "smb://hostA/share|/books"
+        assertEquals(
+            syncNamespaceKey("smb://hostA/share", "/books"),
+            namespaceKeyForIdentity(identity),
+        )
+        assertNotEquals(
+            namespaceKeyForIdentity(identity),
+            namespaceKeyForIdentity("smb://hostA/share|/comics"),
+        )
+    }
+
+    @Test
     fun scopedRemote_refusesReadAndWriteAfterConfigChange() = runBlocking {
         val fake = RecordingRemote()
         val remote = ServerScopedRemote(fake, isSameServer = { false }, changedMessage = "服务器配置已切换，本次未写入")

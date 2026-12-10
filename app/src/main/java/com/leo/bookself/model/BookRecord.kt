@@ -29,7 +29,37 @@ data class BookRecord(
     var highlights: List<BookHighlight> = emptyList(),
     var updatedAt: String = iso8601Now(),
     var deviceName: String = "",
-)
+    /**
+     * 删除墓碑（书签 / 笔记 / 标注）。iOS 1.0.1 起写入；旧客户端不认识这个字段会忽略。
+     *
+     * 不带它就参与不了「并集合并」：另一端删掉的标注会被自己的旧副本重新加回来，
+     * 表现为「删了又出现」。Optional + 默认 null 保证旧侧车 JSON 仍能解码。
+     */
+    var deletions: List<RecordDeletion>? = null,
+    /**
+     * 旧坐标重新锚定的版本标记（与 iOS 同名字段同一线格式）。
+     *
+     * 它只是跨设备的**快路径提示**：另一端可能不认识这个字段，真正的硬保证是
+     * 「记录里的校验片段是否就是当前文本在该偏移处的片段」（见 `FootnoteOffsetMigration`）。
+     * Optional + 默认 null 保证旧侧车 JSON 仍能解码。
+     */
+    var footnoteOffsetVersion: String? = null,
+) {
+    val allDeletions: List<RecordDeletion> get() = deletions ?: emptyList()
+}
+
+/** 一条删除墓碑：kind + id + 删除时刻（ISO-8601 无小数秒，与 iOS 同一线格式）。 */
+@Serializable
+data class RecordDeletion(
+    var id: String,
+    var kind: Kind,
+    var deletedAt: String,
+) {
+    @Serializable
+    enum class Kind {
+        bookmark, note, highlight
+    }
+}
 
 @Serializable
 data class BookBookmark(
@@ -61,44 +91,158 @@ data class BookHighlight(
 )
 
 /**
- * Same conflict policy as iOS `SidecarStore.merged`: the newer record supplies
- * scalars (progress/page/locator), bookmarks/notes/highlights are unioned by id
- * and the later timestamp wins per id.
+ * Conflict policy contract (mirrors iOS `SidecarStore.merged` byte-for-byte):
+ * remote is the newer base so its scalars win; bookmarks/notes/highlights are
+ * unioned by id; deletion tombstones are unioned (latest wins) and suppress
+ * entries whose own stamp is not newer than the tombstone.
  */
 fun mergeRecords(local: BookRecord, remote: BookRecord): BookRecord {
-    val merged = remote.copy()
+    var merged = remote.copy()
     if (merged.bookKey.isEmpty()) merged.bookKey = local.bookKey
     if (merged.relativePath.isEmpty()) merged.relativePath = local.relativePath
     if (merged.title.isEmpty()) merged.title = local.title
-    merged.bookmarks = mergeByID(local.bookmarks, remote.bookmarks, { it.id }, { a, b ->
-        (iso8601Parse(a.createdAt) ?: Instant.MIN) >= (iso8601Parse(b.createdAt) ?: Instant.MIN)
-    })
-    merged.notes = mergeByID(local.notes, remote.notes, { it.id }, { a, b ->
-        (iso8601Parse(a.updatedAt) ?: Instant.MIN) >= (iso8601Parse(b.updatedAt) ?: Instant.MIN)
-    })
-    merged.highlights = mergeByID(local.highlights, remote.highlights, { it.id }, { a, b ->
-        (iso8601Parse(a.createdAt) ?: Instant.MIN) >= (iso8601Parse(b.createdAt) ?: Instant.MIN)
-    })
+
+    val deletions = mergeDeletions(local.allDeletions, remote.allDeletions)
+    merged.deletions = deletions.ifEmpty { null }
+
+    // 版本标记只在两端一致时保留：任一端缺失或不同就清空，让「重新锚定」按坐标判据
+    // 再跑一遍（幂等），避免「一端已迁移、另一端未迁移」的合并结果被当成全部已迁移。
+    merged.footnoteOffsetVersion = local.footnoteOffsetVersion
+        ?.takeIf { it == remote.footnoteOffsetVersion }
+
+    merged.bookmarks = applyingDeletions(
+        mergeByID(
+            local.bookmarks, remote.bookmarks,
+            idOf = { it.id },
+            newer = { a, b -> stampOf(a.createdAt) > stampOf(b.createdAt) },
+            tieBreak = { "${it.label}|${it.locator}|${it.page ?: 0}" },
+        ),
+        kind = RecordDeletion.Kind.bookmark,
+        deletions = deletions,
+        idOf = { it.id },
+        stamp = { it.createdAt },
+    )
+    merged.notes = applyingDeletions(
+        mergeByID(
+            local.notes, remote.notes,
+            idOf = { it.id },
+            newer = { a, b -> stampOf(a.updatedAt) > stampOf(b.updatedAt) },
+            tieBreak = { "${it.text}|${it.quote ?: ""}" },
+        ),
+        kind = RecordDeletion.Kind.note,
+        deletions = deletions,
+        idOf = { it.id },
+        stamp = { it.updatedAt },
+    )
+    merged.highlights = applyingDeletions(
+        mergeByID(
+            local.highlights, remote.highlights,
+            idOf = { it.id },
+            newer = { a, b -> stampOf(a.createdAt) > stampOf(b.createdAt) },
+            tieBreak = { "${it.colorHex}|${it.note ?: ""}|${it.text}" },
+        ),
+        kind = RecordDeletion.Kind.highlight,
+        deletions = deletions,
+        idOf = { it.id },
+        stamp = { it.createdAt },
+    )
     return merged
 }
 
+/**
+ * 用户删除书签 / 笔记 / 标注时，把被删条目的 id 记成删除墓碑。
+ *
+ * 只从列表里 `filterNot` 而不写墓碑，是「删除复活」的根因：另一台设备 / 服务器副本
+ * 里还留着这条记录，下一次 `mergeRecords` 按 id 取并集就会把它加回来。墓碑的
+ * `deletedAt` 必须 >= 被删条目自身的 `createdAt/updatedAt` 才压得住（两边都是
+ * 「现在」写的，正常情况下成立）。
+ *
+ * 同一个 id 已有墓碑时取 `deletedAt` 较晚的一条（[mergeDeletions]），重复删除不会
+ * 让墓碑数组无限增长。
+ */
+fun BookRecord.deleting(
+    kind: RecordDeletion.Kind,
+    ids: Collection<String>,
+    at: String = iso8601Now(),
+): BookRecord {
+    val valid = ids.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+    if (valid.isEmpty()) return this
+    val tombstones = valid.map { RecordDeletion(id = it, kind = kind, deletedAt = at) }
+    return copy(deletions = mergeDeletions(allDeletions, tombstones).ifEmpty { null })
+}
+
+/**
+ * 墓碑并集：同 kind + id 只保留 `deletedAt` 最晚的一条；顺序固定，
+ * 保证同一次合并的序列化结果稳定（两端不会因为数组顺序不同而反复覆盖）。
+ */
+internal fun mergeDeletions(a: List<RecordDeletion>, b: List<RecordDeletion>): List<RecordDeletion> {
+    val newest = HashMap<String, RecordDeletion>()
+    for (tombstone in a + b) {
+        val key = "${tombstone.kind.name}|${tombstone.id}"
+        val existing = newest[key]
+        if (existing != null && stampOf(existing.deletedAt) >= stampOf(tombstone.deletedAt)) continue
+        newest[key] = tombstone
+    }
+    return newest.values.sortedWith(
+        compareByDescending<RecordDeletion> { stampOf(it.deletedAt) }
+            .thenBy { it.kind.name }
+            .thenBy { it.id },
+    )
+}
+
+/** 墓碑晚于（或等于）条目自身版本 → 该条目已被删除；更晚创建的同 id 新条目不会被旧墓碑误删。 */
+private fun <T> applyingDeletions(
+    items: List<T>,
+    kind: RecordDeletion.Kind,
+    deletions: List<RecordDeletion>,
+    idOf: (T) -> String,
+    stamp: (T) -> String,
+): List<T> {
+    if (deletions.isEmpty()) return items
+    return items.filter { item ->
+        val itemStamp = stampOf(stamp(item))
+        deletions.none { tombstone ->
+            tombstone.kind == kind &&
+                tombstone.id == idOf(item) &&
+                stampOf(tombstone.deletedAt) >= itemStamp
+        }
+    }
+}
+
+/**
+ * 同 id 条目取「更新的那份」。时间戳相同时（同秒内两端各改一次）**必须**按内容
+ * 做确定性裁决：只用 newer 的话 `merged(A,B)` 选 A、`merged(B,A)` 选 B，
+ * 两台设备各留各的，每次同步都把自己的版本推回去，形成无限互相覆盖。
+ */
 private fun <T> mergeByID(
     local: List<T>,
     remote: List<T>,
     idOf: (T) -> String,
     newer: (T, T) -> Boolean,
+    tieBreak: (T) -> String,
 ): List<T> {
     val result = remote.toMutableList()
     for (item in local) {
         val index = result.indexOfFirst { idOf(it) == idOf(item) }
         if (index >= 0) {
-            if (newer(item, result[index])) result[index] = item
+            result[index] = preferred(item, result[index], newer, tieBreak)
         } else {
             result.add(item)
         }
     }
     return result
 }
+
+/** 对称比较：一方严格更新就用它；时间相同按 tieBreak 字典序取大者，结果与参数顺序无关。 */
+private fun <T> preferred(a: T, b: T, newer: (T, T) -> Boolean, tieBreak: (T) -> String): T {
+    val aWins = newer(a, b)
+    val bWins = newer(b, a)
+    if (aWins != bWins) return if (aWins) a else b
+    return if (tieBreak(a) >= tieBreak(b)) a else b
+}
+
+/** ISO-8601 无小数秒字符串 → Instant；坏值按「最旧」处理，与 iOS `?? .distantPast` 同义。 */
+private fun stampOf(value: String): Instant = iso8601Parse(value) ?: Instant.MIN
 
 /** Clamp external input exactly like the iOS record cleaner. */
 fun cleanRecord(record: BookRecord): BookRecord {
@@ -109,5 +253,7 @@ fun cleanRecord(record: BookRecord): BookRecord {
         bookmarks = record.bookmarks.filter { it.locator.isNotBlank() },
         notes = record.notes.filter { it.locator.isNotBlank() && it.text.isNotBlank() },
         highlights = record.highlights.filter { it.locator.isNotBlank() },
+        // 墓碑必须原样保留（否则下一次保存就把删除证据洗掉了）；只丢掉空 id。
+        deletions = record.deletions?.filter { it.id.isNotBlank() }?.ifEmpty { null },
     )
 }

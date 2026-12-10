@@ -1,6 +1,7 @@
 package com.leo.bookself.ui.screens
 
 import android.text.format.Formatter
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -20,16 +21,20 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Wifi
+import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -75,12 +80,17 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.activity.compose.BackHandler
 import com.leo.bookself.data.LibraryRepository
 import com.leo.bookself.data.RemoteState
 import com.leo.bookself.design.BooksTheme
+import com.leo.bookself.model.ServerSettingsStore
+import com.leo.bookself.services.SidecarStore
+import com.leo.bookself.services.SmbClient
 import com.leo.bookself.model.CacheLimitOption
 import com.leo.bookself.model.ServerSettings
 import com.leo.bookself.services.BookCache
+import com.leo.bookself.services.EInkMode
 import com.leo.bookself.services.UpdateChecker
 import com.leo.bookself.ui.components.AppIconSection
 import com.leo.bookself.ui.components.ScreenTitleRow
@@ -122,9 +132,15 @@ fun SettingsScreen(
     }
 
     var settings by remember { mutableStateOf(settingsStore.settings) }
-    var password by remember { mutableStateOf(settingsStore.password) }
+    var profiles by remember { mutableStateOf(settingsStore.profiles) }
+    var activeProfileID by remember { mutableStateOf(settingsStore.activeProfileID) }
+    var serverView by remember { mutableStateOf<ServerView>(ServerView.Main) }
     var portText by remember { mutableStateOf(settings.port.toString()) }
     var appearance by remember { mutableStateOf(appearanceMode) }
+    // 全局 E-Ink Mode：重启生效。这里只读「已保存」的偏好用于显示勾选状态，
+    // 运行期行为由 Application 启动时的 EInkMode.isBootEnabled 快照决定。
+    var eInkMode by remember { mutableStateOf(EInkMode.isEnabled(context)) }
+    EnsureImeResize()
     var goalMinutes by remember { mutableStateOf(readingPlan.dailyGoalMinutes) }
     var readingTimeBusy by remember { mutableStateOf(false) }
     var readingTimeStatus by remember { mutableStateOf<String?>(null) }
@@ -154,8 +170,10 @@ fun SettingsScreen(
         }.getOrDefault(0L)
     }
 
-    // 软件更新：开关、立即检查的即时反馈（软件源与发布页硬编码，不可在此更改）。
+    // 软件更新：开关、可编辑的软件源/发布页、立即检查的即时反馈。
     var autoUpdateCheck by remember { mutableStateOf(updateChecker.autoCheckEnabled) }
+    var updateFeedUrl by remember { mutableStateOf(updateChecker.feedUrl) }
+    var updateReleasePageUrl by remember { mutableStateOf(updateChecker.releasePageUrl) }
     var manualChecking by remember { mutableStateOf(false) }
     var manualMessage by remember { mutableStateOf<String?>(null) }
     var manualMessageIsError by remember { mutableStateOf(false) }
@@ -225,10 +243,14 @@ fun SettingsScreen(
         while (true) {
             delay(800)
             val latest = settingsStore.settings
+            val latestProfiles = settingsStore.profiles
+            val latestActive = settingsStore.activeProfileID
             if (latest != settings) {
                 if (latest.port != settings.port) portText = latest.port.toString()
                 settings = latest
             }
+            if (latestProfiles != profiles) profiles = latestProfiles
+            if (latestActive != activeProfileID) activeProfileID = latestActive
         }
     }
 
@@ -266,6 +288,99 @@ fun SettingsScreen(
         ?: "尚未检查过更新。"
     val updateStatusIsError = manualMessage != null && manualMessageIsError
 
+    // 服务器管理是设置页内的二级界面：主屏只显示名称 / 地址摘要，用户名与密码
+    // 只在编辑页出现。这里提前返回，避免把整页设置重新排版。
+    if (serverView != ServerView.Main) {
+        when (val view = serverView) {
+            is ServerView.Profiles -> ServerProfilesPane(
+                settingsStore = settingsStore,
+                activeProfileID = activeProfileID,
+                onBack = { serverView = ServerView.Main; profiles = settingsStore.profiles; activeProfileID = settingsStore.activeProfileID; settings = settingsStore.settings },
+                onAdd = {
+                    val profile = settingsStore.addProfile()
+                    profiles = settingsStore.profiles
+                    activeProfileID = settingsStore.activeProfileID
+                    serverView = ServerView.Edit(profile, "", isNew = true)
+                },
+                onEdit = { profile ->
+                    serverView = ServerView.Edit(profile, settingsStore.passwordFor(profile))
+                },
+                onActivate = { profile ->
+                    settingsStore.activate(profile.profileID)
+                    library.activeServerChanged()
+                    scope.launch { library.refreshRemoteLibrary() }
+                    profiles = settingsStore.profiles
+                    activeProfileID = settingsStore.activeProfileID
+                    settings = settingsStore.settings
+                },
+                onDelete = { profile ->
+                    settingsStore.deleteProfile(profile.profileID)
+                    library.activeServerChanged()
+                    if (settingsStore.activeProfileID != activeProfileID) {
+                        scope.launch { library.refreshRemoteLibrary() }
+                    }
+                    profiles = settingsStore.profiles
+                    activeProfileID = settingsStore.activeProfileID
+                    settings = settingsStore.settings
+                },
+            )
+            is ServerView.Edit -> ServerProfileEditorPane(
+                initial = view.profile,
+                initialPassword = view.password,
+                isNew = view.isNew,
+                isActive = view.profile.profileID == activeProfileID,
+                smb = library.smb,
+                onBack = { serverView = ServerView.Profiles },
+                onBrowse = { draft, secret ->
+                    serverView = ServerView.Browse(draft, secret)
+                },
+                onSave = { draft, secret, makeActive ->
+                    settingsStore.updateProfile(draft)
+                    // EncryptedSharedPreferences 读取失败时 passwordFor 返回空串；
+                    // 原配置本来有密码就别把空串写回去（否则等于静默清掉已存密码）。
+                    if (secret.isNotEmpty() || view.password.isEmpty()) {
+                        settingsStore.setPassword(secret, draft)
+                    }
+                    if (makeActive && settingsStore.activeProfileID != draft.profileID) {
+                        settingsStore.activate(draft.profileID)
+                    }
+                    val activeNow = settingsStore.activeProfileID == draft.profileID
+                    if (activeNow) {
+                        library.activeServerChanged()
+                        scope.launch {
+                            if (draft.isConfigured) {
+                                runCatching {
+                                    SidecarStore(
+                                        library.smb,
+                                        draft,
+                                        secret,
+                                    ).ensureContainer()
+                                }
+                            }
+                            library.refreshRemoteLibrary()
+                        }
+                    }
+                    profiles = settingsStore.profiles
+                    activeProfileID = settingsStore.activeProfileID
+                    settings = settingsStore.settings
+                    serverView = ServerView.Profiles
+                },
+            )
+            is ServerView.Browse -> FolderBrowserScreen(
+                settingsStore = settingsStore,
+                smb = library.smb,
+                onBack = { serverView = ServerView.Edit(view.profile, view.password) },
+                onSelect = { picked ->
+                    serverView = ServerView.Edit(view.profile.copy(folderPath = picked), view.password)
+                },
+                profile = view.profile,
+                overridePassword = view.password,
+            )
+            ServerView.Main -> Unit
+        }
+        return
+    }
+
     Box(
         modifier = modifier
             .fillMaxSize()
@@ -274,6 +389,7 @@ fun SettingsScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .then(Modifier)
                 .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = padding)
@@ -328,150 +444,136 @@ fun SettingsScreen(
             }
             SettingsFooter("只影响 App 界面，不影响阅读页的书页配色。")
 
-            // 应用图标（独立组件，只在这里插入一行）
-            AppIconSection(cardColor = cardColor)
-
-            // 服务器
-            SettingsSection(title = "服务器", cardColor = cardColor) {
-                SettingsFieldRow(
-                    label = "地址",
-                    value = settings.host,
-                    onValueChange = { applySettings(settings.copy(host = it)) },
-                    placeholder = "如 192.168.1.20",
-                )
-                FieldDivider()
-                SettingsFieldRow(
-                    label = "端口",
-                    value = portText,
-                    onValueChange = { raw ->
-                        if (raw.length <= 5 && raw.all { it.isDigit() }) {
-                            portText = raw
-                            val port = raw.toIntOrNull()
-                            if (port != null && port in 1..65535) {
-                                applySettings(settings.copy(port = port))
-                            }
-                        }
-                    },
-                    placeholder = "445",
-                    keyboardType = KeyboardType.Number,
-                )
-                FieldDivider()
-                SettingsFieldRow(
-                    label = "共享名",
-                    value = settings.share,
-                    onValueChange = { applySettings(settings.copy(share = it)) },
-                    placeholder = "如 personal_folder",
-                )
-                FieldDivider()
-                SettingsFieldRow(
-                    label = "用户名",
-                    value = settings.username,
-                    onValueChange = { applySettings(settings.copy(username = it)) },
-                    placeholder = "如 leo",
-                )
-                FieldDivider()
-                SettingsFieldRow(
-                    label = "密码",
-                    value = password,
-                    onValueChange = {
-                        password = it
-                        settingsStore.password = it
-                    },
-                    placeholder = "未设置",
-                    keyboardType = KeyboardType.Password,
-                    isPassword = true,
-                )
-
-                HorizontalDivider(
-                    modifier = Modifier.padding(top = 6.dp),
-                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f),
-                )
-
+            // E-Ink Mode（全局最简轻量）：墨水屏上减少动画/网络/大面积重绘。
+            SettingsSection(title = "电子墨水", cardColor = cardColor) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable(enabled = settings.isConfigured && !isTesting) {
-                            isTesting = true
-                            testStatus = null
-                            testFailed = false
-                            scope.launch {
-                                val result = runCatching {
-                                    library.smb.list(settings, password, settings.normalizedFolderPath())
-                                }
-                                testFailed = result.isFailure
-                                testStatus = result.fold(
-                                    onSuccess = { "连接成功，共 ${it.size} 个文件/文件夹。" },
-                                    onFailure = { "连接失败：${it.message ?: it.javaClass.simpleName}" },
-                                )
-                                isTesting = false
-                            }
-                        }
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    if (isTesting) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(18.dp),
-                            strokeWidth = 2.dp,
-                            color = BooksTheme.accent,
-                        )
-                    } else {
-                        Icon(
-                            imageVector = Icons.Filled.Wifi,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
-                    Text(
-                        text = if (isTesting) "正在连接…" else "测试连接",
-                        fontSize = 16.sp,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-                testStatus?.let { status ->
-                    Text(
-                        text = status,
-                        fontSize = 13.sp,
-                        color = if (testFailed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
-                    )
-                }
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable(enabled = settings.isConfigured) { onBrowseFolders() }
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                        .padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(3.dp),
-                    ) {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "图书文件夹",
+                            text = "E-Ink Mode",
                             fontSize = 16.sp,
                             color = MaterialTheme.colorScheme.onSurface,
                         )
                         Text(
-                            text = settings.folderDisplay,
-                            fontSize = 13.sp,
+                            text = "最简轻量：阅读器直接切页，搜索不自动拉远端封面（重启后生效）",
+                            fontSize = 12.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    if (settings.isConfigured) {
-                        Icon(
-                            imageVector = Icons.Filled.ChevronRight,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(18.dp),
+                    Switch(
+                        checked = eInkMode,
+                        onCheckedChange = { checked ->
+                            eInkMode = checked
+                            // 只写 prefs，不更新本进程快照：当前会话行为不变。
+                            EInkMode.setEnabled(context, checked)
+                            Toast.makeText(context, "已保存，重启应用后生效", Toast.LENGTH_SHORT).show()
+                        },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = BooksTheme.accent,
+                        ),
+                    )
+                }
+            }
+            SettingsFooter("适合电子墨水屏：关闭滑动/淡化转场与按需远端封面请求，翻页和列表更少刷新；正文排版、字号与记录不受影响。切换后需重启应用生效。")
+
+            // 应用图标（独立组件，只在这里插入一行）
+            AppIconSection(cardColor = cardColor)
+
+            // 服务器：主屏只显示每台配置的名称与地址摘要；用户名/密码在二级编辑页。
+            SettingsSection(title = "服务器", cardColor = cardColor) {
+                if (profiles.isEmpty()) {
+                    Text(
+                        text = "还没有服务器配置。",
+                        fontSize = 14.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(16.dp),
+                    )
+                } else {
+                    profiles.forEach { profile ->
+                        val selected = profile.profileID == activeProfileID
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(enabled = !selected) {
+                                    settingsStore.activate(profile.profileID)
+                                    library.activeServerChanged()
+                                    profiles = settingsStore.profiles
+                                    activeProfileID = settingsStore.activeProfileID
+                                    settings = settingsStore.settings
+                                    scope.launch { library.refreshRemoteLibrary() }
+                                }
+                                .padding(horizontal = 16.dp, vertical = 13.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (selected) Icons.Filled.Check else Icons.Filled.Wifi,
+                                contentDescription = null,
+                                tint = if (selected) BooksTheme.accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(3.dp),
+                            ) {
+                                Text(
+                                    text = profile.displayName,
+                                    fontSize = 16.sp,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Text(
+                                    text = profile.endpointSummary,
+                                    fontSize = 13.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (selected) {
+                                Text(
+                                    text = "当前",
+                                    fontSize = 12.sp,
+                                    color = BooksTheme.accent,
+                                )
+                            }
+                        }
+                        HorizontalDivider(
+                            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f),
                         )
                     }
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { serverView = ServerView.Profiles }
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = if (profiles.isEmpty()) Icons.Filled.Add else Icons.Outlined.Dns,
+                        contentDescription = null,
+                        tint = BooksTheme.accent,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        text = if (profiles.isEmpty()) "添加服务器…" else "管理服务器…",
+                        fontSize = 16.sp,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Icon(
+                        imageVector = Icons.Filled.ChevronRight,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp),
+                    )
                 }
 
                 HorizontalDivider(
@@ -527,7 +629,7 @@ fun SettingsScreen(
                     )
                 } else {
                     Text(
-                        text = "先填写服务器地址、共享名和用户名，才能刷新书库。",
+                        text = "点「管理服务器」填写地址、共享名和账户后即可刷新书库。",
                         fontSize = 13.sp,
                         lineHeight = 18.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -535,7 +637,7 @@ fun SettingsScreen(
                     )
                 }
             }
-            SettingsFooter("SMB 共享。地址填 NAS 的局域网 IP 或主机名，例如 192.168.1.20。")
+            SettingsFooter("可以保存多台 SMB 服务器，首页与书库跟随当前选中的服务器；切换不删除其它服务器的书。")
             SettingsFooter("阅读进度、书签、笔记和重点标注会保存在该文件夹的 .bookself 目录里，其他设备连同一个文件夹即可读写。")
 
             // 阅读目标
@@ -767,6 +869,31 @@ fun SettingsScreen(
                     modifier = Modifier.padding(start = 16.dp),
                     color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f),
                 )
+                // 软件源 / 发布页均可编辑（PARITY 契约）：清空软件源后自动检查与手动检查
+                // 都不再发任何网络请求，状态行显示「未配置更新源」。
+                SettingsFieldRow(
+                    label = "软件源",
+                    value = updateFeedUrl,
+                    onValueChange = {
+                        updateFeedUrl = it
+                        updateChecker.setFeedUrl(it)
+                    },
+                    placeholder = UpdateChecker.OFFICIAL_FEED_URL,
+                )
+                FieldDivider()
+                SettingsFieldRow(
+                    label = "发布页",
+                    value = updateReleasePageUrl,
+                    onValueChange = {
+                        updateReleasePageUrl = it
+                        updateChecker.setReleasePageUrl(it)
+                    },
+                    placeholder = UpdateChecker.OFFICIAL_RELEASE_PAGE_URL,
+                )
+                HorizontalDivider(
+                    modifier = Modifier.padding(start = 16.dp),
+                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f),
+                )
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -822,7 +949,7 @@ fun SettingsScreen(
                     modifier = Modifier.padding(16.dp),
                 )
             }
-            SettingsFooter("开启后每次打开 App 会自动检查新版本，同一版本只提示一次；只提示，不会自动下载或安装。")
+            SettingsFooter("开启后每次打开 App 会自动检查（两小时节流），同一版本只提示一次；只提示，不会自动下载或安装。软件源与发布页可修改，清空软件源后不再发起任何更新请求。")
         }
 
         if (showClearConfirm) {
@@ -910,6 +1037,7 @@ private fun SettingsFieldRow(
     keyboardType: KeyboardType = KeyboardType.Text,
     isPassword: Boolean = false,
 ) {
+    val dismissIme = rememberImeDismiss()
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -945,6 +1073,10 @@ private fun SettingsFieldRow(
                 keyboardType = keyboardType,
                 capitalization = KeyboardCapitalization.None,
                 imeAction = if (isPassword) ImeAction.Done else ImeAction.Next,
+            ),
+            keyboardActions = KeyboardActions(
+                onDone = { dismissIme() },
+                onGo = { dismissIme() },
             ),
             visualTransformation = if (isPassword) {
                 PasswordVisualTransformation()
@@ -994,5 +1126,389 @@ private fun StepButton(
             },
             modifier = Modifier.size(16.dp),
         )
+    }
+}
+
+// MARK: - Server management (secondary screens)
+
+private sealed interface ServerView {
+    data object Main : ServerView
+    data object Profiles : ServerView
+    data class Edit(
+        val profile: ServerSettings,
+        val password: String,
+        val isNew: Boolean = false,
+    ) : ServerView
+    data class Browse(val profile: ServerSettings, val password: String) : ServerView
+}
+
+@Composable
+private fun ServerProfilesPane(
+    settingsStore: ServerSettingsStore,
+    activeProfileID: String,
+    onBack: () -> Unit,
+    onAdd: () -> Unit,
+    onEdit: (ServerSettings) -> Unit,
+    onActivate: (ServerSettings) -> Unit,
+    onDelete: (ServerSettings) -> Unit,
+) {
+    val profiles = settingsStore.profiles
+    var pendingDelete by remember { mutableStateOf<ServerSettings?>(null) }
+    val dark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val pageBackground = if (dark) {
+        MaterialTheme.colorScheme.background
+    } else {
+        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+    }
+    BackHandler(onBack = onBack)
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(pageBackground)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = BooksTheme.screenPadding)
+            .padding(top = 8.dp, bottom = 24.dp),
+    ) {
+        Spacer(Modifier.height(16.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            androidx.compose.material3.IconButton(onClick = onBack) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
+            }
+            Text(
+                text = "管理服务器",
+                fontSize = 26.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(onClick = onAdd) {
+                Text("添加", fontWeight = FontWeight.SemiBold)
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+
+        profiles.forEach { profile ->
+            val selected = profile.profileID == activeProfileID
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 5.dp)
+                    .clickable { onEdit(profile) },
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = if (dark) MaterialTheme.colorScheme.surfaceVariant else MaterialTheme.colorScheme.surface,
+                ),
+            ) {
+                Column(Modifier.padding(horizontal = 16.dp, vertical = 13.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = if (selected) Icons.Filled.Check else Icons.Filled.Wifi,
+                            contentDescription = null,
+                            tint = if (selected) BooksTheme.accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            text = profile.displayName,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (selected) {
+                            Text("当前", fontSize = 12.sp, color = BooksTheme.accent)
+                        }
+                    }
+                    Text(
+                        text = profile.endpointSummary,
+                        fontSize = 13.sp,
+                        lineHeight = 18.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                    Row(
+                        modifier = Modifier.padding(top = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        if (!selected) {
+                            TextButton(onClick = { onActivate(profile) }) {
+                                Text("设为当前", fontSize = 13.sp)
+                            }
+                        }
+                        Spacer(Modifier.weight(1f))
+                        if (profiles.size > 1) {
+                            androidx.compose.material3.IconButton(
+                                onClick = { pendingDelete = profile },
+                            ) {
+                                Icon(
+                                    Icons.Filled.Delete,
+                                    contentDescription = "删除服务器",
+                                    tint = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(16.dp))
+        SettingsFooter("当前服务器决定首页与书库显示哪一组书。删除配置只影响本机列表，服务器上的书和阅读记录不会被删除。")
+    }
+
+    pendingDelete?.let { profile ->
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            title = { Text("删除服务器配置？", fontWeight = FontWeight.Bold) },
+            text = {
+                Text("将从本机移除「${profile.displayName}」及其密码。服务器上的图书与阅读记录不会被删除。")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingDelete = null
+                        onDelete(profile)
+                    },
+                ) { Text("删除", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDelete = null }) { Text("取消") }
+            },
+        )
+    }
+}
+
+@Composable
+private fun ServerProfileEditorPane(
+    initial: ServerSettings,
+    initialPassword: String,
+    isNew: Boolean,
+    isActive: Boolean,
+    smb: SmbClient,
+    onBack: () -> Unit,
+    onBrowse: (ServerSettings, String) -> Unit,
+    onSave: (ServerSettings, String, Boolean) -> Unit,
+) {
+    var name by remember { mutableStateOf(initial.name) }
+    var host by remember { mutableStateOf(initial.host) }
+    var portText by remember { mutableStateOf(initial.port.toString()) }
+    var share by remember { mutableStateOf(initial.share) }
+    var username by remember { mutableStateOf(initial.username) }
+    var folderPath by remember { mutableStateOf(initial.folderPath) }
+    var secret by remember { mutableStateOf(initialPassword) }
+    var makeActive by remember { mutableStateOf(isActive) }
+    var isTesting by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf<String?>(null) }
+    var statusIsError by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+
+    fun draft(): ServerSettings = initial.copy(
+        name = name.trim(),
+        host = host.trim(),
+        port = portText.toIntOrNull()?.takeIf { it in 1..65535 } ?: 445,
+        share = share.trim(),
+        username = username.trim(),
+        folderPath = SmbClient.normalizePath(folderPath),
+    )
+
+    val dark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val pageBackground = if (dark) {
+        MaterialTheme.colorScheme.background
+    } else {
+        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+    }
+    val cardColor = if (dark) {
+        MaterialTheme.colorScheme.surfaceVariant
+    } else {
+        MaterialTheme.colorScheme.surface
+    }
+    BackHandler(onBack = onBack)
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(pageBackground)
+            .imePadding()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = BooksTheme.screenPadding)
+            .padding(top = 8.dp, bottom = 32.dp),
+    ) {
+        Spacer(Modifier.height(16.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            androidx.compose.material3.IconButton(onClick = onBack) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
+            }
+            Text(
+                text = if (isNew) "添加服务器" else "服务器详情",
+                fontSize = 26.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(
+                enabled = !name.trim().isEmpty(),
+                onClick = { onSave(draft(), secret, makeActive) },
+            ) {
+                Text("保存", fontWeight = FontWeight.SemiBold)
+            }
+        }
+
+        SettingsSection(title = "名称", cardColor = cardColor, topSpacing = 18.dp) {
+            SettingsFieldRow(
+                label = "名称",
+                value = name,
+                onValueChange = { name = it },
+                placeholder = "如 书房 NAS",
+            )
+        }
+        SettingsFooter("名称只用于本机区分多台服务器，不影响服务器上的数据。")
+
+        SettingsSection(title = "连接", cardColor = cardColor, topSpacing = 18.dp) {
+            SettingsFieldRow(
+                label = "地址",
+                value = host,
+                onValueChange = { host = it; status = null; statusIsError = false },
+                placeholder = "如 192.168.1.20",
+            )
+            FieldDivider()
+            SettingsFieldRow(
+                label = "端口",
+                value = portText,
+                onValueChange = { raw ->
+                    if (raw.length <= 5 && raw.all { it.isDigit() }) portText = raw
+                    status = null
+                    statusIsError = false
+                },
+                placeholder = "445",
+                keyboardType = KeyboardType.Number,
+            )
+            FieldDivider()
+            SettingsFieldRow(
+                label = "共享名",
+                value = share,
+                onValueChange = { share = it; status = null; statusIsError = false },
+                placeholder = "如 personal_folder",
+            )
+        }
+
+        SettingsSection(title = "账户", cardColor = cardColor, topSpacing = 18.dp) {
+            SettingsFieldRow(
+                label = "用户名",
+                value = username,
+                onValueChange = { username = it; status = null; statusIsError = false },
+                placeholder = "如 leo",
+            )
+            FieldDivider()
+            SettingsFieldRow(
+                label = "密码",
+                value = secret,
+                onValueChange = { secret = it; status = null; statusIsError = false },
+                placeholder = "未设置",
+                keyboardType = KeyboardType.Password,
+                isPassword = true,
+            )
+        }
+        SettingsFooter("密码保存在 EncryptedSharedPreferences，服务器配置 JSON 里不含密码。")
+
+        SettingsSection(title = "图书文件夹", cardColor = cardColor, topSpacing = 18.dp) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable {
+                        if (draft().isConfigured) onBrowse(draft(), secret)
+                    }
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text("当前位置", fontSize = 16.sp, color = MaterialTheme.colorScheme.onSurface)
+                    Text(
+                        text = if (folderPath == "/" || folderPath.isBlank()) "共享根目录" else folderPath,
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Text("浏览…", fontSize = 14.sp, color = BooksTheme.accent)
+            }
+        }
+
+        SettingsSection(title = "启用", cardColor = cardColor, topSpacing = 18.dp) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "设为当前服务器",
+                    fontSize = 16.sp,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f),
+                )
+                Switch(
+                    checked = makeActive,
+                    onCheckedChange = { makeActive = it },
+                    enabled = draft().isConfigured,
+                )
+            }
+        }
+        SettingsFooter("切换当前服务器后，首页与书库显示这台服务器的书；其它服务器的书仍保留在本机，可随时切回。")
+
+        SettingsSection(title = "连接测试", cardColor = cardColor, topSpacing = 18.dp) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(enabled = draft().isConfigured && !isTesting) {
+                        isTesting = true
+                        status = null
+                        statusIsError = false
+                        scope.launch {
+                            try {
+                                val entries = smb.list(draft(), secret, draft().normalizedFolderPath())
+                                isTesting = false
+                                statusIsError = false
+                                status = "连接成功，共 ${entries.size} 个文件/文件夹。"
+                            } catch (e: kotlinx.coroutines.CancellationException) {
+                                // 离开编辑页是取消，不是连接失败；不能把 CancellationException
+                                // 显示成「连接失败：StandaloneCoroutine was cancelled」。
+                                throw e
+                            } catch (e: Exception) {
+                                isTesting = false
+                                statusIsError = true
+                                status = "连接失败：${e.message ?: e.javaClass.simpleName}"
+                            }
+                        }
+                    }
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (isTesting) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = BooksTheme.accent,
+                    )
+                } else {
+                    Icon(Icons.Filled.Wifi, contentDescription = null, modifier = Modifier.size(18.dp))
+                }
+                Text(
+                    text = if (isTesting) "正在连接…" else "测试连接",
+                    fontSize = 16.sp,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            status?.let {
+                Text(
+                    text = it,
+                    fontSize = 13.sp,
+                    color = if (statusIsError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                )
+            }
+        }
     }
 }

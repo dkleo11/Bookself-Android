@@ -28,6 +28,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Book
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
@@ -35,6 +36,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -60,6 +62,8 @@ import com.leo.bookself.data.LibraryRepository
 import com.leo.bookself.data.RemoteState
 import com.leo.bookself.design.BooksTheme
 import com.leo.bookself.model.Book
+import com.leo.bookself.model.BookOrigin
+import com.leo.bookself.model.homeShelfSections
 import com.leo.bookself.ui.components.BookCover
 import com.leo.bookself.ui.components.BookOverflowMenu
 import com.leo.bookself.ui.components.EmptyShelf
@@ -106,22 +110,31 @@ fun HomeScreen(
 
     var showReadingPlan by remember { mutableStateOf(false) }
 
-    val books = library.accessibleBooks(uiState.books)
-    val continueReading = remember(books) {
-        books
-            .filter { it.progress > 0.0 && !it.isFinished }
-            .sortedWith(
-                compareByDescending<Book> { it.lastOpened ?: Double.NEGATIVE_INFINITY }
-                    .thenBy { it.id }
-            )
+    val settings = library.settingsStore.settings
+    val serverBooks = library.booksForCurrentServer(uiState.books)
+    val localBooks = uiState.books.filter { it.originResolved == BookOrigin.local }
+    // 首页内容跟随「当前激活的服务器」：三个服务器分区由这一台的 home.json 记录
+    // 派生（缺记录时仓库已用离线镜像 / 书架快照回退）。本机书单独一个分区；
+    // 书库页的「来源」只是书库列表筛选，不影响首页（见 docs/PARITY.md）。
+    val sections = remember(serverBooks, localBooks, uiState.homeIndex) {
+        homeShelfSections(serverBooks, uiState.homeIndex, localBooks)
     }
-    val wantToRead = remember(books) {
-        books.filter { it.progress == 0.0 && !it.isFinished }
+    val books = sections.allBooks
+    val loaded = uiState.ready
+    val loadingServer = settings.isConfigured && uiState.remote is RemoteState.Loading
+    // 启动停在上次选中的服务器、但本机还没有该服务器的书时，首页自己拉一次：
+    // 以前只有进「书库」页才会触发刷新，首页会一直显示空书架。
+    LaunchedEffect(loaded, settings.serverURLText, settings.normalizedFolderPath(), uiState.activeServerID) {
+        if (loaded && settings.isConfigured && serverBooks.isEmpty() && uiState.remote is RemoteState.Idle) {
+            library.refreshRemoteLibrary()
+        }
     }
-    val finished = remember(books) {
-        books.filter { it.isFinished }
-    }
+    // 服务器书的真实封面按需拉取（首页展示的这几本）。
+    androidx.compose.runtime.LaunchedEffect(books) { library.requestRemoteCovers(books) }
     val failure = (uiState.remote as? RemoteState.Failed)?.message
+    // 服务器还没返回目录（首次刷新 / 正在刷新）时显示「载入中」；只有服务器确实
+    // 返回了空目录、且首页记录与离线镜像都为空时，才显示「书库还没有图书」。
+    val waitingForServerListing = settings.isConfigured && uiState.remote !is RemoteState.Loaded
 
     Box(
         modifier = modifier
@@ -135,19 +148,44 @@ fun HomeScreen(
                 .padding(top = 8.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(32.dp),
         ) {
-            ScreenTitleRow(title = "首页", isWide = isWide) {
-                GoalRingButton(
-                    minutes = todayMinutes,
-                    goal = dailyGoal,
-                    onClick = { showReadingPlan = true },
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                ScreenTitleRow(title = "首页", isWide = isWide) {
+                    GoalRingButton(
+                        minutes = todayMinutes,
+                        goal = dailyGoal,
+                        onClick = { showReadingPlan = true },
+                    )
+                }
+                // 首页内容跟随当前激活服务器，明确显示这一台的名字（书库页的「来源」
+                // 只是列表筛选，不影响这里）。
+                Text(
+                    text = if (settings.isConfigured) {
+                        "服务器：${settings.displayName}"
+                    } else {
+                        "本机图书"
+                    },
+                    fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = padding),
                 )
             }
 
             if (books.isEmpty()) {
                 EmptyShelf(
-                    title = if (failure == null) "书库还没有图书" else "无法载入服务器书库",
-                    message = failure
-                        ?: "在「书库」中导入 EPUB 或 PDF，开始你的阅读。",
+                    title = when {
+                        !loaded -> "正在载入书库…"
+                        !uiState.homeIndexReady -> "正在载入首页记录…"
+                        failure != null -> "无法载入服务器书库"
+                        loadingServer || waitingForServerListing -> "正在载入服务器书库…"
+                        else -> "书库还没有图书"
+                    },
+                    message = when {
+                        !loaded -> "正在读取本机书库，请稍候。"
+                        !uiState.homeIndexReady -> "正在读取这台服务器的首页记录，请稍候。"
+                        failure != null -> failure
+                        loadingServer || waitingForServerListing -> "正在从服务器读取图书列表，请稍候。"
+                        else -> "在「书库」中导入 EPUB 或 PDF，开始你的阅读。"
+                    },
                     extraMessage = if (failure != null) {
                         "到「设置」检查服务器与图书文件夹，然后点「从服务器刷新书库」。"
                     } else {
@@ -157,14 +195,41 @@ fun HomeScreen(
                     modifier = Modifier.padding(top = 40.dp),
                 )
             } else {
-                if (continueReading.isNotEmpty()) {
+                // 有书时服务器刷新失败以前完全看不见：加一条与书库页同文案的横幅，
+                // 用户至少知道当前列表可能是旧的。
+                if (failure != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = padding)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.Top,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Warning,
+                            contentDescription = null,
+                            tint = BooksTheme.accent,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = "服务器书库刷新失败：$failure",
+                            fontSize = 13.sp,
+                            lineHeight = 18.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                if (sections.continueReading.isNotEmpty()) {
                     HomeSection(title = "继续阅读", isWide = isWide) {
                         LazyRow(
                             modifier = Modifier.fillMaxWidth(),
                             contentPadding = PaddingValues(horizontal = padding, vertical = 4.dp),
                             horizontalArrangement = Arrangement.spacedBy(16.dp),
                         ) {
-                            items(continueReading, key = { it.id }) { book ->
+                            items(sections.continueReading, key = { it.id }) { book ->
                                 ContinueReadingCard(
                                     book = book,
                                     isWide = isWide,
@@ -176,20 +241,31 @@ fun HomeScreen(
                     }
                 }
 
-                if (wantToRead.isNotEmpty()) {
+                if (sections.wantToRead.isNotEmpty()) {
                     HomeSection(title = "待读", isWide = isWide) {
                         HomeCoverShelf(
-                            books = wantToRead,
+                            books = sections.wantToRead,
                             padding = padding,
                             onOpenBook = onOpenBook,
                         )
                     }
                 }
 
-                if (finished.isNotEmpty()) {
+                if (sections.finished.isNotEmpty()) {
                     HomeSection(title = "已读完", isWide = isWide) {
                         HomeCoverShelf(
-                            books = finished,
+                            books = sections.finished,
+                            padding = padding,
+                            onOpenBook = onOpenBook,
+                        )
+                    }
+                }
+
+                // 本机导入的书单独一个分区：不随激活服务器变化，也不混进服务器三分区。
+                if (sections.local.isNotEmpty()) {
+                    HomeSection(title = "本机", isWide = isWide) {
+                        HomeCoverShelf(
+                            books = sections.local,
                             padding = padding,
                             onOpenBook = onOpenBook,
                         )

@@ -4,6 +4,13 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.pm.PackageManager
 import com.leo.bookself.R
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 
 /**
  * 系统应用图标。
@@ -64,6 +71,18 @@ object AppIconCatalog {
     }
 }
 
+/**
+ * 一次图标切换的进程级状态（P2-32）：页面只观察，不负责写。
+ *
+ * `pendingId` 非空时按钮禁用并显示转圈；`currentId` 永远是**系统实际启用**的 alias，
+ * 切换失败不做乐观更新。
+ */
+data class AppIconSwitchState(
+    val currentId: String,
+    val pendingId: String? = null,
+    val errorMessage: String? = null,
+)
+
 /** 纯逻辑，不碰 Android API，JVM 单测直接测这里。 */
 object AppIconPlanner {
     /**
@@ -76,6 +95,22 @@ object AppIconPlanner {
         if (isEnabled(blue.alias)) return blue.id
         return AppIconCatalog.options.firstOrNull { isEnabled(it.alias) }?.id ?: ""
     }
+
+    /**
+     * 切换落定后的状态（P2-32）：`select` 返回的是「打算启用的 id」，不是事务结果，
+     * 所以必须再用系统实际启用的 alias 复核——失败时保留实际值并给出错误文案，
+     * 不做乐观更新（否则图标没换、界面却打勾）。
+     */
+    fun settled(
+        requestedId: String,
+        landedId: String,
+        actualId: String,
+        failureMessage: String = "图标没有更换成功，请稍后再试。",
+    ): AppIconSwitchState = AppIconSwitchState(
+        currentId = actualId,
+        pendingId = null,
+        errorMessage = if (actualId == requestedId && landedId == requestedId) null else failureMessage,
+    )
 
     /**
      * 切换步骤：先启用目标，再关掉其余（包括旧棕色迁移入口）。
@@ -92,6 +127,32 @@ object AppIconPlanner {
 class AppIconController(private val context: Context) {
     private val prefs = context.getSharedPreferences(AppIconCatalog.PREFS_NAME, Context.MODE_PRIVATE)
     private val pm: PackageManager get() = context.packageManager
+
+    /**
+     * 切换图标跑在**进程级** scope，而不是设置页的组合协程（P2-32）。
+     *
+     * 写 activity-alias 的 PackageManager 调用在协程被取消后仍可能已经生效：
+     * 用户在切换瞬间返回，页面协程作废，界面就永远拿不到「换了/没换成」的结果。
+     * 放进独立 scope 后页面只观察 [switchState]，离页/重建都只是少一个观察者。
+     */
+    private val switchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val _switchState = MutableStateFlow(AppIconSwitchState(currentId()))
+    val switchState: StateFlow<AppIconSwitchState> = _switchState.asStateFlow()
+
+    /** 发起切换；已有切换在跑或是同一款图标时返回 false（不重复启用/关闭 alias）。 */
+    fun selectAsync(option: AppIconOption): Boolean {
+        val state = _switchState.value
+        if (state.pendingId != null) return false
+        if (state.currentId == option.id) return false
+        _switchState.value = state.copy(pendingId = option.id, errorMessage = null)
+        switchScope.launch {
+            val landed = runCatching { select(option) }.getOrDefault("")
+            val actual = runCatching { currentId() }.getOrDefault(state.currentId)
+            _switchState.value = AppIconPlanner.settled(option.id, landed, actual)
+        }
+        return true
+    }
 
     fun isEnabled(alias: String): Boolean =
         when (pm.getComponentEnabledSetting(component(alias))) {

@@ -8,34 +8,51 @@ import com.leo.bookself.model.BookFormat
 import com.leo.bookself.model.BookOrigin
 import com.leo.bookself.model.BookRecord
 import com.leo.bookself.model.ReadingPlan
+import com.leo.bookself.model.ServerSettings
 import com.leo.bookself.model.ServerSettingsStore
 import com.leo.bookself.services.BookCache
 import com.leo.bookself.services.BookFileParser
 import com.leo.bookself.services.ConflictChoice
 import com.leo.bookself.services.CoverStore
+import com.leo.bookself.services.HomeIndex
+import com.leo.bookself.services.HomeIndexEntry
 import com.leo.bookself.services.ImportService
 import com.leo.bookself.services.RecordRouter
+import com.leo.bookself.services.RemoteCoverExtractor
 import com.leo.bookself.services.RemoteEntry
 import com.leo.bookself.services.RemoteLibrary
 import com.leo.bookself.services.SearchText
+import com.leo.bookself.services.ShelfCollection
+import com.leo.bookself.services.ShelfCollectionStore
+import com.leo.bookself.services.SidecarStore
+import com.leo.bookself.services.SmbByteRangeSource
 import com.leo.bookself.services.SmbClient
 import com.leo.bookself.services.SyncOutcome
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.text.Collator
-import java.time.LocalDate
+import java.time.Instant
+import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.math.max
@@ -58,6 +75,19 @@ enum class LibraryFilter(val label: String) {
     PDF("PDF"),
 }
 
+/**
+ * 书库来源：用户上一次在「书库」标题旁选的「本机 / 某台服务器」。
+ * 持久化在 SharedPreferences（`bookself.library.source`），页面跳转、重启 App 都保持不变。
+ */
+enum class LibrarySource(val key: String) {
+    LOCAL("local"),
+    SERVER("server");
+
+    companion object {
+        fun fromKey(raw: String?): LibrarySource = entries.firstOrNull { it.key == raw } ?: LOCAL
+    }
+}
+
 sealed interface RemoteState {
     data object Idle : RemoteState
     data object Loading : RemoteState
@@ -70,6 +100,24 @@ data class LibraryUiState(
     val sortOrder: BookSortOrder = BookSortOrder.RECENT,
     val filter: LibraryFilter = LibraryFilter.ALL,
     val remote: RemoteState = RemoteState.Idle,
+    /** 上一次选的来源（持久化）；页面跳转不会回退到「本机」。 */
+    val source: LibrarySource = LibrarySource.LOCAL,
+    /** 当前选中的服务器 profile。切换 profile 时变化，首页据此重组。 */
+    val activeServerID: String = "",
+    /**
+     * 当前激活服务器的首页内容记录：服务器 `<图书文件夹>/.bookself/home.json`
+     * 与本机离线镜像 `filesDir/Records/Home/<namespace>.json` 的合并结果。
+     * 首页三个分区只由它派生；切换服务器后整组替换，不会残留上一台的内容。
+     * null 表示这台服务器还没有可用的记录文件（首页按书架快照回退）。
+     */
+    val homeIndex: HomeIndex? = null,
+    /** 当前激活服务器的首页记录是否已至少载入过一次（离线镜像/书架快照都算）。 */
+    val homeIndexReady: Boolean = false,
+    /**
+     * 冷启动时 `library.json` 的读取/解码/迁移在 IO 协程上完成；完成前 UI 显示
+     * 「正在载入书库…」而不是「书库还没有图书」，也不再阻塞 Application.onCreate。
+     */
+    val ready: Boolean = false,
 )
 
 /**
@@ -94,10 +142,16 @@ class LibraryRepository(val context: Context) {
         prettyPrint = true
     }
     private val listSerializer = ListSerializer(Book.serializer())
+    private val isoFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss'Z'")
+        .withZone(ZoneOffset.UTC)
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val refreshMutex = Mutex()
     private val recordSaveMutex = Mutex()
+    private val homeSyncMutex = Mutex()
+    private var homeSyncJob: Job? = null
+    /** 正在拉封面 / 已经拉过的书：避免列表每帧重复触发同一本的 SMB 往返。 */
+    private val coverRequestsInFlight = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
 
     /**
      * 阅读记录同步接线：服务器书的日常保存走长期队列（先落本机镜像，再串行/防抖
@@ -112,7 +166,22 @@ class LibraryRepository(val context: Context) {
 
     private var loaded = false
 
+    /**
+     * library.json 的串行、防抖写入：翻页只更新内存状态并合并成一次 IO 落盘，
+     * 主线程不再编码/写整份书架。结构变化（导入、刷新、迁移）用 immediate 立即排一次。
+     */
+    private val librarySaver = DebouncedFileSaver(libraryFile, scope, LIBRARY_SAVE_DEBOUNCE_MS) {
+        json.encodeToString(listSerializer, _state.value.books)
+    }
+
     init {
+        // 主线程不再读整份 library.json：文件读取、JSON 解码、身份/目录迁移与离线
+        // 首页镜像统一在仓库的 IO scope 上执行。冷启动先给 UI 一个 ready=false 的
+        // 加载态，几百本书 / 首次 EncryptedSharedPreferences 解密不再卡 Application.onCreate。
+        scope.launch { initialize() }
+    }
+
+    private suspend fun initialize() {
         load()
         val settings = settingsStore.settings
         if (settings.isConfigured && !prefs.contains(KEY_LAST_REMOTE_ENDPOINT) &&
@@ -121,9 +190,122 @@ class LibraryRepository(val context: Context) {
             prefs.edit().putString(KEY_LAST_REMOTE_ENDPOINT, settings.serverURLText).apply()
         }
         persistSortOrder()
+        // 书库来源也要在冷启动时恢复：以前它是 LibraryScreen 里的 remember，页面一跳就回「本机」。
+        _state.value = _state.value.copy(
+            source = LibrarySource.fromKey(prefs.getString(KEY_LIBRARY_SOURCE, null)),
+        )
         _state.value = _state.value.copy(books = sorted(_state.value.books))
+        migrateLegacyServerIdentities()
+        migrateLegacySyncNamespaces()
+        adoptLegacyServerIdentity()
+        _state.value = _state.value.copy(
+            activeServerID = settingsStore.activeProfileID,
+            ready = true,
+        )
+        applyOfflineHomeIndex()
         scope.launch { ensureCovers() }
         syncQueue.seed(_state.value.books)
+    }
+
+    /**
+     * 统一升级服务器书的身份与 id：
+     *
+     * 1. 1.0.1 之前身份是 `serverURLText|normalizedFolderPath`，之后与 iOS 统一为
+     *    `smb://host:port/share/folder`。旧身份会过不了 `isSyncable` 的
+     *    `== serverIdentity()` 闸门（记录永远不同步），必须按 profile 反查升级。
+     * 2. 旧版 id 只按路径派生（`stableRemoteID(path)`），新公式带服务器身份。
+     *    这一步不依赖「当前服务器」：每本书用自己的 `remoteShelfIdentity` 重算，
+     *    否则非当前 profile 的老书会永远停在旧公式，端内两套 id 并存。
+     * 3. 完全没有身份的老书，只有「它确实是当前服务器上一次成功列出的那组」
+     *    （prefs 的 endpoint/folder 与当前配置一致）才补身份，避免误认。
+     */
+    private fun migrateLegacyServerIdentities() {
+        val profiles = settingsStore.profiles
+        if (profiles.isEmpty()) return
+        val settings = settingsStore.settings
+        val currentShelfConfirmed = settings.isConfigured &&
+            prefs.getString(KEY_LAST_REMOTE_ENDPOINT, null) == settings.serverURLText &&
+            prefs.getString(KEY_LAST_REMOTE_FOLDER, null) == settings.normalizedFolderPath()
+        val currentIdentity = if (currentShelfConfirmed) serverIdentityFor(settings) else null
+
+        var changed = false
+        val next = _state.value.books.map { book ->
+            if (book.originResolved != BookOrigin.server) return@map book
+            val path = book.remotePath ?: return@map book
+            val stored = book.remoteShelfIdentity
+            val ownIdentity: String = when {
+                stored != null && profiles.any { serverIdentityFor(it) == stored } -> stored
+                stored != null -> profiles.firstOrNull { legacyServerIdentity(it) == stored }
+                    ?.let { serverIdentityFor(it) } ?: return@map book
+                else -> currentIdentity ?: return@map book
+            }
+            // 旧版只按路径派生的 id → 按「身份 + 路径」重算；已是新公式的不动。
+            val legacyID = isLegacyPathDerivedServerID(book.id, path)
+            val newID = if (legacyID) Book.stableRemoteID("$ownIdentity\u0000$path") else book.id
+            if (book.remoteShelfIdentity == ownIdentity && book.id == newID) return@map book
+            changed = true
+            book.copy(remoteShelfIdentity = ownIdentity, id = newID)
+        }
+        if (changed) {
+            _state.value = _state.value.copy(books = sorted(next))
+            save(immediate = true)
+        }
+    }
+
+    /**
+     * 旧身份 hash 名的同步目录 → 新身份 hash 名。升级后如果直接换公式，
+     * 断网时留下的待重试记录会留在旧目录、再也没有人重放。一次性迁移（幂等）：
+     * 旧目录存在且新目录不存在时才 rename，迁移失败只记录日志，不阻塞启动。
+     */
+    private fun migrateLegacySyncNamespaces() {
+        val root = File(context.filesDir, "Records/SyncMeta")
+        for (profile in settingsStore.profiles) {
+            val oldKey = namespaceKeyForIdentity(legacyServerIdentity(profile))
+            val newKey = namespaceKeyForIdentity(serverIdentityFor(profile))
+            if (oldKey == newKey) continue
+            val oldDir = File(root, oldKey)
+            val newDir = File(root, newKey)
+            if (!oldDir.isDirectory || newDir.exists()) continue
+            val moved = runCatching {
+                root.mkdirs()
+                oldDir.renameTo(newDir)
+            }.getOrDefault(false)
+            if (!moved) Log.e("Bookself", "旧同步目录迁移失败：$oldKey → $newKey")
+        }
+    }
+
+    /**
+     * 升级到多服务器之前写入的服务器书没有 [Book.remoteShelfIdentity]。只在
+     * 「它确实是当前服务器上一次成功列出的那组」时补上身份，避免误认。
+     */
+    private fun adoptLegacyServerIdentity() {
+        val settings = settingsStore.settings
+        if (!settings.isConfigured) return
+        val folder = settings.normalizedFolderPath()
+        if (prefs.getString(KEY_LAST_REMOTE_ENDPOINT, null) != settings.serverURLText ||
+            prefs.getString(KEY_LAST_REMOTE_FOLDER, null) != folder
+        ) return
+        val identity = syncQueue.serverIdentity(settings)
+        var changed = false
+        val next = _state.value.books.map { book ->
+            if (book.originResolved != BookOrigin.server) return@map book
+            val ownIdentity = book.remoteShelfIdentity ?: identity
+            val path = book.remotePath ?: return@map book
+            // 旧版 id 只按路径派生（`stableRemoteID(path)`）；刷新新书用
+            // `stableRemoteID(identity + "\0" + path)`（与 iOS 一致）。确认这本书
+            // 属于当前服务器后，把旧公式的 id 一并修正，否则同一端内两套 id 并存，
+            // 按 book.id 存的页码缓存 / 封面会与刷新后的书对不上。
+            val legacyID = isLegacyPathDerivedServerID(book.id, path)
+            val newID = if (legacyID) Book.stableRemoteID("$ownIdentity\u0000$path") else book.id
+            if (book.remoteShelfIdentity != ownIdentity || book.id != newID) {
+                changed = true
+                book.copy(remoteShelfIdentity = ownIdentity, id = newID)
+            } else book
+        }
+        if (changed) {
+            _state.value = _state.value.copy(books = sorted(next))
+            save(immediate = true)
+        }
     }
 
     // MARK: - Persistence
@@ -148,38 +330,41 @@ class LibraryRepository(val context: Context) {
         var shelf = books
         // Migrate pre-normalization server paths: `/书.epub` vs `书.epub`
         // produced different cross-device bookKeys.
+        // id 同时按「服务器身份 + 路径」重算（与刷新新书、iOS 同一公式）。
+        // 只按路径派生会让旧书的 id 与刷新后生成的新 id 不同，本机按 id
+        // 存的页码缓存 / 封面会失配。
+        val migrationSettings = settingsStore.settings
+        val fallbackIdentity = if (migrationSettings.isConfigured) {
+            syncQueue.serverIdentity(migrationSettings)
+        } else null
         shelf = shelf.map { book ->
             val path = book.remotePath
-            if (book.originResolved == BookOrigin.server && path != null && !path.startsWith("/")) {
+            if (book.originResolved == BookOrigin.server && path != null) {
                 val normalized = SmbClient.normalizePath(path)
-                book.copy(remotePath = normalized, id = Book.stableRemoteID(normalized))
+                if (normalized != path || !path.startsWith("/")) {
+                    val identity = book.remoteShelfIdentity ?: fallbackIdentity
+                    val newID = identity
+                        ?.let { Book.stableRemoteID("$it\u0000$normalized") }
+                        ?: book.id
+                    book.copy(remotePath = normalized, id = newID)
+                } else book
             } else book
         }
+        // 旧版本可能给同一个文件写过两条记录（`x.epub` 与 `/x.epub`）。路径归一化后
+        // 它们会得到同一个 id，LazyColumn 的 key 重复会直接崩在书库页；先归并。
+        shelf = dedupeServerBooks(shelf, fallbackIdentity)
         _state.value = _state.value.copy(books = shelf)
-        if (books.isEmpty() && shelf.isNotEmpty()) save()
+        // 迁移/归并改变过任何一条就落盘（原来的条件 `books.isEmpty() && shelf.isNotEmpty()`
+        // 对「非空但被迁移」永远为假，等于没保存）。
+        if (shelf != books) save(immediate = true)
     }
 
-    private fun save() {
-        try {
-            val temp = File(context.filesDir, "library.json.tmp")
-            temp.writeText(json.encodeToString(listSerializer, _state.value.books))
-            val target = libraryFile.toPath()
-            runCatching {
-                java.nio.file.Files.move(
-                    temp.toPath(), target,
-                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-                    java.nio.file.StandardCopyOption.ATOMIC_MOVE,
-                )
-            }.onFailure {
-                // ATOMIC_MOVE 不被文件系统支持时退回普通替换，绝不先删目标。
-                java.nio.file.Files.move(
-                    temp.toPath(), target,
-                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-                )
-            }
-        } catch (e: Exception) {
-            Log.e("Bookself", "library.json 写入失败", e)
-        }
+    /**
+     * 只把「要写」告诉 IO 侧的串行写入器，调用线程（包括主线程）立即返回。
+     * 连续翻页用 debounce 合并；导入/刷新/迁移用 immediate 保证结构变化尽快落盘。
+     */
+    private fun save(immediate: Boolean = false) {
+        librarySaver.requestSave(immediate)
     }
 
     private fun isoStamp(): String =
@@ -200,6 +385,13 @@ class LibraryRepository(val context: Context) {
 
     fun setFilter(filter: LibraryFilter) {
         _state.value = _state.value.copy(filter = filter)
+    }
+
+    /** 切换书库来源（本机 / 服务器）并持久化：跳页、重启都保持用户上一次的选择。 */
+    fun setSource(source: LibrarySource) {
+        if (_state.value.source == source) return
+        prefs.edit().putString(KEY_LIBRARY_SOURCE, source.key).apply()
+        _state.value = _state.value.copy(source = source)
     }
 
     fun sorted(books: List<Book> = _state.value.books, order: BookSortOrder = _state.value.sortOrder): List<Book> {
@@ -251,18 +443,54 @@ class LibraryRepository(val context: Context) {
 
     // MARK: - Mutations
 
-    fun update(book: Book) {
-        val current = _state.value.books
-        val index = current.indexOfFirst { it.id == book.id }
-        if (index < 0) {
+    fun update(book: Book, immediate: Boolean = false) {
+        var found = false
+        // 「查找 + 替换 + 排序」放进 StateFlow 的 CAS 循环：同步回写（IO 线程）
+        // 与用户操作（主线程）可能同时更新书架，非原子读改写会丢其中一方的改动。
+        _state.update { current ->
+            val index = current.books.indexOfFirst { it.id == book.id }
+            if (index < 0) {
+                current
+            } else {
+                found = true
+                val next = current.books.toMutableList().also { it[index] = book }
+                current.copy(books = sorted(next, current.sortOrder))
+            }
+        }
+        if (!found) {
             // A book removed by a server refresh must not be resurrected by
             // markOpened/toggleFinished from a stale detail page (iOS parity).
             android.util.Log.w("Bookself", "忽略对已不在书库中的书的更新：${book.title}")
             return
         }
-        val next = current.toMutableList().also { it[index] = book }
-        _state.value = _state.value.copy(books = sorted(next))
-        save()
+        save(immediate)
+    }
+
+    /**
+     * 只定向改封面字段（按 id）。下载 / 远端封面抽取在 IO 线程执行，期间
+     * `applyRecordToShelf` / `applyHomeIndex` 可能刚把进度刷新了；把调用方的
+     * 旧 [Book] 快照整条写回会覆盖新进度（P1-4）。CAS 循环里只动 coverName。
+     */
+    private fun updateCoverName(bookId: String, coverName: String?) {
+        if (coverName.isNullOrBlank()) return
+        var changed = false
+        _state.update { current ->
+            val index = current.books.indexOfFirst { it.id == bookId }
+            if (index < 0) {
+                current
+            } else {
+                val book = current.books[index]
+                if (book.coverName == coverName) {
+                    current
+                } else {
+                    changed = true
+                    val next = current.books.toMutableList()
+                    next[index] = book.copy(coverName = coverName)
+                    current.copy(books = sorted(next, current.sortOrder))
+                }
+            }
+        }
+        if (changed) save(immediate = true)
     }
 
     fun markOpened(book: Book, progress: Double? = null) {
@@ -272,24 +500,107 @@ class LibraryRepository(val context: Context) {
             updated = updated.copy(progress = progress.coerceIn(0.0, 1.0))
         }
         update(updated)
+        if (updated.originResolved == BookOrigin.server) {
+            // 首页分区由 home.json 派生：先本地合并一次并发布，不等 SMB 往返。
+            publishLocalHomeIndexChange()
+            scheduleHomeSync()
+        }
+    }
+
+    /**
+     * 设置里切换当前服务器后调用：清掉上一台的加载状态并触发首页重组。
+     * 书不删：每台服务器的书架都留在 library.json，离线切换也能立刻显示。
+     * 首页内容记录同步换组：先用内存书架快照立刻派生新服务器的三个分区
+     * （纯计算、不读盘），再由 IO 协程用这台服务器的 home.json / 离线镜像补齐。
+     */
+    fun activeServerChanged() {
+        _state.update {
+            it.copy(
+                remote = RemoteState.Idle,
+                activeServerID = settingsStore.activeProfileID,
+                books = sorted(it.books, it.sortOrder),
+            )
+        }
+        val settings = settingsStore.settings
+        val identity = syncQueue.serverIdentity(settings)
+        // 在 CAS 循环外算好快照：update 可能重试，不能每次重算并带上新的 updatedAt。
+        val snapshot = if (settings.isConfigured) homeIndexFromBooks(identity) else null
+        _state.update {
+            it.copy(homeIndex = snapshot, homeIndexReady = true)
+        }
+        scope.launch {
+            // 这台服务器的离线镜像：断网 / 首次启动时也能给出完整的首页分区。
+            applyOfflineHomeIndex()
+            ensureCovers()
+            syncQueue.seed(_state.value.books)
+            syncHomeIndex(settingsStore.settings)
+        }
     }
 
     fun toggleFinished(book: Book) {
         val existing = bookById(book.id) ?: book
+        val stamp = RefDate.now()
         val updated = if (existing.isFinished) {
             existing.copy(
                 isFinished = false,
                 progress = existing.progressBeforeFinish ?: 0.99,
                 progressBeforeFinish = null,
+                finishedUpdatedAt = stamp,
             )
         } else {
             existing.copy(
                 isFinished = true,
                 progressBeforeFinish = existing.progress,
                 progress = 1.0,
+                finishedUpdatedAt = stamp,
             )
         }
-        update(updated)
+        update(updated, immediate = true)
+        // 服务器书：用户按下按钮后立刻写 home.json（不走 3 秒翻页防抖），
+        // 让另一台设备尽快看到完成状态；本机书状态仍只留本机。
+        if (updated.originResolved == BookOrigin.server) {
+            // 首页「已读完/继续阅读」由 home.json 派生：先本地合并一次，点击即生效。
+            publishLocalHomeIndexChange()
+            scheduleHomeSync(0)
+        }
+    }
+
+    // MARK: - 导入（跨页面存活）
+
+    data class ImportBatchResult(val importedCount: Int, val failures: List<String>)
+
+    private val _importRunning = MutableStateFlow(false)
+    val importRunning: StateFlow<Boolean> = _importRunning.asStateFlow()
+    private val _importResult = MutableStateFlow<ImportBatchResult?>(null)
+    val importResult: StateFlow<ImportBatchResult?> = _importResult.asStateFlow()
+
+    /**
+     * 导入走仓库的长生命周期 scope（IO），「复制文件 + 落库」在同一个 IO 块内完成。
+     *
+     * 页面级 `rememberCoroutineScope` 会在切页 / 旋转时取消：最坏情况是文件已经
+     * `Files.move` 到 `filesDir/Books`、`upsertImported` 却没执行——用户看到
+     * 「导入失败 / 书丢了」，磁盘上却留着一条不在 library.json 里的孤儿书。
+     */
+    fun startImport(uris: List<android.net.Uri>) {
+        if (_importRunning.value) return
+        _importRunning.value = true
+        _importResult.value = null
+        scope.launch {
+            val outcome = runCatching { importer.importUris(uris) }.getOrElse { error ->
+                ImportService.ImportResult(
+                    imported = emptyList(),
+                    failures = listOf("导入失败：${error.message ?: error.javaClass.simpleName}"),
+                )
+            }
+            if (outcome.imported.isNotEmpty()) upsertImported(outcome.imported)
+            _importResult.value = ImportBatchResult(outcome.imported.size, outcome.failures)
+            _importRunning.value = false
+        }
+    }
+
+    /** 提示弹过一次就清掉，避免重组时重复弹窗。 */
+    fun clearImportResult() {
+        _importResult.value = null
     }
 
     fun upsertImported(imported: List<Book>) {
@@ -305,6 +616,7 @@ class LibraryRepository(val context: Context) {
                     lastOpened = old.lastOpened,
                     isFinished = old.isFinished,
                     progressBeforeFinish = old.progressBeforeFinish,
+                    finishedUpdatedAt = old.finishedUpdatedAt,
                     collection = old.collection,
                     coverName = old.coverName ?: book.coverName,
                     blurb = old.blurb.ifEmpty { book.blurb },
@@ -314,15 +626,122 @@ class LibraryRepository(val context: Context) {
             }
         }
         _state.value = _state.value.copy(books = sorted(current))
-        save()
+        save(immediate = true)
     }
 
     fun booksForCurrentServer(books: List<Book>): List<Book> {
         val settings = settingsStore.settings
-        if (!settings.isConfigured || prefs.getString(KEY_LAST_REMOTE_ENDPOINT, null) != settings.serverURLText ||
-            prefs.getString(KEY_LAST_REMOTE_FOLDER, null) != settings.normalizedFolderPath()
-        ) return emptyList()
-        return books.filter { it.originResolved == BookOrigin.server }
+        if (!settings.isConfigured) return emptyList()
+        // 每台服务器（host/port/share/folder）一组：切换 profile 只换当前这组。
+        val identity = syncQueue.serverIdentity(settings)
+        return books.filter { it.originResolved == BookOrigin.server && it.remoteShelfIdentity == identity }
+    }
+
+    // MARK: - 收藏夹（仓库级串行队列）
+
+    /**
+     * 收藏夹是服务器上的共享文件：创建 / 加入 / 移出都是「读-改-写」。
+     * 以前调用方是 `rememberCoroutineScope()`，离开书库页就取消，服务器可能已写、
+     * 界面却没收到结果。现在全部交给仓库的长生命周期 scope + 单一 Mutex 串行，
+     * 页面只观察 [collectionState]；切页/旋转不会再留下「服务器写了但界面不知道」。
+     */
+    data class CollectionUiState(
+        val tag: String,
+        val collections: List<ShelfCollection> = emptyList(),
+        val loaded: Boolean = false,
+        val busy: Boolean = false,
+        val error: String? = null,
+        /** 仅 create 成功时为 true，页面据此关闭「新建收藏夹」对话框。 */
+        val created: Boolean = false,
+    )
+
+    private val _collectionState = MutableStateFlow<CollectionUiState?>(null)
+    val collectionState: StateFlow<CollectionUiState?> = _collectionState.asStateFlow()
+    private val collectionMutex = Mutex()
+
+    private fun collectionStore(
+        useServer: Boolean,
+        settings: ServerSettings,
+        password: String,
+    ): ShelfCollectionStore = ShelfCollectionStore(
+        context,
+        smb,
+        if (useServer) settings else null,
+        if (useServer) password else "",
+    )
+
+    fun loadCollections(tag: String, useServer: Boolean, settings: ServerSettings, password: String) {
+        scope.launch {
+            collectionMutex.withLock {
+                _collectionState.value = CollectionUiState(tag = tag, busy = true)
+                try {
+                    val list = collectionStore(useServer, settings, password).load()
+                    _collectionState.value = CollectionUiState(tag, list, loaded = true)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    _collectionState.value = CollectionUiState(
+                        tag,
+                        loaded = false,
+                        error = "收藏夹读取失败：${e.message ?: e.javaClass.simpleName}",
+                    )
+                }
+            }
+        }
+    }
+
+    fun toggleCollection(
+        tag: String,
+        useServer: Boolean,
+        settings: ServerSettings,
+        password: String,
+        bookKey: String,
+        collectionId: String,
+    ) {
+        val previous = _collectionState.value?.takeIf { it.tag == tag }?.collections.orEmpty()
+        scope.launch {
+            collectionMutex.withLock {
+                _collectionState.value = CollectionUiState(tag, previous, loaded = true, busy = true)
+                try {
+                    val updated = collectionStore(useServer, settings, password).toggle(bookKey, collectionId)
+                    _collectionState.value = CollectionUiState(tag, updated, loaded = true)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    _collectionState.value = CollectionUiState(
+                        tag, previous, loaded = true,
+                        error = "收藏夹保存失败：${e.message ?: e.javaClass.simpleName}",
+                    )
+                }
+            }
+        }
+    }
+
+    fun createCollection(
+        tag: String,
+        useServer: Boolean,
+        settings: ServerSettings,
+        password: String,
+        name: String,
+        bookKey: String?,
+    ) {
+        val previous = _collectionState.value?.takeIf { it.tag == tag }?.collections.orEmpty()
+        scope.launch {
+            collectionMutex.withLock {
+                _collectionState.value = CollectionUiState(tag, previous, loaded = true, busy = true)
+                try {
+                    val updated = collectionStore(useServer, settings, password).create(name, bookKey)
+                    _collectionState.value = CollectionUiState(tag, updated, loaded = true, created = true)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    _collectionState.value = CollectionUiState(
+                        tag, previous, loaded = true,
+                        error = e.message ?: "收藏夹创建失败",
+                    )
+                }
+            }
+        }
     }
 
     /** Merge-not-replace: only the server group is rebuilt; local books stay. */
@@ -357,10 +776,14 @@ class LibraryRepository(val context: Context) {
                 _state.update { it.copy(remote = RemoteState.Idle) }
                 return@withLock
             }
+            val shelfIdentity = syncQueue.serverIdentity(settings)
             val previousByPath = indexServerBooksByPath(booksForCurrentServer(_state.value.books))
+            // 只替换「当前这台服务器」的组；本机书和其它服务器的书原样保留。
+            val retained = _state.value.books.filter { book ->
+                book.originResolved == BookOrigin.local || book.remoteShelfIdentity != shelfIdentity
+            }
             val serverBooks = entries.map { entry ->
                 val old = previousByPath[entry.path]
-                val shelfIdentity = syncQueue.serverIdentity(settings)
                 val id = old?.id ?: Book.stableRemoteID("$shelfIdentity\u0000${entry.path}")
                 Book(
                     id = id,
@@ -378,6 +801,7 @@ class LibraryRepository(val context: Context) {
                     // P2-20：新书用服务器文件的最后写入时间，已有书保留原 dateAdded。
                     dateAdded = serverDateAdded(old, entry.modified),
                     isFinished = old?.isFinished ?: false,
+                    finishedUpdatedAt = old?.finishedUpdatedAt,
                     collection = old?.collection,
                     blurb = old?.blurb ?: "",
                     language = old?.language ?: "zh",
@@ -393,19 +817,306 @@ class LibraryRepository(val context: Context) {
                 .apply()
             _state.update { current ->
                 current.copy(
-                    books = sorted(current.books.filter { it.originResolved == BookOrigin.local } + serverBooks),
+                    books = sorted(retained + serverBooks),
                     remote = RemoteState.Loaded(serverBooks.size),
                 )
             }
-            save()
+            save(immediate = true)
             scope.launch { ensureCovers() }
             // 刷新成功说明网络已恢复：播种状态并重放断网时暂存的记录。
             syncQueue.seed(_state.value.books)
             syncQueue.retryPending(_state.value.books)
+            // 首页内容记录：拉服务器上的最近阅读并按 lastOpened 合并。
+            syncHomeIndex(settings)
         }
     }
 
-    /** Download a server book into the offline cache; returns the cached file. */
+    /**
+     * 最近阅读跨端同步：把「打开时间 + 当时进度」写进服务器
+     * `<图书文件夹>/.bookself/home.json`，并在本机 `filesDir/Records/Home/`
+     * 留离线镜像。阅读器每翻页都会 markOpened，这里 3 秒防抖合并成一次写入。
+     */
+    private fun scheduleHomeSync(delayMs: Long = 3_000) {
+        homeSyncJob?.cancel()
+        val settings = settingsStore.settings
+        if (!settings.isConfigured) return
+        homeSyncJob = scope.launch {
+            delay(delayMs)
+            // 再起一个独立协程：下一次翻页只取消计时，不打断正在进行的 SMB 写。
+            scope.launch { syncHomeIndex(settings) }
+        }
+    }
+
+    private suspend fun syncHomeIndex(settings: ServerSettings) = homeSyncMutex.withLock {
+        val identity = syncQueue.serverIdentity(settings)
+        // 发起后切换了服务器：这份结果作废，绝不写到新服务器。
+        if (!settingsStore.settings.isConfigured ||
+            syncQueue.serverIdentity(settingsStore.settings) != identity
+        ) return@withLock
+
+        val folder = settings.normalizedFolderPath()
+        val password = settingsStore.passwordFor(settings)
+        val local = HomeIndex.merged(normalizedHomeIndex(localHomeIndex(settings)), homeIndexFromBooks(identity))
+        // 先应用本机镜像：断网 / 服务器慢时首页顺序也不等网络。
+        applyHomeIndex(local, identity)
+        writeLocalHomeIndex(local, settings)
+        // 发布给 UI：这一台的三个分区立刻按本机镜像 + 书架快照成立。
+        publishHomeIndex(settings, local)
+        val remote: HomeIndex?
+        try {
+            remote = normalizedHomeIndex(SidecarStore(smb, settings, password).loadHomeIndex())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // 离线：只更新本机镜像，下次联网再合并。
+            writeLocalHomeIndex(local, settings)
+            return@withLock
+        }
+        val merged = HomeIndex.merged(local, remote)
+        applyHomeIndex(merged, identity)
+        writeLocalHomeIndex(merged, settings)
+        // 服务器 home.json 才是首页应有内容的记录文件：拉到后整组刷新首页。
+        publishHomeIndex(settings, merged)
+        if (syncQueue.serverIdentity(settingsStore.settings) != identity) return@withLock
+        if (remote == null || remote.books != merged.books) {
+            try {
+                SidecarStore(smb, settings, password).saveHomeIndex(merged)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("Bookself", "首页记录写入服务器失败，已保留本机镜像", e)
+            }
+        }
+    }
+
+    /**
+     * 旧版 home.json 条目可能用未归一化路径 / 旧 bookKey（只 trim、不补前导 `/`）。
+     * 读入后统一按 SMB 归一化路径重算 bookKey：同一本书在两端/新旧版本写出的条目
+     * 才会合并成一条，而不是在首页「最近阅读」留下两个永不合并的孤儿。
+     */
+    private fun normalizedHomeIndex(index: HomeIndex?): HomeIndex? {
+        if (index == null) return null
+        val books = index.books.map { entry ->
+            if (entry.relativePath.isBlank()) return@map entry
+            val path = SmbClient.normalizePath(entry.relativePath)
+            entry.copy(
+                relativePath = path,
+                bookKey = SidecarStore.bookKeyForRelativePath(path),
+            )
+        }
+        return index.copy(books = books)
+    }
+
+    /** 本机书库里当前服务器的最近阅读快照。 */
+    private fun homeIndexFromBooks(identity: String): HomeIndex {
+        val entries = _state.value.books.mapNotNull { book ->
+            val path = book.remotePath ?: return@mapNotNull null
+            if (book.originResolved != BookOrigin.server || book.remoteShelfIdentity != identity) {
+                return@mapNotNull null
+            }
+            // 进过首页的书：读过（有 lastOpened），或只被标记过已读完/未读完（有状态时间）。
+            // 后者也必须在记录里留一条，否则「已读完」分区在 home.json 里没有任何依据。
+            val opened = book.lastOpened
+            if (opened == null && book.finishedUpdatedAt == null && !book.isFinished) {
+                return@mapNotNull null
+            }
+            val stamp = opened?.let(::refSecondsToIso).orEmpty()
+            HomeIndexEntry(
+                bookKey = SidecarStore.bookKeyForRelativePath(path),
+                relativePath = path,
+                title = book.title,
+                lastOpened = stamp,
+                progress = if (book.progress.isFinite()) book.progress.coerceIn(0.0, 1.0) else 0.0,
+                // 完成状态的修改时间优先；从未改过状态的旧书退回 lastOpened，和旧记录格式一致。
+                updatedAt = book.finishedUpdatedAt?.let(::refSecondsToIso) ?: stamp,
+                deviceName = SidecarStore.deviceName(),
+                isFinished = book.isFinished,
+            )
+        }
+        return HomeIndex(1, entries, isoNow())
+    }
+
+    /**
+     * 把合并后的首页记录写回当前书架。
+     *
+     * 阅读位置只接受「比本机更晚打开」的条目，本机刚读过的书不会被另一台设备的
+     * 旧记录盖回去；已读完状态独立决胜，只接受「比本机已知状态修改时间更新」的
+     * 条目，所以取消已读也能跨端生效，且普通翻页不会把远端更新的完成状态冲掉。
+     */
+    private fun applyHomeIndex(index: HomeIndex, identity: String) {
+        val current = _state.value.books
+        val next = current.toMutableList()
+        var changed = false
+        for (entry in index.books) {
+            val entryPath = entry.relativePath.let {
+                if (it.isBlank()) it else SmbClient.normalizePath(it)
+            }
+            val at = next.indexOfFirst {
+                it.originResolved == BookOrigin.server &&
+                    it.remoteShelfIdentity == identity &&
+                    it.remotePath == entryPath
+            }
+            if (at < 0) continue
+            val book = next[at]
+            var updated = book
+            val opened = refSecondsFromIso(entry.lastOpened)
+            if (opened != null && opened > (book.lastOpened ?: Double.NEGATIVE_INFINITY)) {
+                updated = updated.copy(
+                    lastOpened = opened,
+                    progress = if (entry.progress.isFinite()) entry.progress.coerceIn(0.0, 1.0) else book.progress,
+                )
+            }
+            val stateStamp = refSecondsFromIso(entry.updatedAt)
+            // 本机已知状态的修改时间。旧数据没有 finishedUpdatedAt：已读完的旧书
+            // 按最后一次打开时间算，未读完的旧书算「无穷早」，任何真实记录都比它新。
+            val knownState = book.finishedUpdatedAt
+                ?: book.lastOpened?.takeIf { book.isFinished }
+                ?: Double.NEGATIVE_INFINITY
+            if (stateStamp != null && stateStamp > knownState) {
+                if (updated.isFinished != entry.isFinished) {
+                    updated = if (entry.isFinished) {
+                        updated.copy(
+                            isFinished = true,
+                            progressBeforeFinish = if (updated.progress.isFinite() && updated.progress < 1.0) {
+                                updated.progress
+                            } else {
+                                updated.progressBeforeFinish
+                            },
+                            finishedUpdatedAt = stateStamp,
+                        )
+                    } else {
+                        val restored = (updated.progressBeforeFinish ?: updated.progress)
+                            .let { if (it.isFinite()) it.coerceIn(0.0, 1.0) else 0.99 }
+                        updated.copy(
+                            isFinished = false,
+                            progress = restored,
+                            progressBeforeFinish = null,
+                            finishedUpdatedAt = stateStamp,
+                        )
+                    }
+                } else if (updated.finishedUpdatedAt != stateStamp) {
+                    updated = updated.copy(finishedUpdatedAt = stateStamp)
+                }
+            }
+            if (updated != book) {
+                next[at] = updated
+                changed = true
+            }
+        }
+        if (changed) {
+            _state.update { it.copy(books = sorted(next)) }
+            save(immediate = true)
+        }
+    }
+
+    /**
+     * 首次加载 / 离线回退：当前激活服务器的首页记录 = 本机离线镜像 + 书架快照合并。
+     * 没有镜像、甚至没有 home.json 时也给出书架快照这一份，绝不因为记录文件缺失
+     * 就把首页显示成空态。结果同时发布给 UI。
+     */
+    private fun applyOfflineHomeIndex() {
+        val settings = settingsStore.settings
+        if (!settings.isConfigured) {
+            _state.update { it.copy(homeIndex = null, homeIndexReady = true) }
+            return
+        }
+        val identity = syncQueue.serverIdentity(settings)
+        val local = HomeIndex.merged(normalizedHomeIndex(localHomeIndex(settings)), homeIndexFromBooks(identity))
+        applyHomeIndex(local, identity)
+        publishHomeIndex(settings, local)
+    }
+
+    /**
+     * 把「当前激活服务器的首页记录」发布给首页。
+     * 发起同步后用户又切换了服务器：这份结果直接丢弃，绝不写进新服务器的首页。
+     */
+    private fun publishHomeIndex(settings: ServerSettings, index: HomeIndex?) {
+        if (!settings.isConfigured) {
+            _state.update { it.copy(homeIndex = null, homeIndexReady = true) }
+            return
+        }
+        val identity = syncQueue.serverIdentity(settings)
+        if (syncQueue.serverIdentity(settingsStore.settings) != identity) return
+        _state.update { it.copy(homeIndex = index, homeIndexReady = true) }
+    }
+
+    /**
+     * 本机书架上的阅读状态刚变了（翻页 / 标记已读完 / 同步回写）：
+     * 立刻并进当前服务器的首页记录并发布，首页分区点击即变，不等 3 秒防抖 + SMB 往返。
+     * 真正写服务器仍由 [scheduleHomeSync] 负责。
+     */
+    private fun publishLocalHomeIndexChange() {
+        val settings = settingsStore.settings
+        if (!settings.isConfigured) return
+        val identity = syncQueue.serverIdentity(settings)
+        val merged = HomeIndex.merged(_state.value.homeIndex, homeIndexFromBooks(identity))
+        publishHomeIndex(settings, merged)
+    }
+
+    private fun localHomeFile(settings: ServerSettings): File =
+        File(
+            context.filesDir,
+            "Records/Home/${syncNamespaceKey(settings.serverURLText, settings.normalizedFolderPath())}.json",
+        )
+
+    private fun localHomeIndex(settings: ServerSettings): HomeIndex? {
+        val file = localHomeFile(settings)
+        if (!file.isFile) return null
+        return runCatching {
+            val text = file.readText()
+            if (text.isBlank()) null else json.decodeFromString(HomeIndex.serializer(), text)
+        }.getOrNull()
+    }
+
+    private fun writeLocalHomeIndex(index: HomeIndex, settings: ServerSettings) {
+        runCatching {
+            val file = localHomeFile(settings)
+            file.parentFile?.mkdirs()
+            // 唯一临时名 + 原子替换（固定 `.tmp` 并发写会互相截断）。
+            AtomicJsonFile.write(file, json.encodeToString(HomeIndex.serializer(), index))
+        }.onFailure { e ->
+            Log.e("Bookself", "首页记录离线镜像写入失败：${e.message}", e)
+        }
+    }
+
+    private fun isoNow(): String = isoFormatter.format(Instant.now())
+
+    private fun refSecondsToIso(refSeconds: Double): String =
+        isoFormatter.format(Instant.ofEpochMilli(RefDate.toMillis(refSeconds)))
+
+    private fun refSecondsFromIso(value: String): Double? {
+        val instant = runCatching { Instant.parse(value) }.getOrNull() ?: return null
+        val offsetSeconds = RefDate.toMillis(0.0) / 1000.0
+        return instant.epochSecond + instant.nano / 1_000_000_000.0 - offsetSeconds
+    }
+
+    /** 「下载到本机」的跨页面状态：离开详情页不取消，重进页面也能看到进度。 */
+    enum class DownloadState { IDLE, RUNNING, DONE, FAILED }
+
+    private val _downloadStates = MutableStateFlow<Map<String, DownloadState>>(emptyMap())
+    val downloadStates: StateFlow<Map<String, DownloadState>> = _downloadStates.asStateFlow()
+    /** 同一本书只允许一个下载任务（连点、重进页面都不会起第二个）。 */
+    private val downloadsInFlight = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+
+    /**
+     * 用户明确发起的下载：走仓库的长生命周期 scope（Dispatchers.IO），
+     * 页面销毁不会取消；结果通过 [downloadStates] 回传，详情页只观察状态。
+     * `downloadBook` 里的缓存写入也在 IO 上（不再卡主线程）。
+     */
+    fun startDownload(book: Book) {
+        if (downloadsInFlight.putIfAbsent(book.id, true) != null) return
+        _downloadStates.update { it + (book.id to DownloadState.RUNNING) }
+        scope.launch {
+            val result = runCatching { downloadBook(book) }.getOrElse { Result.failure(it) }
+            downloadsInFlight.remove(book.id)
+            val state = if (result.isSuccess) DownloadState.DONE else DownloadState.FAILED
+            _downloadStates.update { it + (book.id to state) }
+        }
+    }
+
+    fun downloadStateOf(bookId: String): DownloadState =
+        _downloadStates.value[bookId] ?: DownloadState.IDLE
+
     suspend fun downloadBook(book: Book): Result<File> {
         val settings = settingsStore.settings
         if (!settings.isConfigured) return Result.failure(IllegalStateException("服务器未配置"))
@@ -423,27 +1134,112 @@ class LibraryRepository(val context: Context) {
             val cover = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 CoverStore.makeCover(context, book, parser)
             }
-            update(book.copy(coverName = cover ?: book.coverName))
+            // 只改封面字段：下载/抽封面期间 applyRecordToShelf / applyHomeIndex 可能
+            // 已经把这本书的进度刷新了，用调用方的旧快照整条 update 会把刚同步到的
+            // 进度（progress/currentPage/lastOpened/isFinished）覆盖回去。
+            updateCoverName(book.id, cover)
             Result.success(file)
+        } catch (e: CancellationException) {
+            // 取消（仓库 scope/页面随进程收尾）不是下载失败：保持取消语义，
+            // 不把「已取消」记成一次失败让人以为网络坏了。
+            throw e
         } catch (e: Exception) {
             Result.failure(e)
         }
     }
 
     suspend fun ensureCovers() {
-        var changed = false
         for (book in _state.value.books) {
-            if (book.coverName != null && CoverStore.coverFileExists(context, book.coverName)) continue
+            val coverExists = book.coverName != null && CoverStore.coverFileExists(context, book.coverName)
+            val hasLocalFile = parser.fileFor(book, touch = false) != null
+            if (!CoverStore.needsCoverExtraction(book.coverName, coverExists, hasLocalFile)) continue
             val name = CoverStore.makeCover(context, book, parser) ?: continue
-            val index = _state.value.books.indexOfFirst { it.id == book.id }
-            if (index >= 0) {
-                val next = _state.value.books.toMutableList()
-                next[index] = next[index].copy(coverName = name)
-                _state.value = _state.value.copy(books = next)
-                changed = true
+            updateCoverName(book.id, name)
+        }
+    }
+
+    // MARK: - 服务器书的真实封面（按需拉取）
+
+    /**
+     * 列表/详情把「当前可见的服务器书」交给它：缺封面的按需拉取，成功后写回书架。
+     * 只对可见项调用（而不是书库一刷新就抓 279 本），一本约 3 次 range 读。
+     */
+    fun requestRemoteCovers(books: List<Book>, limit: Int = 24) {
+        val settings = settingsStore.settings
+        if (!settings.isConfigured) return
+        var started = 0
+        for (book in books) {
+            if (started >= limit) break
+            if (book.originResolved != BookOrigin.server) continue
+            if (book.remotePath.isNullOrBlank()) continue
+            if (book.coverName != null && CoverStore.coverFileExists(context, book.coverName)) continue
+            if (coverRequestsInFlight.putIfAbsent(book.id, true) != null) continue
+            started += 1
+            scope.launch {
+                try {
+                    val name = fetchRemoteCover(book, settings)
+                    if (name != null) updateCoverName(book.id, name)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // 断网 / 权限 / 坏 EPUB：保持生成封面，不打断列表。
+                    Log.w("Bookself", "拉取服务器封面失败：${book.title}", e)
+                } finally {
+                    coverRequestsInFlight.remove(book.id)
+                }
             }
         }
-        if (changed) save()
+    }
+
+    /**
+     * 远端封面：
+     * 1. 先看 `BookCache/Covers`（key = 相对路径、由 BookCache 自动带上服务端身份
+     *    `smb://host:port/share/folder`，与书体缓存同一套 LRU）；
+     * 2. 没有就用 range 读从 SMB 上的 EPUB 抽封面（不下载整本），压成 JPEG 后写回
+     *    BookCache 与 `filesDir/Covers/<bookID>.jpg`（界面读它）。
+     */
+    private suspend fun fetchRemoteCover(book: Book, settings: ServerSettings): String? {
+        val remotePath = book.remotePath?.takeIf { it.isNotBlank() } ?: return null
+        val cached = runCatching { cache.cachedFile(remotePath, "jpg") }.getOrNull()
+        val bytes = cached?.let { runCatching { it.readBytes() }.getOrNull() } ?: run {
+            // PDF 需要整本解析（与 iOS 一致：只在 BookCache 命中后由 CoverStore 渲染首页）。
+            if (book.format != BookFormat.epub) return null
+            val source = SmbByteRangeSource(smb, settings, settingsStore.password, remotePath)
+            val raw = RemoteCoverExtractor.coverBytes(source) ?: return null
+            val jpeg = normalizeCoverJpeg(raw) ?: return null
+            runCatching { cache.store(jpeg, remotePath, "jpg") }
+            jpeg
+        }
+        return CoverStore.saveCoverBytes(context, book.id, bytes)
+    }
+
+    /** 封面统一缩到最长边 1400px、JPEG 0.86（iOS `normalizedForCover` 同参数）。 */
+    private fun normalizeCoverJpeg(raw: ByteArray): ByteArray? {
+        val bitmap = runCatching {
+            android.graphics.BitmapFactory.decodeByteArray(raw, 0, raw.size)
+        }.getOrNull() ?: return null
+        val maxPixel = 1400
+        val longest = maxOf(bitmap.width, bitmap.height)
+        val scaled = if (longest > maxPixel) {
+            val ratio = maxPixel.toFloat() / longest
+            runCatching {
+                android.graphics.Bitmap.createScaledBitmap(
+                    bitmap,
+                    (bitmap.width * ratio).toInt().coerceAtLeast(1),
+                    (bitmap.height * ratio).toInt().coerceAtLeast(1),
+                    true,
+                )
+            }.getOrNull() ?: bitmap
+        } else {
+            bitmap
+        }
+        val out = java.io.ByteArrayOutputStream()
+        val ok = runCatching {
+            scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, 86, out)
+        }.getOrDefault(false)
+        if (scaled !== bitmap) scaled.recycle()
+        bitmap.recycle()
+        return if (ok && out.size() > 0) out.toByteArray() else null
     }
 
     /** Load/save a book's record through the router (server vs local). */
@@ -458,16 +1254,36 @@ class LibraryRepository(val context: Context) {
      * `flush` 用于退出/退到后台——立即同步，不等防抖。
      */
     fun saveRecordAsync(book: Book, record: BookRecord, flush: Boolean = false) {
-        if (book.remoteShelfIdentity?.let { it != syncQueue.serverIdentity() } == true) return
-        if (syncQueue.isSyncable(book)) {
+        // 服务器书一律进协调器：它按「书所属 profile」的命名空间落本机镜像；
+        // 当前 server 不是这本书的 profile 时只写镜像并标记未同步，绝不再静默丢弃。
+        if (book.originResolved == BookOrigin.server && !book.remotePath.isNullOrBlank()) {
             syncQueue.enqueueSave(book, record, flush)
+            return
+        }
+        if (flush) {
+            // 退出 / 退后台的最后一次保存：本机记录也必须在 onStop 返回前落盘。
+            // 用 IO + NonCancellable 同步写一次（记录很小），不再 fire-and-forget。
+            runBlocking {
+                withContext(Dispatchers.IO + NonCancellable) {
+                    recordSaveMutex.withLock {
+                        val written = runCatching { records.save(book, record) }.getOrDefault(false)
+                        if (!written) markLocalWriteFailed(book.id)
+                    }
+                }
+            }
             return
         }
         scope.launch {
             recordSaveMutex.withLock {
-                runCatching { records.save(book, record) }
+                val written = runCatching { records.save(book, record) }.getOrDefault(false)
+                if (!written) markLocalWriteFailed(book.id)
             }
         }
+    }
+
+    /** 本机记录写入失败不能只落 logcat：置与同步失败同一枚提示位，开书时可见。 */
+    private fun markLocalWriteFailed(bookId: String) {
+        prefs.edit().putBoolean("bookself.reader.syncFailed.$bookId", true).apply()
     }
 
     // MARK: - Record sync (long-lived queue / manual)
@@ -488,19 +1304,31 @@ class LibraryRepository(val context: Context) {
 
     fun localRecordMirror(book: Book): BookRecord? = syncQueue.localMirror(book)
 
-    /** 同步得到较新的标量（进度/页码）后回写书架，列表不再落后于侧车。 */
+    /**
+     * 同步得到较新的标量（进度/页码）后回写书架，列表不再落后于侧车。
+     * 与用户操作并发：整个「查找 + 比较 + 替换」在 StateFlow 的 CAS 循环里完成。
+     */
     private fun applyRecordToShelf(bookId: String, record: BookRecord) {
-        val current = _state.value.books
-        val index = current.indexOfFirst { it.id == bookId }
-        if (index < 0) return
-        val book = current[index]
-        val nextProgress = record.progress.coerceIn(0.0, 1.0)
-        val nextPage = record.page?.coerceAtLeast(0) ?: book.currentPage
-        if (kotlin.math.abs(book.progress - nextProgress) < 1e-9 && book.currentPage == nextPage) return
-        val next = current.toMutableList()
-        next[index] = book.copy(progress = nextProgress, currentPage = nextPage)
-        _state.value = _state.value.copy(books = next)
+        var changed = false
+        _state.update { current ->
+            val index = current.books.indexOfFirst { it.id == bookId }
+            if (index < 0) return@update current
+            val book = current.books[index]
+            val nextProgress = record.progress.coerceIn(0.0, 1.0)
+            val nextPage = record.page?.coerceAtLeast(0) ?: book.currentPage
+            if (kotlin.math.abs(book.progress - nextProgress) < 1e-9 && book.currentPage == nextPage) {
+                return@update current
+            }
+            changed = true
+            val next = current.books.toMutableList()
+            next[index] = book.copy(progress = nextProgress, currentPage = nextPage)
+            current.copy(books = sorted(next, current.sortOrder))
+        }
+        if (!changed) return
         save()
+        // 跨端拉到更新的进度后，首页记录也要跟进：先本地合并发布，避免首页还用旧进度。
+        publishLocalHomeIndexChange()
+        scheduleHomeSync()
     }
 
     fun consumeSyncFailedFlag(bookId: String): Boolean {
@@ -514,6 +1342,7 @@ class LibraryRepository(val context: Context) {
         private const val KEY_LAST_REMOTE_FOLDER = "bookself.lastRemoteFolderPath"
         private const val KEY_LAST_REMOTE_ENDPOINT = "bookself.lastRemoteEndpoint"
         private const val KEY_SORT_ORDER = "bookself.sortOrder"
+        private const val KEY_LIBRARY_SOURCE = "bookself.library.source"
     }
 }
 
@@ -552,3 +1381,136 @@ internal fun refDateFromServerModified(
  */
 internal fun serverDateAdded(previous: Book?, modifiedEpochMillis: Long?): Double =
     previous?.dateAdded ?: refDateFromServerModified(modifiedEpochMillis)
+
+/** 翻页落盘合并窗口：内存状态即时更新，磁盘最多约每 300ms 一次。 */
+private const val LIBRARY_SAVE_DEBOUNCE_MS = 300L
+
+/**
+ * 单文件原子写：同一路径的并发调用在进程内串行，每次写都用**唯一**临时文件，
+ * 写完直接 rename 覆盖目标；绝不先删目标。写失败只清理临时文件，旧文件保持完整。
+ *
+ * 固定临时名（`xxx.tmp`）在并发写时会互相截断，rename 后可能把半份 JSON 变成
+ * `library.json` / 镜像文件——这是数据损坏的根因，故临时名必须每次唯一。
+ */
+internal object AtomicJsonFile {
+    private val locks = java.util.concurrent.ConcurrentHashMap<String, Any>()
+
+    fun write(file: File, text: String) {
+        val lock = locks.computeIfAbsent(file.absolutePath) { Any() }
+        synchronized(lock) {
+            file.parentFile?.mkdirs()
+            val temp = File.createTempFile(file.name + ".", ".tmp", file.parentFile)
+            try {
+                temp.writeText(text)
+                try {
+                    Files.move(
+                        temp.toPath(), file.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE,
+                    )
+                } catch (_: Exception) {
+                    // 文件系统不支持原子移动（或个别实现抛 UnsupportedOperation）时
+                    // 退回普通替换；仍然不删除目标，旧文件在失败时保持完整。
+                    Files.move(
+                        temp.toPath(), file.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING,
+                    )
+                }
+            } finally {
+                if (temp.exists()) temp.delete()
+            }
+        }
+    }
+}
+
+/**
+ * 在 IO 协程里合并/串行落盘。`requestSave` 只投递信号并立即返回（主线程安全），
+ * 真正的 encode + 写文件在构造时给定的 scope（LibraryRepository 的 Dispatchers.IO）上执行。
+ * 连续翻页的多个请求在 debounce 窗口内只产生一次写；结构变化用 `immediate=true`
+ * 跳过等待，但仍与正在进行的写串行（同一个单消费者协程）。
+ */
+internal class DebouncedFileSaver(
+    private val file: File,
+    private val scope: CoroutineScope,
+    private val debounceMs: Long,
+    private val encode: () -> String,
+) {
+    private val signal = Channel<Unit>(Channel.CONFLATED)
+
+    @Volatile
+    private var immediate = false
+
+    init {
+        scope.launch { drain() }
+    }
+
+    fun requestSave(immediate: Boolean = false) {
+        if (immediate) this.immediate = true
+        signal.trySend(Unit)
+    }
+
+    private suspend fun drain() {
+        for (ignored in signal) {
+            if (!immediate) delay(debounceMs)
+            immediate = false
+            // 等待期间到达的请求已经合并；这里再清空一次，避免紧接着重复写。
+            while (signal.tryReceive().isSuccess) Unit
+            val text = try {
+                encode()
+            } catch (e: Exception) {
+                Log.e("Bookself", "书库序列化失败，保留磁盘上的旧版本", e)
+                continue
+            }
+            try {
+                AtomicJsonFile.write(file, text)
+            } catch (e: Exception) {
+                Log.e("Bookself", "library.json 写入失败", e)
+            }
+        }
+    }
+}
+
+/**
+ * 按 (服务器身份, remotePath) 归并重复的服务器书。
+ *
+ * 旧版本给同一个文件可能写过两条记录（未归一化的 `x.epub` + refresh 写出的
+ * `/x.epub`）。路径归一化后两条会得到同一个 id：`LazyColumn` 的 key 重复直接崩在
+ * 书库页，`update(book)` 也只会改到第一条。归并保留 lastOpened 较新的一条，
+ * 标量取较新、集合/封面/收藏取非空。
+ */
+internal fun dedupeServerBooks(books: List<Book>, fallbackIdentity: String?): List<Book> {
+    val out = LinkedHashMap<String, Book>()
+    for (book in books) {
+        if (book.originResolved != BookOrigin.server) {
+            out["local:${book.id}"] = book
+            continue
+        }
+        val identity = book.remoteShelfIdentity ?: fallbackIdentity ?: ""
+        val key = "$identity\u0000${book.remotePath.orEmpty()}"
+        val prev = out[key]
+        out[key] = if (prev == null) book else richerOf(prev, book)
+    }
+    return out.values.toList()
+}
+
+/** 同一本书的两条旧记录合并：元数据取较新一条，缺口用另一条补齐。 */
+internal fun richerOf(a: Book, b: Book): Book {
+    val aStamp = a.lastOpened ?: a.dateAdded
+    val bStamp = b.lastOpened ?: b.dateAdded
+    val newer = if (aStamp >= bStamp) a else b
+    val older = if (aStamp >= bStamp) b else a
+    return newer.copy(
+        // 较新一条如果还没开始读，就沿用另一条已有的进度。
+        progress = if (newer.progress == 0.0 && older.progress > 0.0) older.progress else newer.progress,
+        currentPage = if (newer.currentPage == 0 && older.currentPage > 0) older.currentPage else newer.currentPage,
+        pageCount = if (newer.pageCount == 0) older.pageCount else newer.pageCount,
+        // 已读完是「或」语义：任何一条标记过就不能退回去。
+        isFinished = newer.isFinished || older.isFinished,
+        finishedUpdatedAt = newer.finishedUpdatedAt ?: older.finishedUpdatedAt,
+        progressBeforeFinish = newer.progressBeforeFinish ?: older.progressBeforeFinish,
+        coverName = newer.coverName ?: older.coverName,
+        collection = newer.collection ?: older.collection,
+        blurb = if (newer.blurb.isBlank()) older.blurb else newer.blurb,
+        fileName = newer.fileName ?: older.fileName,
+    )
+}

@@ -3,6 +3,7 @@ package com.leo.bookself.services
 import android.content.Context
 import com.leo.bookself.model.CacheLimitOption
 import com.leo.bookself.model.ServerSettings
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.io.IOException
@@ -37,8 +38,11 @@ class BookCache private constructor(
     /** 冷启动就按用户上次在设置里选的档位，而不是写死 300 MB（iOS `persistedLimit`）。 */
     constructor(context: Context) : this(
         root = File(context.cacheDir, "BookCache"),
-        initialLimit = cacheLimitFromStoredSettings(settingsRaw(context)),
-        identityProvider = { serverCacheIdentityFromRaw(settingsRaw(context)) },
+        initialLimit = activeCacheLimit(context),
+        // 身份必须与书架同一口径（当前选中的 profile + 与 `serverIdentityFor` 相同的
+        // host/port/share/文件夹归一化）；以前读「旧单配置」prefs 键，多服务器下会
+        // 给同一台服务器算出两个缓存目录，或首次安装时身份为空。
+        identityProvider = { activeCacheIdentity(context) },
     )
 
     private val booksDir = File(root, "Books")
@@ -190,6 +194,38 @@ private fun settingsRaw(context: Context): String? =
     context.getSharedPreferences("bookself", Context.MODE_PRIVATE)
         .getString("bookself.serverSettings", null)
 
+/**
+ * 当前生效的服务器配置：优先多服务器 profile 里 active 的那条，旧单配置键只作为
+ * 首次升级前的回退。BookCache 与书架/同步必须看同一台服务器。
+ */
+private fun activeProfileSettings(context: Context): ServerSettings? {
+    val prefs = context.getSharedPreferences("bookself", Context.MODE_PRIVATE)
+    val profilesRaw = prefs.getString("bookself.serverProfiles", null)
+    val activeID = prefs.getString("bookself.activeServerProfileID", null)
+    if (profilesRaw != null) {
+        val profiles = runCatching {
+            storedSettingsJson.decodeFromString(ListSerializer(ServerSettings.serializer()), profilesRaw)
+        }.getOrNull()
+        if (!profiles.isNullOrEmpty()) {
+            return profiles.firstOrNull { it.profileID == activeID } ?: profiles.firstOrNull()
+        }
+    }
+    val legacy = settingsRaw(context) ?: return null
+    return runCatching { storedSettingsJson.decodeFromString<ServerSettings>(legacy) }.getOrNull()
+}
+
+/** 当前选中的服务器对应的缓存上限；解析失败 / 未配置时退回默认档位。 */
+internal fun activeCacheLimit(context: Context): Long {
+    val stored = activeProfileSettings(context) ?: return CacheLimitOption.DEFAULT.bytes
+    return stored.cacheLimitBytes.takeIf { it > 0 } ?: CacheLimitOption.DEFAULT.bytes
+}
+
+/** 当前选中的服务器的缓存身份；与书架绑定同一套 profile。 */
+internal fun activeCacheIdentity(context: Context): String {
+    val stored = activeProfileSettings(context) ?: return ""
+    return serverCacheIdentity(stored.host, stored.port, stored.share, stored.folderPath)
+}
+
 /** 扩展名规范化，与 iOS `normalizedExtension` 同语义。 */
 internal fun normalizeCacheExtension(raw: String): String =
     raw.trim().trim('.').lowercase()
@@ -211,15 +247,16 @@ internal fun cacheLimitFromStoredSettings(raw: String?): Long {
 /**
  * 缓存 key 的服务端身份：`smb://host:port/share/folder`。
  * 不含用户名 / 密码 —— 换密码不该让整库下载缓存失效。
- * 未配置服务器时返回空串，保持旧文件名（单机/首次配置前视为同一来源）。
+ * host 小写、port 缺省补 445、文件夹走 SMB 归一化，与书架身份
+ * `serverIdentityFor` 同一口径；未配置服务器时返回空串，保持旧文件名。
  */
 internal fun serverCacheIdentity(host: String, port: Int, share: String, folderPath: String): String {
-    val trimmedHost = host.trim()
+    val trimmedHost = host.trim().lowercase(java.util.Locale.ROOT)
     val trimmedShare = share.trim()
     if (trimmedHost.isEmpty() || trimmedShare.isEmpty()) return ""
-    val folder = folderPath.trim().trim('/')
-    val path = if (folder.isEmpty()) "/" else "/$folder"
-    return "smb://$trimmedHost:$port/$trimmedShare$path"
+    val normalizedPort = if (port == 0) 445 else port
+    val folder = SmbClient.normalizePath(folderPath)
+    return "smb://$trimmedHost:$normalizedPort/$trimmedShare$folder"
 }
 
 internal fun serverCacheIdentityFromRaw(raw: String?): String {

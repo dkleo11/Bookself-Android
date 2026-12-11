@@ -1469,4 +1469,144 @@ class RecordSyncCoordinatorChainTest {
         assertNotNull(pending)
         assertEquals(0.96, pending!!.record.progress, 0.0)
     }
+
+    // ------------------------------------------- 同步结束后的状态对账（防残留未同步）
+
+    /**
+     * 指纹未变（服务器文件 mtime 在基线时间之后 2 秒容忍窗内）的已一致书：
+     * pull 必须显式落成「已同步」，不能因为跳过就什么都不发布。
+     *
+     * 对应 iOS「state 默认 notSynced + pull 跳过指纹未变的书」的 Android 变体：
+     * 卡片图标由 `_ui[book.id]` 驱动，一旦这里留着一条过期的 NOT_SYNCED，用户
+     * 同步完成后仍然看到「未同步」。
+     */
+    @Test
+    fun pullRecords_unchangedFingerprintPublishesUpToDateWhenConsistent() = runBlocking {
+        val root = tempRoot()
+        val base = rec(0.5, 50, "2026-01-20T00:00:00Z")
+        // 镜像与基线内容一致：本机没有待推送改动。
+        seed(root, base, mirror = base)
+        val remote = MemoryRemote(base)
+        // 服务器 mtime 比基线记录时间早 5 秒（跨设备时钟偏差）：仍满足
+        // `modified <= baselineMillis + 2s` → pull 跳过，不逐本读。
+        val modified = Instant.parse(base.updatedAt).toEpochMilli() - 5_000L
+        val coordinator = coordinator(root, remote, modified)
+
+        val pull = coordinator.pullRecords(listOf(book()))
+
+        assertEquals(0, pull.pulled)
+        assertEquals(0, pull.failed)
+        assertEquals("指纹未变不能逐本读", 0, remote.loads)
+        assertEquals(BookSyncState.UP_TO_DATE, coordinator.stateOf("book-1")?.state)
+    }
+
+    /**
+     * 冷启动 `seed()` 标出的 NOT_SYNCED，若这次推送其实已经落盘并推进了基线
+     * （handle 的状态发布被后到的 seed 覆盖 / 进程内竞态），pull 跳过这本书时
+     * 必须按磁盘证据把它对账回「已同步」，不能让图标永久残留。
+     */
+    @Test
+    fun pullRecords_clearsStaleNotSyncedOnceBaselineMatchesMirror() = runBlocking {
+        val root = tempRoot()
+        val base = rec(0.4, 40, "2026-01-20T00:00:00Z")
+        val pushed = rec(0.9, 90, "2026-01-21T00:00:00Z")
+        // 冷启动：镜像已是推送后的内容，基线还是旧的 → seed 标 NOT_SYNCED。
+        seed(root, base, pushed, mirrorNewerThanBaseline = true)
+        val remote = MemoryRemote(pushed)
+        val modified = Instant.parse(pushed.updatedAt).toEpochMilli() - 5_000L
+        // Unconfined：seed 的 launch 立即执行完，测试不用轮询。
+        val coordinator = coordinator(
+            root,
+            remote,
+            modified,
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+        )
+
+        coordinator.seed(listOf(book()))
+        assertEquals(BookSyncState.NOT_SYNCED, coordinator.stateOf("book-1")?.state)
+
+        // 推送已落盘：基线推进到这份内容（UI 发布丢失）。
+        meta(root).writeBaseline(bookKey, pushed)
+
+        val pull = coordinator.pullRecords(listOf(book()))
+
+        assertEquals(0, pull.pulled)
+        assertEquals(0, remote.loads)
+        assertEquals(BookSyncState.UP_TO_DATE, coordinator.stateOf("book-1")?.state)
+    }
+
+    /** 指纹未变但镜像比基线新：本机有未推送改动 → 必须保持「未同步（待推送）」。 */
+    @Test
+    fun pullRecords_unchangedFingerprintKeepsNotSyncedForUnpushedLocalChanges() = runBlocking {
+        val root = tempRoot()
+        val base = rec(0.4, 40, "2026-01-20T00:00:00Z")
+        val local = rec(0.6, 60, "2026-01-22T00:00:00Z")
+        seed(root, base, local, mirrorNewerThanBaseline = true)
+        val remote = MemoryRemote(base)
+        val modified = Instant.parse(base.updatedAt).toEpochMilli() - 5_000L
+        val coordinator = coordinator(root, remote, modified)
+
+        val pull = coordinator.pullRecords(listOf(book()))
+
+        assertEquals(0, pull.pulled)
+        assertEquals(0, remote.loads)
+        assertEquals(BookSyncState.NOT_SYNCED, coordinator.stateOf("book-1")?.state)
+        assertNotNull("待推送状态必须能解释为什么", coordinator.stateOf("book-1")?.reason)
+    }
+
+    /** 本轮远端读取失败 → 卡片如实显示「失败」，不能沿用旧的未同步/空白状态。 */
+    @Test
+    fun pullRecords_remoteReadFailurePublishesFailedState() = runBlocking {
+        val root = tempRoot()
+        val base = rec(0.4, 40, "2026-01-20T00:00:00Z")
+        seed(root, base, mirror = base)
+        val offline = object : SidecarRemote {
+            override suspend fun loadRecord(bookKey: String): BookRecord? =
+                throw java.io.IOException("timeout")
+            override suspend fun saveRecord(input: BookRecord) =
+                throw java.io.IOException("timeout")
+        }
+        val coordinator = coordinator(root, offline)
+
+        val pull = coordinator.pullRecords(listOf(book()))
+
+        assertEquals(1, pull.failed)
+        assertEquals(BookSyncState.FAILED, coordinator.stateOf("book-1")?.state)
+    }
+
+    /** 本机与服务器都没有记录：不建状态、不画图标（未同步只用于「有改动没推」）。 */
+    @Test
+    fun pullRecords_noRecordAnywhereLeavesNoBadge() = runBlocking {
+        val root = tempRoot()
+        val remote = MemoryRemote(null)
+        val coordinator = coordinator(root, remote)
+
+        val pull = coordinator.pullRecords(listOf(book()))
+
+        assertEquals(0, pull.pulled)
+        assertEquals(0, pull.failed)
+        assertNull("无记录的书不应有同步状态", coordinator.stateOf("book-1"))
+    }
+
+    /** 对账只修过期状态：用户还没选的冲突快照（含两份记录）必须原样保留。 */
+    @Test
+    fun pullRecords_reconcileKeepsConflictSnapshot() = runBlocking {
+        val root = tempRoot()
+        val base = rec(0.4, 40, "2026-01-20T00:00:00Z")
+        val local = rec(0.6, 60, "2026-01-22T00:00:00Z")
+        seed(root, base, local, mirrorNewerThanBaseline = true)
+        val remote = MemoryRemote(rec(0.8, 80, "2026-01-25T00:00:00Z"))
+        val modified = Instant.parse("2026-01-25T00:00:00Z").toEpochMilli() + 10_000L
+        val coordinator = coordinator(root, remote, modified)
+
+        val outcome = coordinator.syncNow(book(), automatic = true)
+        assertTrue("两端都改且标量不同 → 冲突", outcome is SyncOutcome.Conflict)
+        assertEquals(BookSyncState.CONFLICT, coordinator.stateOf("book-1")?.state)
+        assertNotNull(coordinator.stateOf("book-1")?.conflict)
+
+        coordinator.pullRecords(listOf(book()))
+
+        assertEquals(BookSyncState.CONFLICT, coordinator.stateOf("book-1")?.state)
+        assertNotNull("冲突弹窗的两份记录不能被对账清掉", coordinator.stateOf("book-1")?.conflict)
+    }
 }

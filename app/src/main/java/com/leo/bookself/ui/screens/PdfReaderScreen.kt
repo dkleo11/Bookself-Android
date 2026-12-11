@@ -510,7 +510,12 @@ private fun PdfReaderBody(
         lifecycleOwner?.lifecycle?.addObserver(observer)
         onDispose {
             lifecycleOwner?.lifecycle?.removeObserver(observer)
-            if (dirty) persistCurrent(flush = true)
+            // 返回书架时 onDispose 在**主线程**执行；flush=true 会在
+            // RecordSyncCoordinator.enqueueSave 里 runBlocking 等 bookLock（后台同步
+            // 正在 SMB 往返时可达数秒），实测触发过 Input dispatching timed out ANR。
+            // 非 flush 保存仍进仓库长生命周期队列：先落本机镜像，最后一次翻页不会丢；
+            // 真正退后台时由上面的 ON_STOP 分支做阻塞 flush。
+            if (dirty) persistCurrent(flush = false)
         }
     }
 

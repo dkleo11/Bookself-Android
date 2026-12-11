@@ -33,8 +33,25 @@ class PdfMarkGeometryTest {
             dirDegrees = 0f,
         )!!
         assertEquals(0.25, rect.x, 1e-6)
-        assertEquals(0.25, rect.y, 1e-6)
+        // yDirAdj 是基线，正排字框上沿 = 基线 - 字高：200-30 = 170 / 800。
+        assertEquals(0.2125, rect.y, 1e-6)
         assertEquals(0.1, rect.w, 1e-6)
+        assertEquals(0.0375, rect.h, 1e-6)
+    }
+
+    @Test
+    fun upsideDownTextKeepsBaselineAsTop() {
+        // dir=180 的倒排文字字框在基线下方：top 不应再减字高。
+        val rect = normalizePdfCharRect(
+            xDirAdj = 100f,
+            yDirAdj = 200f,
+            widthDirAdj = 40f,
+            heightDir = 30f,
+            pageWidth = 400f,
+            pageHeight = 800f,
+            dirDegrees = 180f,
+        )!!
+        assertEquals(0.25, rect.y, 1e-6)
         assertEquals(0.0375, rect.h, 1e-6)
     }
 

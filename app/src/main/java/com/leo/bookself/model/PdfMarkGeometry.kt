@@ -24,6 +24,14 @@ data class PdfChar(
  *  - 横排文字（dir 0/180）：x 用页宽归一化，y 用页高归一化；
  *  - 竖排文字（dir 90/270，含被页面旋转矩阵转过的文本）：x 用页高、y 用页宽。
  *    这与 `TextPosition.getXDirAdj()/getYDirAdj()` 的分母口径一致。
+ *
+ * 注意：`yDirAdj` 是文字的**基线**（PDFBox 源码里等于 `pageHeight - translateY`，
+ * 参见 StackOverflow「TextPosition.getX()/getY() return the baseline」），不是字框
+ * 上沿。正常横排（dir=0）的字框在基线上方，所以 top = yDirAdj - heightDir；
+ * 直接拿基线当 top 会让高亮整体偏下半个字（实测「论持久战」高亮压到下一行）。
+ * dir=180 的倒排文字字框在基线下方，保持 top = yDirAdj；竖排字的身宽沿 x 轴
+ * （yDirAdj 即列左边界），维持原口径。
+ *
  * 参数都按 PDF 点（pt）传入；结果夹在 0..1，越界部分裁掉而不是整条丢弃。
  */
 fun normalizePdfCharRect(
@@ -48,8 +56,11 @@ fun normalizePdfCharRect(
     val rawH = abs(heightDir) / heightBasis
     if (rawW <= 1e-5f || rawH <= 1e-5f) return null
 
+    // yDirAdj 是基线：只有正排横排字（dir=0）的字框在基线上方，top 要减去字高。
+    val upsideDown = dir > 135f && dir < 225f
+    val baselineToTop = if (!vertical && !upsideDown) abs(heightDir) else 0f
     val left = (xDirAdj / widthBasis)
-    val top = (yDirAdj / heightBasis)
+    val top = ((yDirAdj - baselineToTop) / heightBasis)
     val clippedLeft = left.coerceIn(0.0f, 1.0f)
     val clippedTop = top.coerceIn(0.0f, 1.0f)
     val right = (left + rawW).coerceIn(0.0f, 1.0f)

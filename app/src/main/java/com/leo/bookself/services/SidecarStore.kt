@@ -404,6 +404,31 @@ class SidecarStore(
         smb.writeFile(settings, password, recordPath(record.bookKey), json.encodeToString(record).toByteArray())
     }
 
+    /**
+     * 显式推送：标量保留调用方已经决定的值，服务端只做集合并集（含删除墓碑）。
+     *
+     * `mergeRecords(remote, record)` 以 [input] 为底 → progress / page / locator / updatedAt
+     * 都是调用方这份；另一台设备新加的书签、笔记、标注照样并进来，删除墓碑照样生效。
+     * 与 [saveRecord] 的区别只有一处：**不再用 updatedAt 决定标量由谁获胜**。
+     */
+    override suspend fun saveRecordPreferScalars(input: BookRecord) {
+        var record = input
+        if (record.bookKey.isEmpty()) record.bookKey = bookKeyForRelativePath(record.relativePath)
+        if (record.deviceName.isEmpty()) record.deviceName = deviceName()
+        record = cleanRecordForWrite(record)
+
+        ensureContainer()
+
+        val remote = runCatching { loadRecord(record.bookKey) }.getOrNull()
+        if (remote != null) {
+            // 只并集合：标量是 sync planner 已经裁决过的结果，服务端不得再改。
+            record = mergeRecords(remote, record)
+        }
+
+        record = cleanRecordForWrite(record).copy(updatedAt = iso8601Now(), deviceName = deviceName())
+        smb.writeFile(settings, password, recordPath(record.bookKey), json.encodeToString(record).toByteArray())
+    }
+
     /** Tombstone: an empty file reads back as "no record". Best effort. */
     suspend fun deleteRecord(bookKey: String) {
         runCatching {
@@ -659,6 +684,22 @@ data class PendingEdit(
 interface SidecarRemote {
     suspend fun loadRecord(bookKey: String): BookRecord?
     suspend fun saveRecord(input: BookRecord)
+
+    /**
+     * 显式推送（退出确认 / 手动同步 / 冲突裁决）：调用方已经决定采用这份标量
+     * （progress / page / locator），服务端只允许按 id 并集补充其它设备新增的集合，
+     * 不得再用 `updatedAt` 把标量换回服务端的旧值。
+     *
+     * 为什么必须分开：`SidecarStore.saveRecord` 为了不覆盖另一台设备刚写的书签/笔记，
+     * 会先按 `updatedAt` 选标量再合并。跨设备时钟偏差（或服务端那份时间戳更晚）时，
+     * 这次本该落地的进度会被静默换回旧值 —— 调用方拿到「成功」、基线也推进到新进度，
+     * 但服务器上仍是旧进度，下一次打开书又跳回旧页。
+     *
+     * 默认实现回落到 [saveRecord]，内存 fake 无需重写。
+     */
+    suspend fun saveRecordPreferScalars(input: BookRecord) {
+        saveRecord(input)
+    }
 }
 
 /**
@@ -991,7 +1032,9 @@ class BookRecordSyncer(
             return SaveResult.Stale(current)
         }
         return try {
-            remote.saveRecord(record)
+            // 显式推送：标量已由 planner 裁决，只让服务端并集合；否则跨设备时钟偏差
+            // 会让服务端按 updatedAt 把这份刚决定的进度换回旧值（保存"成功"但进度没变）。
+            remote.saveRecordPreferScalars(record)
             SaveResult.Ok
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e

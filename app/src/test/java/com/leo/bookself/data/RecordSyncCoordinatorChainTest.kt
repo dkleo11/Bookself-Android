@@ -6,7 +6,9 @@ import com.leo.bookself.model.BookOrigin
 import com.leo.bookself.model.BookRecord
 import com.leo.bookself.model.RecordDeletion
 import com.leo.bookself.model.ServerSettings
+import com.leo.bookself.model.mergeRecords
 import com.leo.bookself.services.BookSyncState
+import com.leo.bookself.services.mergeSidecarRecordForSave
 import com.leo.bookself.services.FakeSharedPreferences
 import com.leo.bookself.services.FileSyncMetaStore
 import com.leo.bookself.services.PendingEdit
@@ -36,8 +38,9 @@ import java.time.Instant
 
 /**
  * 真实协调器链路（无 Robolectric）：
- *  - pullRecords 写 mirror 后 prepareOnOpen 不得把旧进度回推（P0-1 残留）；
- *  - 远端只改集合 / 同秒 / 跨设备时钟偏差都不能让旧镜像触发 Push；
+ *  - 打开书以服务器记录为进度权威（本机集合只并集），且开书不写远端；
+ *  - 手动同步推送必须真的把进度写进服务器（不被服务端按 updatedAt 换回旧值）；
+ *  - 远端只改集合 / 同秒 / 跨设备时钟偏差都不能让旧镜像在开书时回推；
  *  - pullRecords 保留较新镜像时发布 NOT_SYNCED，随后 pushAllPending 补推；
  *  - 退出 flush 先落 pending，drain 立即绕过防抖并在远端确认后清掉 pending；
  *  - pushAllPending 的 mirror-only 扫描与「只拉不算推送」语义。
@@ -122,6 +125,29 @@ class RecordSyncCoordinatorChainTest {
             gate?.await()
             saves += 1
             current = input
+        }
+    }
+
+    /**
+     * 模拟真实 `SidecarStore.saveRecord` 的合并行为，专门用来复现「推成功但服务器进度没变」：
+     *  - [saveRecord]（旧路径）按 `updatedAt` 选标量：服务器那份时间戳更晚时，刚推的进度被换回旧值；
+     *  - [saveRecordPreferScalars]（新路径）只并集合，标量保留调用方决定的值。
+     */
+    private class MergeOnSaveRemote(var current: BookRecord? = null) : SidecarRemote {
+        var saves = 0
+
+        override suspend fun loadRecord(bookKey: String): BookRecord? = current
+
+        override suspend fun saveRecord(input: BookRecord) {
+            saves += 1
+            val remote = current
+            current = if (remote == null) input else mergeSidecarRecordForSave(input, remote)
+        }
+
+        override suspend fun saveRecordPreferScalars(input: BookRecord) {
+            saves += 1
+            val remote = current
+            current = if (remote == null) input else mergeRecords(remote, input)
         }
     }
 
@@ -292,11 +318,12 @@ class RecordSyncCoordinatorChainTest {
     }
 
     /**
-     * P0-1 第二修：同秒时间戳（ISO-8601 只到秒），但镜像文件 mtime 在 baseline 之后
-     * → 这是真实的本机翻页，必须推送；不能再被秒级时间戳当成旧镜像覆盖。
+     * 新语义（2026-12）：即使镜像 mtime 证明本机刚翻过页（同秒、trusted），打开书也以
+     * **服务器记录**为阅读起点，且不把本机这一页推回服务器。之后用户继续翻页时的保存
+     * 才会带着新位置走正常同步。
      */
     @Test
-    fun prepareOnOpen_sameSecondTrustedLocalFlip_isPushedNotOverwritten() = runBlocking {
+    fun prepareOnOpen_trustedLocalFlip_serverProgressStillWins() = runBlocking {
         val root = tempRoot()
         val base = rec(0.4, 40, "2026-01-20T00:00:00Z")
         val mirror = rec(0.5, 50, "2026-01-20T00:00:00Z")
@@ -308,11 +335,12 @@ class RecordSyncCoordinatorChainTest {
 
         assertTrue(outcome is SyncOutcome.Synchronized)
         outcome as SyncOutcome.Synchronized
-        assertTrue("同秒真实翻页必须推送", outcome.wroteRemote)
-        assertEquals(1, remote.saves)
-        assertEquals(0.5, remote.current!!.progress, 0.0)
-        assertEquals(0.5, readMirror(root)!!.progress, 0.0)
-        assertEquals(0.5, meta(root).readBaseline(bookKey)!!.progress, 0.0)
+        assertFalse("打开书不得把本机进度推回服务器", outcome.wroteRemote)
+        assertEquals(0, remote.saves)
+        assertEquals(0.4, outcome.record.progress, 0.0)
+        assertEquals(40, outcome.record.page)
+        assertEquals("服务器进度成为本机起点", 0.4, readMirror(root)!!.progress, 0.0)
+        assertEquals(0.4, meta(root).readBaseline(bookKey)!!.progress, 0.0)
     }
 
     /** 同秒但镜像 mtime 早于 baseline（旧副本）：仍按基线收敛，不回推旧进度。 */
@@ -335,11 +363,11 @@ class RecordSyncCoordinatorChainTest {
     }
 
     /**
-     * P0-1 第二修（慢时钟）：本机 `updatedAt` 比基线早，但镜像文件在 baseline 之后
-     * 写过（mtime 证据）→ 整段阅读进度必须保留并推送，不得被压回基线。
+     * 慢时钟 + trusted 镜像：本机 `updatedAt` 比基线早、mtime 更新，旧实现会把 0.5
+     * 推回服务器；新语义下服务器 0.9 才是阅读起点，打开书不写远端。
      */
     @Test
-    fun prepareOnOpen_slowClockTrustedProgress_isNotDiscarded() = runBlocking {
+    fun prepareOnOpen_slowClockLocalProgress_serverProgressWins() = runBlocking {
         val root = tempRoot()
         val base = rec(0.9, 90, "2026-01-20T12:00:00Z")
         val mirror = rec(0.5, 50, "2026-01-20T11:58:00Z")
@@ -350,17 +378,22 @@ class RecordSyncCoordinatorChainTest {
         val outcome = coordinator.prepareOnOpen(book())
 
         assertTrue(outcome is SyncOutcome.Synchronized)
-        assertTrue((outcome as SyncOutcome.Synchronized).wroteRemote)
-        assertEquals(0.5, remote.current!!.progress, 0.0)
-        assertEquals(0.5, meta(root).readBaseline(bookKey)!!.progress, 0.0)
+        outcome as SyncOutcome.Synchronized
+        assertFalse(outcome.wroteRemote)
+        assertEquals(0, remote.saves)
+        assertEquals(0.9, outcome.record.progress, 0.0)
+        assertEquals(0.9, readMirror(root)!!.progress, 0.0)
     }
 
     /**
-     * P0-1 第二修：同秒双端都改了进度，且 mtime 证明本机改动真实存在
-     * → 必须冲突（两份待选），不能压成本机旧镜像后静默 Pull；自动路径保留本机 pending。
+     * 冲突仍然存在，只是不再由「开书」触发：手动同步（卡片菜单）遇到同秒双端编辑
+     * 必须返回 Conflict，自动路径把本机那份落成 pending 等用户选择。
+     *
+     * 随后打开书：以服务器 0.9 为起点，并把 pending 改写成服务器标量 —— 这条「旧进度
+     * 靠 pending 的 updatedAt 复活」的路径必须断掉（requirements #4）。
      */
     @Test
-    fun prepareOnOpen_sameSecondBothDevicesEdit_raisesConflictNotSilentPull() = runBlocking {
+    fun syncNow_sameSecondBothDevicesEdit_raisesConflictAndOpenDoesNotReviveLocal() = runBlocking {
         val root = tempRoot()
         val base = rec(0.4, 40, "2026-01-20T00:00:00Z")
         val mirror = rec(0.5, 50, "2026-01-20T00:00:00Z")
@@ -368,15 +401,27 @@ class RecordSyncCoordinatorChainTest {
         val remote = MemoryRemote(rec(0.9, 90, "2026-01-20T00:00:00Z"))
         val coordinator = coordinator(root, remote)
 
-        val outcome = coordinator.prepareOnOpen(book())
+        val outcome = coordinator.syncNow(book(), automatic = true)
 
-        assertTrue("同秒双端编辑不得静默 Pull", outcome is SyncOutcome.Conflict)
+        assertTrue("同秒双端编辑不得静默覆盖", outcome is SyncOutcome.Conflict)
         assertEquals(0, remote.saves)
         assertEquals(0.9, remote.current!!.progress, 0.0)
         assertEquals(BookSyncState.CONFLICT, coordinator.stateOf("book-1")?.state)
         val pending = meta(root).readPending(bookKey)
         assertNotNull("自动路径必须保留本机这份待选择", pending)
         assertEquals(0.5, pending!!.record.progress, 0.0)
+
+        // 打开书：服务器优先，pending 改写成服务器标量，之后补推不会把 0.5 写回去。
+        val open = coordinator.prepareOnOpen(book())
+        assertTrue(open is SyncOutcome.Synchronized)
+        assertEquals(0.9, (open as SyncOutcome.Synchronized).record.progress, 0.0)
+        assertEquals("pending 必须改写成服务器进度", 0.9, meta(root).readPending(bookKey)!!.record.progress, 0.0)
+
+        val push = coordinator.pushAllPending(listOf(book()))
+        assertEquals(0, push.pushed)
+        assertEquals(0, remote.saves)
+        assertEquals("补推不得复活旧进度", 0.9, remote.current!!.progress, 0.0)
+        assertNull(meta(root).readPending(bookKey))
     }
 
     /** 远端只删了一个书签（只剩墓碑、标量没动）：旧镜像的 0.3 同样不能回推。 */
@@ -409,6 +454,151 @@ class RecordSyncCoordinatorChainTest {
         assertEquals(0.9, remote.current!!.progress, 0.0)
         assertTrue("墓碑必须保留", remote.current!!.allDeletions.isNotEmpty())
         assertTrue(remote.current!!.bookmarks.isEmpty())
+    }
+
+    // ------------------------------- 开书以服务器进度为准（server-authoritative open）
+
+    /**
+     * 用户反馈的主场景：本机读到第三章、服务器是第五章。打开书必须落在第五章，
+     * 且**不得**把本机第三章写回服务器；本机新加的标注照常合并进来。
+     */
+    @Test
+    fun prepareOnOpen_serverChapterFiveWinsOverNewerLocalMirror() = runBlocking {
+        val root = tempRoot()
+        val base = rec(0.3, 3, "2026-01-01T00:00:00Z")
+        val localMirror = rec(
+            0.3,
+            3,
+            "2026-02-01T00:00:00Z",
+            bookmarks = listOf(bookmark("bm-local")),
+        )
+        // 本机镜像 mtime 比 baseline 新：旧实现会把它当成「真实本机改动」并优先使用/回推。
+        seed(root, base, localMirror, mirrorNewerThanBaseline = true)
+        val remoteRecord = rec(
+            0.55,
+            5,
+            "2026-01-15T00:00:00Z",
+            bookmarks = listOf(bookmark("bm-remote", 5)),
+        )
+        val remote = MemoryRemote(remoteRecord)
+        val coordinator = coordinator(root, remote)
+
+        val outcome = coordinator.prepareOnOpen(book())
+
+        assertTrue(outcome is SyncOutcome.Synchronized)
+        outcome as SyncOutcome.Synchronized
+        assertFalse("打开书不得写远端", outcome.wroteRemote)
+        assertEquals(0, remote.saves)
+        assertEquals("进度取服务器（第五章）", 0.55, outcome.record.progress, 0.0)
+        assertEquals(5, outcome.record.page)
+        assertEquals("page:5", outcome.record.locator)
+        assertEquals(setOf("bm-local", "bm-remote"), outcome.record.bookmarks.map { it.id }.toSet())
+        // 服务器没被本机旧进度覆盖。
+        assertEquals(0.55, remote.current!!.progress, 0.0)
+        assertEquals(5, remote.current!!.page)
+        // 本机镜像/基线都采纳服务器进度：下一次离线打开也不会退回第三章。
+        assertEquals(0.55, readMirror(root)!!.progress, 0.0)
+        assertEquals(0.55, meta(root).readBaseline(bookKey)!!.progress, 0.0)
+    }
+
+    /**
+     * pending 的 `updatedAt` 比服务器新（断网时读到第三章，之后服务器被另一台设备读到第五章）：
+     * 打开书仍取第五章，并把 pending 改写成服务器标量，避免下一次重试把第三章推回去。
+     */
+    @Test
+    fun prepareOnOpen_newerPendingDoesNotReviveOldProgress() = runBlocking {
+        val root = tempRoot()
+        val base = rec(0.3, 3, "2026-01-01T00:00:00Z")
+        val localMirror = rec(0.3, 3, "2026-02-01T00:00:00Z")
+        seed(root, base, localMirror, mirrorNewerThanBaseline = true)
+        meta(root).writePending(
+            bookKey,
+            PendingEdit(
+                record = rec(0.3, 3, "2026-02-01T00:00:00Z"),
+                reason = "断网暂存",
+                stagedAt = "2026-02-01T00:00:00Z",
+            ),
+        )
+        val remoteRecord = rec(0.55, 5, "2026-01-15T00:00:00Z")
+        val remote = MemoryRemote(remoteRecord)
+        val coordinator = coordinator(root, remote)
+
+        val outcome = coordinator.prepareOnOpen(book())
+
+        assertTrue(outcome is SyncOutcome.Synchronized)
+        assertEquals(0.55, (outcome as SyncOutcome.Synchronized).record.progress, 0.0)
+        assertEquals(0, remote.saves)
+        assertEquals("pending 必须改写成服务器进度", 0.55, meta(root).readPending(bookKey)!!.record.progress, 0.0)
+
+        // 下一轮补推：内容已与服务器一致，只清 pending，不会把第三章写回去。
+        val push = coordinator.pushAllPending(listOf(book()))
+        assertEquals(0, push.pushed)
+        assertEquals(0, remote.saves)
+        assertEquals(0.55, remote.current!!.progress, 0.0)
+        assertNull(meta(root).readPending(bookKey))
+    }
+
+    /** 连不上服务器：打开书回退本机记录（离线不回归），且不会写任何远端。 */
+    @Test
+    fun prepareOnOpen_offlineFallsBackToLocalRecord() = runBlocking {
+        val root = tempRoot()
+        val local = rec(0.3, 3, "2026-01-01T00:00:00Z")
+        seed(root, base = null, mirror = local)
+        val offline = object : SidecarRemote {
+            override suspend fun loadRecord(bookKey: String): BookRecord? =
+                throw java.io.IOException("timeout")
+            override suspend fun saveRecord(input: BookRecord) =
+                throw java.io.IOException("timeout")
+        }
+        val coordinator = coordinator(root, offline)
+
+        val outcome = coordinator.prepareOnOpen(book())
+
+        assertTrue("离线时用本机记录兜底", outcome is SyncOutcome.Pending)
+        assertEquals(0.3, (outcome as SyncOutcome.Pending).record.progress, 0.0)
+        assertEquals(3, outcome.record.page)
+    }
+
+    /**
+     * 「手动同步阅读记录」必须在服务器上真的留下第五章。
+     *
+     * 旧链路的两处缺陷：
+     *  1) `SidecarStore.saveRecord` 会按 `updatedAt` 再选一次标量，服务器那份时间戳更晚
+     *     （跨设备时钟偏差）时，刚推的第五章被静默换回第三章，调用方却拿到「成功」；
+     *  2) 协调器随后把基线推进到第五章 —— 本地与服务器分叉，下一次打开书按服务器读回第三章。
+     *
+     * 现在推送走 `saveRecordPreferScalars`（只并集合），打开书再按服务器读一次，链路闭合。
+     */
+    @Test
+    fun syncNow_manualPushReallyWritesChapterFiveToServer() = runBlocking {
+        val root = tempRoot()
+        val base = rec(0.3, 3, "2026-01-01T00:00:00Z")
+        val mirror = rec(0.55, 5, "2026-01-02T00:00:00Z")
+        seed(root, base, mirror, mirrorNewerThanBaseline = true)
+        // 服务器上的旧记录来自时钟更快的设备：时间戳比本机「现在」还晚。
+        val skewedRemote = rec(0.3, 3, "2099-01-01T00:00:00Z")
+        // 回归背景：旧路径在这个时间戳下确实会把刚推的进度换回旧值。
+        assertEquals(
+            0.3,
+            mergeSidecarRecordForSave(rec(0.55, 5, "2026-01-02T00:00:00Z"), skewedRemote).progress,
+            0.0,
+        )
+        val remote = MergeOnSaveRemote(skewedRemote)
+        val coordinator = coordinator(root, remote)
+
+        val outcome = coordinator.syncNow(book())
+
+        assertTrue(outcome is SyncOutcome.Synchronized)
+        assertTrue((outcome as SyncOutcome.Synchronized).wroteRemote)
+        assertEquals(1, remote.saves)
+        assertEquals("手动同步必须真的把第五章写进服务器", 0.55, remote.current!!.progress, 0.0)
+        assertEquals(5, remote.current!!.page)
+
+        // 再次打开：以服务器记录为准（第五章），且不再写远端。
+        val open = coordinator.prepareOnOpen(book())
+        assertEquals(5, (open as SyncOutcome.Synchronized).record.page)
+        assertEquals(0.55, open.record.progress, 0.0)
+        assertEquals(1, remote.saves)
     }
 
     /**

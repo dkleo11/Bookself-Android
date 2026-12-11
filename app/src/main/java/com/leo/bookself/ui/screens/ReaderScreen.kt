@@ -134,6 +134,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.LifecycleEventObserver
 import com.leo.bookself.data.LibraryRepository
+import com.leo.bookself.data.chooseRecordOnOpen
 import com.leo.bookself.design.BooksTheme
 import com.leo.bookself.model.BookRecord
 import com.leo.bookself.model.BookHighlight
@@ -737,9 +738,13 @@ fun ReaderScreen(
         if (syncOutcome is SyncOutcome.Conflict) {
             showToast("发现阅读进度冲突，请到书库卡片「更多」里选择保留哪一份")
         }
-        // 同步结果里带着「本机最新那一份」（Synchronized / Pending / Conflict.local）时
-        // 直接用它；否则才读服务器/本机记录，并在两份里取较新的那份。
-        val syncedRecord = recordFromSyncOutcome(syncOutcome)
+        // 服务器可达且该书记录存在时，`prepareRecordOnOpen` 已经把「服务器标量 + 本机集合」
+        // 作为同步结果交回来（Synchronized / Pending），这里直接用，不再比较本机时间戳。
+        // 万一开书时撞上并发冲突（服务器刚被另一台设备写），同样以服务器那份为进度起点。
+        val syncedRecord = when (syncOutcome) {
+            is SyncOutcome.Conflict -> chooseRecordOnOpen(syncOutcome.remote, syncOutcome.local).record
+            else -> recordFromSyncOutcome(syncOutcome)
+        }
         val loadAttempt = if (syncedRecord != null) {
             null
         } else {
@@ -751,11 +756,20 @@ fun ReaderScreen(
                 null
             }
         }
+        // 兜底分支（服务器没配置 / 不归这台服务器 / 记录读失败）：真正读到服务器时同样以
+        // 服务器记录为进度权威（`chooseRecordOnOpen`）；退回本机副本时（usedLocalFallback）
+        // 两份都是本机数据，仍按「较新一份」取，保证离线不降级。
         val loadedRecord = syncedRecord
-            ?: preferFreshestRecord(loadAttempt?.record, repo.localRecordMirror(book))
+            ?: if (loadAttempt?.usedLocalFallback == true) {
+                preferFreshestRecord(loadAttempt.record, repo.localRecordMirror(book))
+            } else {
+                chooseRecordOnOpen(loadAttempt?.record, repo.localRecordMirror(book)).record
+            }
+        // 连不上服务器时同步结果是 Pending（本机副本），也要给一次明确提示。
+        val offlineOpen = syncOutcome is SyncOutcome.Pending
         val usedFallback = syncedRecord == null &&
             (loadAttempt?.usedLocalFallback == true || loadAttempt == null)
-        if (usedFallback && serverBook && !fallbackNotified) {
+        if ((usedFallback || offlineOpen) && serverBook && !fallbackNotified) {
             fallbackNotified = true
             showToast(
                 if (!repo.settingsStore.settings.isConfigured) "服务器未配置，阅读记录暂存在本机"

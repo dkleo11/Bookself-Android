@@ -1500,7 +1500,12 @@ class LibraryRepository(val context: Context) {
     suspend fun resolveRecordConflict(book: Book, choice: ConflictChoice): SyncOutcome =
         syncQueue.syncNow(book, choice)
 
-    /** 打开服务器书前：仅当有未同步改动或暂存记录时才打一次同步。 */
+    /**
+     * 打开服务器书前：读一次服务器记录并决定本次阅读的起点。
+     *
+     * 服务器有记录 → 以服务器进度为准（本机集合并集，不写远端）；服务器没有记录 →
+     * 本机是唯一副本，沿用原同步路径把它推上去；连不上 → 本机记录兜底。
+     */
     suspend fun prepareRecordOnOpen(book: Book): SyncOutcome? = syncQueue.prepareOnOpen(book)
 
     fun localRecordMirror(book: Book): BookRecord? = syncQueue.localMirror(book)

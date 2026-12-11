@@ -67,7 +67,15 @@ object ReaderFonts {
     /** 通用「导入字体」入口：不绑定任何商业字体名，用户导入什么就用什么。 */
     const val ImportedId = "imported"
 
-    /** 旧版偏好 id：只用于迁移解析，不再作为目录固定项。 */
+    /** 导入项在主界面的统一显示名；真实 family 只允许出现在日志/调试。 */
+    const val IMPORTED_LABEL = "导入字体"
+    const val IMPORTED_DISPLAY_NAME = "导入字体（已导入）"
+
+    /**
+     * 旧版偏好 id：只用于旧别名解析兼容，目录里已没有这个固定项。
+     * 新代码一律用 [ImportedId]；不要再拿它做目录查询或界面文案。
+     */
+    @Deprecated("旧版固定项已移除，仅保留旧别名解析；新代码请用 ImportedId。")
     const val CangerJinkai04Id = "cangerJinkai04"
 
     const val DEFAULT_ID = SystemId
@@ -144,7 +152,7 @@ object ReaderFonts {
         ),
         ReaderFontOption(
             id = ImportedId,
-            label = "导入字体",
+            label = IMPORTED_LABEL,
             faceName = "导入的字体文件",
             detail = "从设备文件导入 TTF / OTF / TTC",
             licenseName = "用户自备字体",
@@ -154,6 +162,29 @@ object ReaderFonts {
             bundledInBuild = false,
         ),
     )
+
+    /**
+     * 导入项的展示名。`index` 预留给将来的多个导入槽（「导入字体 N（已导入）」）。
+     * 无论底层文件真实的 family 是什么（包括老用户保留的 tsanger-jinkai04.ttf），
+     * 主界面都只显示这个通用名，真实 family 只允许进日志/调试。
+     */
+    fun importedDisplayName(index: Int? = null): String =
+        if (index == null) IMPORTED_DISPLAY_NAME else "$IMPORTED_LABEL $index（已导入）"
+
+    /**
+     * 「当前生效字体」的主界面标签：只要请求的是导入项（含旧别名），就固定显示通用名；
+     * 非导入项返回 null，由调用方继续显示 option 的 faceName + source。
+     * 导入文件缺失/解析失败时明确显示不可用，绝不把真实 family 带进主界面。
+     */
+    fun importedDisplayLabel(plan: ReaderFontPlan, index: Int? = null): String? {
+        val requested = normalizeId(plan.requestedId)
+        if (plan.effectiveId != ImportedId && requested != ImportedId) return null
+        return if (plan.effectiveId == ImportedId) {
+            importedDisplayName(index)
+        } else {
+            "$IMPORTED_LABEL（不可用，已用系统字体）"
+        }
+    }
 
     fun option(id: String?): ReaderFontOption? {
         val key = id?.trim().orEmpty()
@@ -226,6 +257,28 @@ internal fun planReaderFont(
             "${option.label} 当前不可用：${option.licenseNote}",
         )
     }
+}
+
+/** 解析/加载失败的统一兜底：回退系统字体，并保留一条可见的 unavailableReason。 */
+internal fun fallbackFontPlan(plan: ReaderFontPlan, reason: String): ReaderFontPlan =
+    ReaderFontPlan(
+        requestedId = plan.requestedId,
+        effectiveId = ReaderFonts.DEFAULT_ID,
+        source = ReaderFontSource.SystemDefault,
+        unavailableReason = reason,
+    )
+
+/**
+ * 字体加载缓存键。必须含 requestedId、effectiveId、来源与 fallback 原因：
+ * 旧实现只按 effectiveId 缓存，导入文件缺失回退 system 时会直接复用显式 system 的
+ * 旧缓存，把 unavailableReason 吞掉（P2-4）。
+ */
+internal fun readerFontLoadCacheKey(plan: ReaderFontPlan, bold: Boolean): String = buildString {
+    append(plan.requestedId.trim())
+    append('|').append(plan.effectiveId)
+    append('|').append(plan.source.name)
+    append('|').append(plan.unavailableReason.orEmpty())
+    append('|').append(if (bold) "bold" else "regular")
 }
 
 /**

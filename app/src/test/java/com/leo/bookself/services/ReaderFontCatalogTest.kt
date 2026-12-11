@@ -2,11 +2,13 @@ package com.leo.bookself.services
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.nio.file.Files
 
 /**
  * 全局阅读字体选项：宋体 / 圆体 / 楷体 / 通用导入字体。
@@ -203,5 +205,90 @@ class ReaderFontCatalogTest {
         assertEquals(32f, ReaderFonts.fontSize(80f), 0f)
         assertEquals(26f, ReaderFonts.fontSize(26f), 0f)
         assertEquals(20, ReaderFonts.DEFAULT_FONT_SIZE.toInt())
+    }
+
+    @Test fun importedDisplayNameNeverLeaksTheRealFamily() {
+        // 旧用户保留 tsanger-jinkai04.ttf 时，旧偏好 cangerJinkai04 仍解析到导入项，
+        // 但主界面必须固定显示通用名，不能出现 TsangerJinKai04 W02 之类的真实 family。
+        val legacy = planReaderFont("cangerJinkai04", bundled = emptySet(), imported = setOf(ReaderFonts.ImportedId))
+        assertEquals(ReaderFonts.ImportedId, legacy.effectiveId)
+        val legacyLabel = ReaderFonts.importedDisplayLabel(legacy)
+        assertEquals("导入字体（已导入）", legacyLabel)
+        assertFalse(legacyLabel!!.contains("Tsanger", ignoreCase = true))
+        assertFalse(legacyLabel.contains("仓耳"))
+
+        // 直接选通用导入项同样固定通用名。
+        val direct = planReaderFont(ReaderFonts.ImportedId, emptySet(), setOf(ReaderFonts.ImportedId))
+        assertEquals("导入字体（已导入）", ReaderFonts.importedDisplayLabel(direct))
+        // 预留给多个导入槽的编号口径。
+        assertEquals("导入字体 2（已导入）", ReaderFonts.importedDisplayName(2))
+        assertEquals(ReaderFonts.IMPORTED_DISPLAY_NAME, ReaderFonts.importedDisplayName())
+
+        // 非导入项返回 null，由界面继续显示 faceName + source（不改变既有口径）。
+        assertNull(ReaderFonts.importedDisplayLabel(planReaderFont("kaiti", setOf("kaiti"), emptySet())))
+
+        // 导入文件缺失时明确说不可用，同样不泄露真实 family。
+        val missing = planReaderFont(ReaderFonts.ImportedId, emptySet(), emptySet())
+        assertEquals("导入字体（不可用，已用系统字体）", ReaderFonts.importedDisplayLabel(missing))
+        assertFalse(ReaderFonts.importedDisplayLabel(missing)!!.contains("Tsanger", ignoreCase = true))
+    }
+
+    @Test fun bundledAssetFailureFallsBackToSystemWithReason() {
+        // 模拟 createFromAsset 抛异常（文件损坏 / 低内存）：必须被 Result 兜住，不许崩阅读页。
+        val attempt = ReaderTypefaces.loadTypeface { throw IllegalStateException("low memory") }
+        assertTrue(attempt.isFailure)
+        assertNull(attempt.getOrNull())
+
+        // 兜底 plan 是系统字体 + 可见原因，而不是继续声称圆体生效。
+        val plan = planReaderFont("yuanti", bundled = setOf("yuanti"), imported = emptySet())
+        val fallback = fallbackFontPlan(plan, "内置字体「圆体」加载失败：low memory，已用系统字体")
+        assertEquals("yuanti", fallback.requestedId)
+        assertEquals("system", fallback.effectiveId)
+        assertEquals(ReaderFontSource.SystemDefault, fallback.source)
+        assertTrue("兜底必须保留可见原因", fallback.isFallback)
+        assertTrue(fallback.unavailableReason!!.contains("low memory"))
+    }
+
+    @Test fun loadCacheKeyContainsRequestedIdAndFallbackReason() {
+        val imported = planReaderFont("cangerJinkai04", emptySet(), setOf(ReaderFonts.ImportedId))
+        val system = planReaderFont("system", emptySet(), emptySet())
+        val missingImport = planReaderFont(ReaderFonts.ImportedId, emptySet(), emptySet())
+
+        assertEquals(readerFontLoadCacheKey(imported, false), readerFontLoadCacheKey(imported, false))
+        assertNotEquals(readerFontLoadCacheKey(system, false), readerFontLoadCacheKey(imported, false))
+        // 缺文件的导入项虽然也回退 system，但 requestedId/reason 不同，不能复用显式 system 的缓存。
+        assertNotEquals(readerFontLoadCacheKey(system, false), readerFontLoadCacheKey(missingImport, false))
+        assertNotEquals(readerFontLoadCacheKey(imported, false), readerFontLoadCacheKey(imported, true))
+    }
+
+    @Test fun legacyTsangerFileIsStillFoundThroughTheGenericImportSlot() {
+        // 老用户文件映射是 JVM 层可测的接缝：imported.ttf 优先，找不到再回落 tsanger-jinkai04.ttf。
+        assertTrue(ReaderTypefaces.legacyImportedFileNames(ReaderFonts.ImportedId).contains("tsanger-jinkai04.ttf"))
+        assertTrue(ReaderTypefaces.legacyImportedFileNames("kaiti").isEmpty())
+
+        val option = ReaderFonts.option(ReaderFonts.ImportedId)!!
+        val dir = Files.createTempDirectory("bookself-fonts").toFile()
+        try {
+            val generic = dir.resolve("imported.ttf").apply { writeText("generic") }
+            dir.resolve("tsanger-jinkai04.ttf").writeText("legacy")
+            assertEquals(generic, ReaderTypefaces.importedFileFor(dir, option))
+        } finally {
+            dir.deleteRecursively()
+        }
+
+        val legacyOnly = Files.createTempDirectory("bookself-fonts").toFile()
+        try {
+            val legacy = legacyOnly.resolve("tsanger-jinkai04.ttf").apply { writeText("legacy") }
+            assertEquals(legacy, ReaderTypefaces.importedFileFor(legacyOnly, option))
+        } finally {
+            legacyOnly.deleteRecursively()
+        }
+
+        val empty = Files.createTempDirectory("bookself-fonts").toFile()
+        try {
+            assertNull(ReaderTypefaces.importedFileFor(empty, option))
+        } finally {
+            empty.deleteRecursively()
+        }
     }
 }

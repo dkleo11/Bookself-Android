@@ -1748,7 +1748,11 @@ fun ReaderScreen(
                     prefs.edit().putString(ReaderFonts.PREF_KEY, option.id).apply()
                     fontNotice = null
                     android.util.Log.i("BookselfFonts", "import ok id=${option.id} family=${result.familyName}")
-                    showToast("已导入字体（${result.familyName}）")
+                    // 主界面口径：导入项只显示通用名，真实 family 只进上面的日志。
+                    showToast(
+                        if (option.id == ReaderFonts.ImportedId) ReaderFonts.importedDisplayName()
+                        else "已导入字体（${result.familyName}）",
+                    )
                 }
                 is ReaderTypefaces.ImportResult.WrongFont -> {
                     android.util.Log.w("BookselfFonts", "import rejected id=${option.id} family=${result.familyName}")
@@ -1760,6 +1764,14 @@ fun ReaderScreen(
                 }
             }
         }
+    }
+
+    // 首次导入与「更换字体文件…」共用同一个入口：始终走 SAF picker；启动失败要有 toast，
+    // 不能像以前那样 runCatching 静默吞掉（P2-10）。
+    val launchFontImport: (ReaderFontOption) -> Unit = { option ->
+        importingFont = option
+        runCatching { fontImportLauncher.launch(arrayOf("*/*")) }
+            .onFailure { error -> showToast("无法打开文件选择器：${error.message ?: "未知错误"}") }
     }
 
     if (showCustomTheme) {
@@ -1780,7 +1792,8 @@ fun ReaderScreen(
                 eInk = eInk,
                 bold = customBold,
                 fontFamily = customFont,
-                appliedFontLabel = "${appliedFont.faceName}（${appliedFont.sourceLabel}）",
+                appliedFontLabel = ReaderFonts.importedDisplayLabel(appliedFont.plan)
+                    ?: "${appliedFont.faceName}（${appliedFont.sourceLabel}）",
                 // 预览必须复用正文实际用的 Typeface 与纸色/字色（P2-26）：
                 // 以前用 BookPaginator.typefaceFor 只认 songti/serif，导入字体/内置字体都显示成系统 sans。
                 previewTypeface = appliedFont.typeface,
@@ -1796,13 +1809,10 @@ fun ReaderScreen(
                 onFont = { customFont = it; prefs.edit().putString(ReaderFonts.PREF_KEY, it).apply() },
                 // 通用「导入字体」直接开系统文件选择器；其余缺字体的选项走许可说明对话框。
                 onFontUnavailable = { option ->
-                    if (option.id == ReaderFonts.ImportedId) {
-                        importingFont = option
-                        runCatching { fontImportLauncher.launch(arrayOf("*/*")) }
-                    } else {
-                        pendingImportFont = option
-                    }
+                    if (option.id == ReaderFonts.ImportedId) launchFontImport(option) else pendingImportFont = option
                 },
+                // 已导入项也可以重新选文件：单击仍是选中，次级入口「更换字体文件…」走这里。
+                onFontReplace = launchFontImport,
                 onAlignment = { customAlignment = it; prefs.edit().putString("bookself.reader.customAlignment", it).apply() },
                 onJustify = { allowJustify = it; prefs.edit().putInt("bookself.reader.allowJustify", if (it) 1 else 0).apply() },
                 onReset = {
@@ -1832,7 +1842,11 @@ fun ReaderScreen(
                 Column {
                     Text(option.licenseNote, fontSize = 13.sp)
                     Spacer(Modifier.height(10.dp))
-                    Text("字体名：${option.faceName}", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(
+                        "字体名：${if (option.id == ReaderFonts.ImportedId) ReaderFonts.importedDisplayName() else option.faceName}",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                     Text("许可：${option.licenseName}", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Spacer(Modifier.height(8.dp))
                     Text(
@@ -1847,9 +1861,8 @@ fun ReaderScreen(
                     val target = option
                     pendingImportFont = null
                     if (target.importedFileName != null) {
-                        importingFont = target
                         // 只接受字体文件；系统选择器给的 MIME 未必准确，所以放开 */* 后按 name 表核对。
-                        runCatching { fontImportLauncher.launch(arrayOf("*/*")) }
+                        launchFontImport(target)
                     }
                 }) { Text("选择字体文件") }
             },
@@ -3373,30 +3386,54 @@ private fun FontChip(
     plan: com.leo.bookself.services.ReaderFontPlan?,
     onFont: (String) -> Unit,
     onFontUnavailable: (ReaderFontOption) -> Unit,
+    onFontReplace: (ReaderFontOption) -> Unit,
 ) {
     val importedAction = option.id == ReaderFonts.ImportedId
     val available = plan != null && !plan.isFallback && plan.effectiveId == option.id
     val selected = available && ReaderFonts.normalizeId(selectedId) == option.id
-    Surface(
-        color = when {
-            selected -> MaterialTheme.colorScheme.primaryContainer
-            importedAction && !available -> MaterialTheme.colorScheme.surfaceVariant
-            available -> MaterialTheme.colorScheme.surfaceVariant
-            else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
-        },
-        shape = RoundedCornerShape(8.dp),
-        modifier = Modifier.clickable { if (available) onFont(option.id) else onFontUnavailable(option) },
-    ) {
-        Column(Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
-            Text(option.label, fontSize = 12.sp)
-            when {
-                importedAction -> Text(
-                    if (available) "已导入" else "点此导入",
-                    fontSize = 10.sp,
-                    color = if (available) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+    Column {
+        Surface(
+            color = when {
+                selected -> MaterialTheme.colorScheme.primaryContainer
+                importedAction && !available -> MaterialTheme.colorScheme.surfaceVariant
+                available -> MaterialTheme.colorScheme.surfaceVariant
+                else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+            },
+            shape = RoundedCornerShape(8.dp),
+            // 单击只负责选中/首次导入；已导入后的换文件走下面的次级入口，不改原流程。
+            modifier = Modifier.clickable { if (available) onFont(option.id) else onFontUnavailable(option) },
+        ) {
+            Column(Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
+                // 导入项主界面固定通用名：旧 tsanger 文件也不能把真实 family 带出来。
+                Text(
+                    if (importedAction && available) ReaderFonts.importedDisplayName() else option.label,
+                    fontSize = 12.sp,
                 )
-                !available -> Text("未内置", fontSize = 10.sp, color = MaterialTheme.colorScheme.error)
+                when {
+                    importedAction -> Text(
+                        when {
+                            selected -> "当前使用"
+                            available -> "点按选中"
+                            else -> "点此导入"
+                        },
+                        fontSize = 10.sp,
+                        color = if (available) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    !available -> Text("未内置", fontSize = 10.sp, color = MaterialTheme.colorScheme.error)
+                }
             }
+        }
+        if (importedAction && available) {
+            // 已导入后仍可重新打开 SAF picker 换一个字体文件（P1-1）。
+            Text(
+                "更换字体文件…",
+                fontSize = 10.sp,
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier
+                    .padding(top = 2.dp)
+                    .clickable { onFontReplace(option) }
+                    .padding(vertical = 2.dp, horizontal = 2.dp),
+            )
         }
     }
 }
@@ -3449,6 +3486,7 @@ private fun CustomThemeSheet(
     onBold: (Boolean) -> Unit,
     onFont: (String) -> Unit,
     onFontUnavailable: (ReaderFontOption) -> Unit,
+    onFontReplace: (ReaderFontOption) -> Unit,
     onAlignment: (String) -> Unit,
     onJustify: (Boolean) -> Unit,
     onReset: () -> Unit,
@@ -3535,12 +3573,12 @@ private fun CustomThemeSheet(
         // 字体来源必须看得见：内置 / 已导入 / 系统族；缺文件时标「未内置」，点开是许可说明与导入。
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 6.dp)) {
             ReaderFonts.options.take(3).forEach { option ->
-                FontChip(option, fontFamily, fontPlans[option.id], onFont, onFontUnavailable)
+                FontChip(option, fontFamily, fontPlans[option.id], onFont, onFontUnavailable, onFontReplace)
             }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 6.dp)) {
             ReaderFonts.options.drop(3).forEach { option ->
-                FontChip(option, fontFamily, fontPlans[option.id], onFont, onFontUnavailable)
+                FontChip(option, fontFamily, fontPlans[option.id], onFont, onFontUnavailable, onFontReplace)
             }
         }
         Text("文字对齐", fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))

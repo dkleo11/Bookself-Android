@@ -25,6 +25,10 @@ object ReaderTypefaces {
         ReaderFonts.ImportedId to listOf("tsanger-jinkai04.ttf"),
     )
 
+    /** 旧导入文件候选（测试与迁移排查用；仍由 [importedFileFor] 按实际文件判断）。 */
+    internal fun legacyImportedFileNames(optionId: String): List<String> =
+        LEGACY_IMPORTED_FILES[optionId].orEmpty()
+
     data class Loaded(
         val plan: ReaderFontPlan,
         val typeface: Typeface,
@@ -35,8 +39,7 @@ object ReaderTypefaces {
         val isFallback: Boolean get() = plan.isFallback
     }
 
-    private data class CacheKey(val id: String, val bold: Boolean)
-    private val cache = HashMap<CacheKey, Loaded>()
+    private val cache = HashMap<String, Loaded>()
     private val faceCache = HashMap<String, String>()
 
     fun clearCache() {
@@ -63,7 +66,7 @@ object ReaderTypefaces {
             .toSet()
     }
 
-    private fun importedFileFor(dir: File, option: ReaderFontOption): File? {
+    internal fun importedFileFor(dir: File, option: ReaderFontOption): File? {
         val names = buildList {
             option.importedFileName?.let(::add)
             addAll(LEGACY_IMPORTED_FILES[option.id].orEmpty())
@@ -88,26 +91,51 @@ object ReaderTypefaces {
 
     private fun load(context: Context, requestedId: String?, bold: Boolean, fallbackAllowed: Boolean): Loaded {
         val plan = planFor(context, requestedId)
-        val key = CacheKey(plan.effectiveId, bold)
-        cache[key]?.let { if (!it.isFallback) return it }
+        // 缓存键含 requestedId / effectiveId / 来源 / fallback 原因（P2-4）：
+        // 导入项回退 system 时不会复用显式 system 的旧缓存，unavailableReason 不会再被吞。
+        val key = readerFontLoadCacheKey(plan, bold)
+        cache[key]?.let { return it }
         val option = ReaderFonts.option(plan.effectiveId) ?: ReaderFonts.option(ReaderFonts.DEFAULT_ID)!!
         val imported = if (plan.source == ReaderFontSource.Imported) importedFile(context, option) else null
         if (plan.source == ReaderFontSource.Imported && imported == null) {
             // `importedIds()` 与 `importedFile()` 之间存在 TOCTOU：字体文件被清缓存 / 迁移
             // 删掉后，原来的 `!!` 会在开书瞬间抛 NPE。退回默认字体重来一次；默认字体
             // 文件也缺时直接用系统字体，绝不因为一个可选装饰崩掉阅读页。
-            if (fallbackAllowed) return load(context, ReaderFonts.DEFAULT_ID, bold, fallbackAllowed = false)
-            return Loaded(
-                plan = plan,
-                typeface = if (bold) Typeface.create("sans-serif", Typeface.BOLD) else Typeface.SANS_SERIF,
-                faceName = option.faceName,
-                sourceLabel = "系统默认字体（字体文件已丢失）",
-                filePath = null,
-            )
+            val fallbackReason = "导入字体文件已丢失，已用系统字体"
+            if (fallbackAllowed) {
+                val fallback = load(context, ReaderFonts.DEFAULT_ID, bold, fallbackAllowed = false)
+                val loaded = fallback.copy(
+                    plan = fallbackFontPlan(plan, fallbackReason),
+                    faceName = fallback.faceName,
+                    sourceLabel = "已回退系统字体",
+                    filePath = null,
+                )
+                cache[key] = loaded
+                return loaded
+            }
+            return systemFallbackLoaded(plan, fallbackReason, bold).also { cache[key] = it }
         }
         val base: Typeface = when (plan.source) {
-            ReaderFontSource.Bundled -> Typeface.createFromAsset(context.assets, option.assetPath!!)
-            ReaderFontSource.Imported -> Typeface.createFromFile(imported!!)
+            ReaderFontSource.Bundled -> {
+                // 12.7MB 字体文件损坏 / 解析时低内存会抛异常；这里必须兜住，
+                // 回退系统字体并给可见原因，不许让异常冒到阅读页（P2-3）。
+                val attempt = loadTypeface {
+                    Typeface.createFromAsset(context.assets, option.assetPath!!)
+                }
+                attempt.getOrNull() ?: return systemFallbackLoaded(
+                    plan,
+                    loadFailureReason("内置字体「${option.label}」加载失败", attempt.exceptionOrNull()),
+                    bold,
+                ).also { cache[key] = it }
+            }
+            ReaderFontSource.Imported -> {
+                val attempt = loadTypeface { Typeface.createFromFile(imported!!) }
+                attempt.getOrNull() ?: return systemFallbackLoaded(
+                    plan,
+                    loadFailureReason("导入字体文件解析失败", attempt.exceptionOrNull()),
+                    bold,
+                ).also { cache[key] = it }
+            }
             ReaderFontSource.SystemFamily, ReaderFontSource.SystemDefault ->
                 Typeface.create(option.systemFamily ?: "sans-serif", Typeface.NORMAL)
         }
@@ -120,6 +148,7 @@ object ReaderTypefaces {
         val faceName = when {
             plan.source == ReaderFontSource.Bundled ->
                 faceNameOf { context.assets.open(option.assetPath!!).use { it.readBytes() } } ?: option.faceName
+            // 真实 family 只供日志/调试；主界面导入项统一显示「导入字体（已导入）」。
             plan.source == ReaderFontSource.Imported ->
                 faceNameOf { imported!!.readBytes() } ?: option.faceName
             else -> option.faceName
@@ -139,6 +168,22 @@ object ReaderTypefaces {
         cache[key] = loaded
         return loaded
     }
+
+    /** 字体解析兜底：createFromAsset / createFromFile 抛异常（损坏、低内存）不许冒到阅读页。 */
+    internal fun loadTypeface(loader: () -> Typeface): Result<Typeface> = runCatching(loader)
+
+    private fun loadFailureReason(prefix: String, error: Throwable?): String {
+        val detail = error?.message?.takeIf { it.isNotBlank() }
+        return if (detail == null) "$prefix，已用系统字体" else "$prefix：$detail，已用系统字体"
+    }
+
+    private fun systemFallbackLoaded(plan: ReaderFontPlan, reason: String, bold: Boolean): Loaded = Loaded(
+        plan = fallbackFontPlan(plan, reason),
+        typeface = if (bold) Typeface.create("sans-serif", Typeface.BOLD) else Typeface.SANS_SERIF,
+        faceName = "系统默认字体",
+        sourceLabel = "已回退系统字体",
+        filePath = null,
+    )
 
     sealed class ImportResult {
         data class Success(val familyName: String) : ImportResult()

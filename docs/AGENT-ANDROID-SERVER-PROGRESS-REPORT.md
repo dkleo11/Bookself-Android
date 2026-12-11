@@ -246,3 +246,68 @@ JUnit XML：`suites=89 tests=691 failures=0 errors=0 skipped=1`
 - 重点套件：`RecordSyncCoordinatorChainTest 33/0/0`、`RecordSyncCoordinatorTest 10/0/0`、
   `BookRecordMergeTest 13/0/0`。
 - APK：`app/build/outputs/apk/debug/app-debug.apk`，35,730,994 bytes（09:58 生成）。
+
+## 复检修复：墓碑统一拦截（P2-5 残遗，2026-12-11 10:20–10:35）
+
+复检（`docs/RECHECK-ANDROID-SYNC-FIX.md` 剩余问题 1）实测：P2-5 只拦 `prepareOnOpen` 首推。
+`pushAllPending`（启动即跑 + 每 3 分钟）、`retryPending`（网络恢复）、开书后继续翻页保存仍把
+远端墓碑空文件当「服务器无记录」→ planner `Push` → `guardedSave`（`current == null`）放行 →
+`saveRecordPreferScalars` 落盘，复活已删除记录（实测 `saves=1 tombstoned=false progress=0.5`）。
+
+### 修法（单一闸门，不重复开书逻辑）
+
+- **位置**：`BookRecordSyncer.runSync`，planner 产出 `SyncPlan.Push` 之后、`execute`/`guardedSave`
+  之前。手动同步、`pushAllPending`、`retryPending`（`syncNow` 链路）、阅读器保存（`enqueueSave →
+  drain → syncNow`）、冲突裁决（`resolveConflict`）全部汇到这里，只此一处判定。
+- **判据**：仅当 `plan is SyncPlan.Push && remoteNow == null && isRemoteTombstone(bookKey)`。
+  `isRemoteTombstone` 只认 `SidecarRemote.isTombstone`（`SidecarStore` 的空文件语义）；
+  缺失文件返回 false —— **真·新书仍首推**，不会把 `null` 一律当墓碑。判定异常（网络 / 已切
+  服务器）按「不是墓碑」继续：随后 `guardedSave` 的读取同样失败并走暂存本机，不写远端。
+- **命中后**：`suppressTombstoned` 不调 `execute`、不写远端、不推进 baseline；本机内容保留
+  （镜像原位 + `pending/<key>.json`，已有 pending 且内容未变则不重写）；返回
+  `SyncOutcome.Pending(suppressed = true)`，不伪装 `Synchronized`（否则 `commitSynced` 会清掉
+  pending、把「没写」记成已同步）。
+- **UI**：`RecordSyncCoordinator.handle` 对 `suppressed` 的 Pending 发布 `NOT_SYNCED` 并显示
+  `TOMBSTONE_SUPPRESSED_REASON`（「服务器上这本书的记录已删除（墓碑），本机内容保留但不再推送」），
+  不打同步失败标记，避免阅读器误报「同步失败 / 稍后重试」。
+- **未动**：`prepareOnOpen` 的墓碑拦截原样保留（开书路径不重复判断）；`ServerScopedRemote`
+  闸门、`saveRecordPreferScalars` 语义、planner 冲突规则均未改。直接调 `SidecarStore.saveRecord`
+  的旧迁移/恢复路径（`restoreRecord` 等）不在推送决策链内，本次不涉。
+
+### 新增测试（`RecordSyncCoordinatorChainTest`，+3）
+
+| 用例 | 断言 |
+|---|---|
+| `pushAllPending_tombstonedRecord_doesNotReviveDeletedRecord` | 墓碑 + mirror 0.5/base 0.3 → `saves=0`、`push.pushed=0`、`tombstoned` 仍 true、镜像 0.5 保留、pending 落 0.5、baseline 仍 0.3、状态 `NOT_SYNCED` |
+| `retryPending_tombstonedRecord_doesNotReviveDeletedRecord` | 有 pending + 墓碑，网络恢复重试 → `saves=0`、墓碑仍 true、pending/镜像保留、`NOT_SYNCED` |
+| `pushAllPending_missingRemoteRecord_stillPushesNewBook` | 远端无文件（非墓碑）→ `pushed=1`、`saves=1`、远端 0.3/第 3 页（新书首推未被误拦） |
+
+回归有效性实测：把闸门条件临时置为 `false`（其余不动），前两条用例如期失败
+（`pushAllPending` 断言 `saves=1` 而非 0；`retryPending` 等到超时仍未走到墓碑判定），
+恢复后全绿。
+
+### 验证（本次全量重跑）
+
+```bash
+cd /Users/leo/Desktop/.bookself-wt/android-progress
+export JAVA_HOME=$(cat ~/.android-java-home-x64)
+export ANDROID_HOME=$HOME/Library/Android/sdk
+./gradlew :app:testDebugUnitTest :app:assembleDebug --console=plain --rerun-tasks
+```
+
+- `BUILD SUCCESSFUL in 54s`，`41 actionable tasks: 41 executed`。
+- JUnit：`suites=89 tests=700 failures=0 errors=0 skipped=1`（697 → 700，净增 3）；
+  唯一 skip 仍是需真实 NAS 的 `NasInteropTest.readIosRecordAndWriteBackOverSmb`。
+- 重点套件：`RecordSyncCoordinatorChainTest 36/0/0`（33 → 36）、
+  `RecordSyncCoordinatorTest 10/0/0`、`BookRecordMergeTest 13/0/0`、`RecordSyncCoreTest 22/0/0`。
+- APK：`app/build/outputs/apk/debug/app-debug.apk`，35,730,994 bytes（10:32 生成），
+  已确认新字符串进入 `classes5.dex` / `classes6.dex`。
+
+### 仍存边界
+
+- 判墓碑与写远端是两次远端操作，中间另一台设备先删除（写墓碑）再到本机写入的 TOCTOU 窗口
+  仍存在（SMB 无 CAS）；闸门只能把窗口收窄到「本次 plan 之后」。
+- 墓碑抑制后该书 pending 会长期保留（`pendingBookKeys` 计入「剩余待同步」），每次被动同步
+  仍会读一次墓碑判定；这是「本机内容不丢、远端不复活」的取舍，未新增墓碑持久标记/清理策略。
+- `open-backup` 无清理、备份不可自助恢复、`publishAdoptedState` 的 UI 竞态（复检 P2-2/P2-3/P2-4）
+  不在本次白名单范围，维持原状。

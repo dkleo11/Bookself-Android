@@ -111,6 +111,8 @@ class RecordSyncCoordinatorChainTest {
         var saves = 0
         /** 记录文件存在但为空（墓碑）：loadRecord 返回 null，isTombstone 返回 true。 */
         var tombstoned = false
+        /** 墓碑判定被读了几次：用来等「后台补推确实走到了闸门」。 */
+        var tombstoneReads = 0
         var gate: CompletableDeferred<Unit>? = null
         val saveStarted = CompletableDeferred<Unit>()
         /** 让远端读挂住：验证其它写路径（退出 flush）是否被 bookLock 串行化。 */
@@ -124,7 +126,10 @@ class RecordSyncCoordinatorChainTest {
             return current
         }
 
-        override suspend fun isTombstone(bookKey: String): Boolean = tombstoned
+        override suspend fun isTombstone(bookKey: String): Boolean {
+            tombstoneReads += 1
+            return tombstoned
+        }
 
         override suspend fun saveRecord(input: BookRecord) {
             saveStarted.complete(Unit)
@@ -695,6 +700,84 @@ class RecordSyncCoordinatorChainTest {
         assertEquals(0, remote.saves)
         assertEquals(0.5, readMirror(root)!!.progress, 0.0)
         assertTrue("墓碑状态保持（不复活）", remote.tombstoned)
+    }
+
+    /**
+     * P2-5 残遗（实测复现）：墓碑只拦开书首推时，`pushAllPending`（启动 + 每 3 分钟）会
+     * 把本机 0.5 按「远端无记录」推回去，saves=1、tombstoned=false。闸门统一后：
+     * 0 次远端写、墓碑保持 true，本机内容保留（镜像 + pending）但不推进基线。
+     */
+    @Test
+    fun pushAllPending_tombstonedRecord_doesNotReviveDeletedRecord() = runBlocking {
+        val root = tempRoot()
+        val base = rec(0.3, 3, "2026-01-01T00:00:00Z")
+        val mirror = rec(0.5, 5, "2026-01-02T00:00:00Z")
+        seed(root, base, mirror, mirrorNewerThanBaseline = true)
+        val remote = MemoryRemote(null).apply { tombstoned = true }
+        val coordinator = coordinator(root, remote)
+
+        val summary = coordinator.pushAllPending(listOf(book()))
+
+        assertEquals("墓碑不能被后台补推复活", 0, remote.saves)
+        assertEquals(0, summary.pushed)
+        assertTrue("墓碑状态保持（不复活）", remote.tombstoned)
+        // 本机这一页不丢：镜像原位保留，并落一份 pending 供进程被杀后恢复。
+        assertEquals(0.5, readMirror(root)!!.progress, 0.0)
+        assertEquals(0.5, meta(root).readPending(bookKey)!!.record.progress, 0.0)
+        // 基线不推进：这次没有写远端，不能记成「已同步」。
+        assertEquals(0.3, meta(root).readBaseline(bookKey)!!.progress, 0.0)
+        assertEquals(BookSyncState.NOT_SYNCED, coordinator.stateOf("book-1")?.state)
+    }
+
+    /** 网络恢复后的 `retryPending` 与后台补推同一条链路，墓碑同样不能被它复活。 */
+    @Test
+    fun retryPending_tombstonedRecord_doesNotReviveDeletedRecord() = runBlocking {
+        val root = tempRoot()
+        val base = rec(0.3, 3, "2026-01-01T00:00:00Z")
+        val mirror = rec(0.5, 5, "2026-01-02T00:00:00Z")
+        seed(root, base, mirror, mirrorNewerThanBaseline = true)
+        meta(root).writePending(
+            bookKey,
+            PendingEdit(rec(0.5, 5, "2026-01-02T00:00:00Z"), "断网暂存", "2026-01-02T00:00:00Z"),
+        )
+        val remote = MemoryRemote(null).apply { tombstoned = true }
+        // Unconfined：retryPending 的 launch 与 syncNow 的 async 立即开始执行。
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val coordinator = coordinator(root, remote, scope = scope)
+
+        coordinator.retryPending(listOf(book()))
+
+        // retryPending 是 fire-and-forget：等到它真的走到墓碑闸门并发布状态。
+        withTimeout(2_000) {
+            while (remote.tombstoneReads == 0 || coordinator.stateOf("book-1") == null) delay(10)
+        }
+        assertEquals(0, remote.saves)
+        assertTrue("墓碑状态保持（不复活）", remote.tombstoned)
+        assertEquals(0.5, readMirror(root)!!.progress, 0.0)
+        assertEquals(0.5, meta(root).readPending(bookKey)!!.record.progress, 0.0)
+        assertEquals(BookSyncState.NOT_SYNCED, coordinator.stateOf("book-1")?.state)
+        scope.cancel()
+    }
+
+    /**
+     * 闸门只认「墓碑空文件」，不能把 `remoteRecord == null`（真·新书）一律当墓碑：
+     * 远端缺失文件时仍必须把本机进度首推上去。
+     */
+    @Test
+    fun pushAllPending_missingRemoteRecord_stillPushesNewBook() = runBlocking {
+        val root = tempRoot()
+        val mirror = rec(0.3, 3, "2026-01-01T00:00:00Z")
+        seed(root, base = null, mirror = mirror)
+        val remote = MemoryRemote(null) // 记录文件不存在（不是墓碑）
+        val coordinator = coordinator(root, remote)
+
+        val summary = coordinator.pushAllPending(listOf(book()))
+
+        assertEquals(1, summary.pushed)
+        assertEquals("新书仍要首推", 1, remote.saves)
+        assertEquals(0.3, remote.current!!.progress, 0.0)
+        assertEquals(3, remote.current!!.page)
+        assertFalse(remote.tombstoned)
     }
 
     /**

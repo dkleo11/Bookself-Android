@@ -29,6 +29,7 @@ import com.leo.bookself.services.SidecarStore
 import com.leo.bookself.services.SmbClient
 import com.leo.bookself.services.SyncConflict
 import com.leo.bookself.services.SyncOutcome
+import com.leo.bookself.services.TOMBSTONE_SUPPRESSED_REASON
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -1322,14 +1323,24 @@ class RecordSyncCoordinator internal constructor(
                 )
             }
             is SyncOutcome.Pending -> {
-                markFailure(book.id)
-                publish(
-                    book.id,
-                    RecordSyncUi(
-                        BookSyncState.PENDING,
-                        reason = "未能写入服务器，记录已暂存在本机：${outcome.reason}",
-                    ),
-                )
+                if (outcome.suppressed && outcome.reason == TOMBSTONE_SUPPRESSED_REASON) {
+                    // 墓碑抑制：服务器上这份记录已被删除，本机内容保留但不会再推送。
+                    // 这不是网络失败——不打失败标记（否则阅读器会提示「同步失败/稍后重试」），
+                    // 只如实显示「本机有内容未同步」，且后续每轮后台同步仍是 0 次远端写。
+                    publish(
+                        book.id,
+                        RecordSyncUi(BookSyncState.NOT_SYNCED, reason = outcome.reason),
+                    )
+                } else {
+                    markFailure(book.id)
+                    publish(
+                        book.id,
+                        RecordSyncUi(
+                            BookSyncState.PENDING,
+                            reason = "未能写入服务器，记录已暂存在本机：${outcome.reason}",
+                        ),
+                    )
+                }
             }
             is SyncOutcome.Stale -> publish(
                 book.id,

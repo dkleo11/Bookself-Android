@@ -764,7 +764,15 @@ sealed interface SyncOutcome {
         override val state: BookSyncState get() = BookSyncState.CONFLICT
     }
 
-    data class Pending(val record: BookRecord, val reason: String) : SyncOutcome {
+    /**
+     * @param suppressed true = 本机内容保留但**不推送**（当前唯一来源是远端墓碑）。
+     * 这类结果不该当成「网络失败待重试」，协调器据此避免打失败标记、不弹重试提示。
+     */
+    data class Pending(
+        val record: BookRecord,
+        val reason: String,
+        val suppressed: Boolean = false,
+    ) : SyncOutcome {
         override val state: BookSyncState get() = BookSyncState.PENDING
     }
 
@@ -888,6 +896,10 @@ object BookRecordSyncPlanner {
         isRecordNewer(candidate.updatedAt, reference.updatedAt)
 }
 
+/** P2-5 残遗：墓碑抑制的固定原因（UI 据此把它与普通网络失败区分开）。 */
+const val TOMBSTONE_SUPPRESSED_REASON: String =
+    "服务器上这本书的记录已删除（墓碑），本机内容保留但不再推送"
+
 /**
  * 可接线的同步执行器。典型接线（阅读器 / 书库）：
  * ```
@@ -977,7 +989,52 @@ class BookRecordSyncer(
             BookRecordSyncPlanner.plan(local, remoteNow, meta.readBaseline(bookKey), localTrusted)
         }
 
+        // P2-5（残遗）：远端记录文件存在但内容为空 = deleteRecord 写下的墓碑。planner 对
+        // `remote == null` 一律 Push，guardedSave 的 compare-before-write 也因为读不到记录
+        // 而放行 → 后台补推（pushAllPending / retryPending）、开书后保存都会把已删除的记录
+        // 复活。所有推送路径都汇到 runSync，这里在唯一的 Push 决策点统一拦：
+        //  - 只认「墓碑空文件」；缺失文件 isTombstone=false，新书仍按首推（不能一律当墓碑）。
+        //  - 墓碑时本机内容保留（镜像 + pending），但不写远端、不推进 baseline、不复活。
+        //  - 开书路径 prepareOnOpen 已有自己的拦截，这里不重复那段逻辑，只兜住其余路径。
+        if (plan is SyncPlan.Push && remoteNow == null && isRemoteTombstone(bookKey)) {
+            return suppressTombstoned(bookKey, local)
+        }
+
         return execute(bookKey, plan, remoteNow)
+    }
+
+    /**
+     * 远端记录是否是墓碑（空文件）。判不了（网络异常 / 服务器已切换）按「不是墓碑」处理：
+     * 随后 guardedSave 的 loadRecord 会同样失败并走暂存本机，不会写远端。缺失文件不是
+     * 墓碑（[SidecarRemote.isTombstone] 的 not-found 返回 false），新书仍按首推。
+     */
+    private suspend fun isRemoteTombstone(bookKey: String): Boolean = try {
+        remote.isTombstone(bookKey)
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        false
+    }
+
+    /**
+     * 墓碑抑制：远端记录已被删除，本机这一份**保留**但不再推送。
+     *
+     * 不推进 baseline、不清 pending：pending 让进程被杀后本机内容仍在；返回
+     * `Pending(suppressed = true)` 而不是 `Synchronized`，否则 commitSynced 会清掉
+     * pending、把这次「没写」记成已同步。每一轮后台同步会再次命中同一闸门，saves 始终
+     * 为 0，墓碑保持删除状态（删除即删除，不因本机还留着旧进度而复活）。
+     */
+    private fun suppressTombstoned(bookKey: String, record: BookRecord): SyncOutcome {
+        val kept = cleanRecordForWrite(record).copy(
+            deviceName = record.deviceName.ifBlank { deviceName() },
+        )
+        val existing = meta.readPending(bookKey)
+        // 已有 pending 且内容没变就不重写：墓碑是永久抑制，避免每轮同步都写一次盘。
+        if (existing == null || BookRecordSyncPlanner.bodyDiffers(existing.record, kept)) {
+            meta.writePending(bookKey, PendingEdit(kept, TOMBSTONE_SUPPRESSED_REASON, now()))
+        }
+        remember(bookKey, BookSyncState.PENDING)
+        return SyncOutcome.Pending(kept, TOMBSTONE_SUPPRESSED_REASON, suppressed = true)
     }
 
     private suspend fun execute(

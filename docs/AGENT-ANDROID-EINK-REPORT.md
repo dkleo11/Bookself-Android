@@ -42,11 +42,13 @@
 `paginateFresh` 是单线程 `for (chapter) …`，637 页的书全部串行测量。AVD 4 核、设备 4 核，
 分页期间有 3 个核闲置（分页本身跑在 `Dispatchers.Default` 的单个协程里）。
 
-### 2.3 每章多排一次行高探针
+### 2.3 行高探针：正常路径原本就只量一次（收益≈0）
 
-`paginateFresh` 先算 `lineHeight = style.lineHeightPx(width)`（一次 StaticLayout），随后每章
-`estimateFallbackRanges` / `pageRanges` 又各自调 `lineHeightPx(width)` 重排同样两行探针——
-正常路径上每章白排一次（637 页的书 19 章 = 19 次，量级不大但没必要）。
+`paginateFresh` 先算 `lineHeight = style.lineHeightPx(width)`（一次 StaticLayout）。旧实现的
+`pageRanges` **没有** `lineHeightPx` 参数、正常路径从不重排行高探针；只有降级路径
+`estimateFallbackRanges` 会为了估算再量一次。本次把已算好的行高沿
+`layoutChapterWork → layoutChapterText → measureChapterRanges → pageRanges` 透传，作用是
+「避免未来新调用方重复量 / 口径统一」，**不是**可测的提速项——正常路径本来就没有重复探针。
 
 ### 2.4 不是问题的部分（已确认）
 
@@ -70,9 +72,12 @@
 
 `pageRanges` 里第一页用这个窗口，之后每页按 `max(初始窗口, 上一页字数 × 1.5)` 自适应。
 
-**为什么不会改变页划分**：窗口只决定「一次 StaticLayout 排多少字」，切页仍然取
+**是否改变页划分**：窗口只决定「一次 StaticLayout 排多少字」，切页仍然取
 `lastFittingLine` 的**真实行底**。窗口小于一页时沿用原来的「装得下就翻倍」逻辑（只是起点从
-1200 变成一页容量），所以任何页的 `end` 与改造前逐字符一致（§4 的页数/样页一致性是实测证据）。
+1200 变成一页容量）——在「断行不受 chunk 边界影响」的理想模型里，任何页的 `end` 与改造前
+逐字符一致。但 `breakStrategy` 默认 `HIGH_QUALITY`（段级断行优化），chunk 边界会改变被截断
+段落的断行输入：**西文/参考文献密集的章可能出现页边界漂移**（页数不变、无丢字）。三本书的
+设备实测见《审查后修复》§R3；纯中文书逐页一致。
 
 实测：同一本书单线程 883 ms → 392–450 ms（窗口从 3600 字/页降到 ~450 字/页）。
 
@@ -103,10 +108,11 @@
 - **异常兜底**：`safeLayoutChapterWork` 把任何未预料的测量异常退化成该章的「保守估算切页」
   并标记 `degraded`（整份结果不落盘），与串行路径原来的降级口径一致。
 
-### 3.3 去掉重复的行高探针
+### 3.3 行高只量一次并显式透传
 
 `lineHeightPx` 从 `paginateFresh` 一算到底，沿 `layoutChapterWork → layoutChapterText →
-measureChapterRanges → pageRanges` 传递；每章不再重复 `buildLayout("国\n国")`。
+measureChapterRanges → pageRanges` 传递。旧实现正常路径原本也只在 `paginateFresh` 里量一次
+（`pageRanges` 不接收行高、不会重排探针），所以这不是提速项，只是让「行高口径」有单一来源；
 降级路径 `estimateFallbackRanges` 仍按老口径自己量（它本来就只为估算服务）。
 
 ### 3.4 可复测的耗时常量（debug 日志）
@@ -125,7 +131,9 @@ measureChapterRanges → pageRanges` 传递；每章不再重复 `buildLayout("�
 
 - 不改 E-Ink 观感：行距 `EINK_LINE_SPACING_MULTIPLIER=1.8`、字距 0、禁 justify/hyphenation 原样。
 - 不改插图排页：行内图「与正文同页 ≤ 58%」、整页图 85%、复核只收不放、图注合进同一 attachment。
-- 不改缓存键：`algorithmVersion` 保持 3（页划分逐项一致，旧缓存继续有效，升级后不会白丢缓存）。
+- 不改缓存键：`algorithmVersion` 保持 3（页数一致、无丢字；部分西文/参考文献章的页边界可能
+  因 chunk 边界漂移几个到几十个字符，属可接受的视觉页边界漂移，详见《审查后修复》§R3）。
+  旧缓存继续有效，升级后不会白丢缓存。
 - 不改 `EInkMode` / `EinkMotion` / 任何 UI 视觉参数。
 
 ## 4. 正确性验证
@@ -134,8 +142,8 @@ measureChapterRanges → pageRanges` 传递；每章不再重复 `buildLayout("�
 
 `./gradlew :app:testDebugUnitTest :app:assembleDebug` → **BUILD SUCCESSFUL**。
 
-- 全量：**689 个测试，0 失败，1 跳过**（跳过项为仓库原有）。
-- 新增 `ChapterParallelPaginationTest`（8 个）覆盖：
+- 全量：**689 个测试，0 失败，1 跳过**（跳过项为仓库原有；审查后修复后为 692 个，见 §7.4）。
+- 新增 `ChapterParallelPaginationTest`（本提交 8 个；审查后修复新增 3 个终止性/新旧窗口用例，见 §7.1，共 11 个）覆盖：
   - 并行结果与串行**顺序逐项一致**（任务按不同时长返回，防「谁先完成谁先返回」）；
   - 单线程路径与并行路径结果相同；空章节列表；
   - 取消以 `CancellationException` 传出且不会把整本书排完；
@@ -161,7 +169,8 @@ page=241 … paginatedLines=7 renderedLines=7 … fits=true sameTypeface=true
 ```
 
 即：分页与 TextView 仍是同一份 `PageTextStyle`/Typeface，页底 `fits=true`（没有裁字），
-页数、纯图页数、超短页清单与改造前完全一致。
+页数、纯图页数、超短页清单与改造前完全一致。**注意这只是单本书的证据**；三本不同排版书的
+新旧逐页对比见《审查后修复》§R3（纯中文书逐页一致；西文/参考文献章有页边界漂移，页数不变）。
 
 ## 5. 遗留风险
 
@@ -176,7 +185,10 @@ page=241 … paginatedLines=7 renderedLines=7 … fits=true sameTypeface=true
    §6 复测一遍再对外报数字。
 5. **线程池每次分页新建**（2 线程，~1 ms），未做复用：分页是低频操作（开书/改字号），
    复用池在进程里长期占 2 个空闲线程不值得；若以后分页变成高频再考虑。
-6. **窗口上限 4096 字**：极端小字号 + 大版心（一页超过 4096 字）时会走一次翻倍，仍正确。
+6. **窗口上限 4096 字**（e5a814d 原文；已在审查修复中改正）：4096 只能是每页**初始窗口**
+   的上限，翻倍路径必须无上限。e5a814d 把翻倍也封在 4096，导致「一页容量 ≥4096 字符」时
+   `window` 不再变化、`fitsWholeWindow` 永为真 → 内层 `while(true)` 原地死循环。修复后
+   翻倍恢复旧实现的无上限语义，终止性单测见《审查后修复》。
 
 ## 6. 复现 / 复测
 
@@ -202,3 +214,110 @@ adb shell logcat -d -s BookselfPager:D | grep -E 'paginate|cache-hit|paginate-ph
 > 本机环境备注：这台 Mac 上所有 arm64 JDK 在启动 JIT 时 SIGBUS（`CodeHeap::allocate`，与本仓库无关），
 > 本次验证用 x86_64 Temurin 17（Rosetta）跑 Gradle：
 > `JAVA_HOME=<jdk17-x64>/Contents/Home ./gradlew …`。仓库配置未做任何改动。
+
+## 7. 审查后修复
+
+> 对应 `docs/REVIEW-ANDROID-EINK.md` 的 P0/P1/P2。提交信息：`fix(pagination): 修复窗口 4096 上限死循环`。
+> 源码只改 `services/BookPaginator.kt` 与 `ChapterParallelPaginationTest.kt`，另修正本报告。
+
+### 7.1 P0：窗口 4096 上限死循环
+
+**根因**（e5a814d）：`pageRanges` 内层 `while (true)` 用 `fitsWholeWindow` 判断窗口是否够一页，
+翻倍写成了 `minOf(text.length - consumed, window * 2, MAX_PAGE_WINDOW)`。当一页容量 ≥4096 字符时：
+4096 的窗口整窗装得下 → `fitsWholeWindow` 恒真 → `window` 被 4096 钉死不变 → 同一窗口重排 →
+`continue` 原地死循环。旧实现 `window * 2` 无上限，必然增长到剩余文本，所以这是本次回归。
+
+**修法（选 a）**：翻倍路径恢复旧实现的无上限语义，4096 只保留为每页**初始窗口**的上限。
+
+- 新增 `nextPageWindow(current, remaining) = min(remaining, current * 2)`，对 `current` 做
+  `1..remaining` 兜底，保证每次严格增长；新增纯逻辑 `paginateRanges` 承载完整的
+  窗口/翻倍/切页循环（`legacyFixedWindow=true` 可复刻旧固定 1200 窗口），`pageRanges` 只负责
+  注入真实 `StaticLayout` 测量。
+- 不选 b（到上限 `break`）：那会把一页硬切成 4096 字，页数/每页文本必然与旧实现不同，
+  必须 bump `PAGINATION_ALGORITHM_VERSION`，还会出现「一页只装 4096 字、下一页从半句开始」
+  的视觉断页。方案 a 与旧实现的终止行为完全一致，`algorithmVersion` 保持 3，旧缓存继续有效。
+- 页间窗口 `pageWindow` 仍封顶 4096 只是性能取舍：即使封顶，内层翻倍无上限，最多多排 1–2 次，
+  不参与终止性。
+
+**终止性单测**（`ChapterParallelPaginationTest`，新增 3 条，共 11 条）：
+
+- `paginationTerminatesWhenPageCapacityReachesOrExceedsMaxWindow`：假 layout 1 字符 = 1 行，
+  容量 4096 / 4097 / 5000 / 12000 行、正文 6 万字；断言有限时间返回、页数 = ceil、
+  范围首尾相接、逐页拼接 == 原文、测量次数 ≤ 4×页数。旧代码在这里会死循环
+  （`@Test(timeout=10s)` 兜底，失败而不是把 CI 挂死）。
+- `newAdaptiveWindowMatchesLegacyWindowOnIdealizedLayout`：同一理想 layout 下，新自适应窗口与
+  旧固定 1200 窗口切出的页范围逐项相同。
+- `windowDoublingMakesStrictProgressBeyondMaxWindow`：4096 → 8192（不被上限钉死），从 MIN 增长到
+  10 万字只需对数级步数。
+
+### 7.2 P1：页划分一致性（纯逻辑 + 设备实测）
+
+**纯逻辑能做到什么**：窗口循环已抽成 `paginateRanges`，可用假 layout 对比
+`legacyFixedWindow=true` 与自适应窗口的页范围；只要「断行不受 chunk 边界影响」，两者逐项相同
+（`newAdaptiveWindowMatchesLegacyWindowOnIdealizedLayout`）。但真实 `StaticLayout` 的
+`breakStrategy=HIGH_QUALITY` 是段级断行优化，JVM 单测（仓库无 Robolectric）无法建模，
+所以在真实设备上新增独立调试开关 `BookselfPagerDiff`：同一进程、同一 `PageTextStyle`/Typeface/
+版心下，把每章分别按新窗口与旧固定 1200 窗口各排一遍，逐章比较页数与每页范围。
+
+开关：`adb shell setprop log.tag.BookselfPagerDiff DEBUG`（与耗时日志 `BookselfPager` 分开，
+避免为了拿耗时被迫多排一遍）。日志
+`pagination-diff ... samePages=... diffPages=... lossless=...`；`lossless` 检查页范围首尾相接、
+覆盖整章（无丢字）。
+
+**设备**：AVD `bookself35`（Android 15，1080×2400，density 2.625），E-Ink 开、22sp、行距 1.8、
+版心 784×1876、2 测量线程；每本书前清 `files/pagination` 冷分页。采集时 `pgrep -fl qemu-system`
+只有 `bookself35`，无其它任务共用。
+
+| 书 | 排版特征 | 章数 | 新页数 | 旧页数 | 逐页一致章 | 有差异章 | 有差异页数 | 丢字 |
+|---|---|---|---:|---:|---:|---:|---:|---|
+| 你一生的故事 | 纯中文文字（少量内嵌图） | 12 | 947 | 947 | 12 | 0 | 0 | 无 |
+| 猫的多元宇宙 | 75 张插图 + 中英混排（拉丁字符约 25%） | 24 | 1294 | 1294 | 22 | 2（致谢 5 页、来源注释 140 页） | 145 | 无 |
+| K-Pop | 纯西文（0 汉字，英文专著） | 13 | 1898 | 1898 | 5 | 8（Prelude/Interlude/正文两章/Postlude/Coda/Index/Notes） | 447 | 无 |
+
+结果：
+
+- **页数完全不变**：三本书总页数、每一章的页数都相同（947/1294/1898 与旧窗口逐章相等）；
+- **纯中文书逐页文本一致**：`你一生的故事` 12/12 章 `samePages=true`；
+- **西文 / 参考文献章页边界漂移**：`猫` 的致谢/来源注释、`K-Pop` 的 8 章出现页边界差，
+  首个差异页多在章内第 2 页，单页边界差 3–几十字符（例：`Prelude` 新 [347,722) vs 旧 [347,718)，
+  新页多 4 字符）；页尾在章末重新收敛，所以页数不受影响；
+- **无字符丢失**：所有章 `lossless=true`，页范围首尾相接覆盖整章。
+
+**原因与结论**：`HIGH_QUALITY` 对整个段落做断行优化，chunk 在段落中间截断时，被截断段落
+最后几行的断行输入不同 → 该页 `end` 差几个字符；字宽 / 行高相同，所以「少装/多装几个字符」
+不会改变整章页数。旧实现同样只喂 1200/2400 字窗口，也有同样的 chunk 依赖，只是窗口更大时
+被截断的段落更少。**判断：可接受，不回退窗口策略。** 页数稳定 ⇒ 章起始页、页码、按页进度
+不变；字符范围连续 ⇒ 标注 / 跨端 locator 仍按字符偏移精确还原；漂移只表现为个别页最后一行
+多/少几个词，属视觉页边界漂移。回退到固定窗口会丢掉本次 ~2× 的主收益，且并不能消除
+（只是降低概率）这一既有风险。`PAGINATION_ALGORITHM_VERSION` 保持 3：旧缓存仍可用，
+不因页边界微移而让全量用户白丢缓存。
+
+### 7.3 P2 修复
+
+| 项 | 修复 |
+|---|---|
+| 非取消异常静默降级（`BookPaginator.kt:735-741`、`869-871`） | 两处 `catch (Exception)` 都调用 `logPaginationDegraded`：`Log.w` + 章标题 + 异常类型/消息；整条日志 `runCatching` 包住（JVM 单测安全），`BookselfPager` DEBUG 打开时附堆栈。 |
+| 降级分支丢插图（`BookPaginator.kt:740`） | 降级时重新计算 `inlinePlaceholderImages(...)` 并保留在 `ChapterWork.inline`；`buildPageSpecs` 与正常路径一样排除行内图偏移，该章的 U+FFFC 插图不再消失。 |
+| 报告 §5.6「走一次翻倍，仍正确」 | 已改正：4096 只是初始窗口上限，翻倍封顶就是本死循环。 |
+| 测试注释「线程数 ≤4」 | 已改为 ≤3，与 `PAGINATION_MAX_THREADS=3` 一致。 |
+| 报告 §2.3 / §3.3「每章重排行高探针」 | 已纠正：旧实现正常路径只在 `paginateFresh` 量一次，`pageRanges` 不接收行高；透传是口径统一，不是提速项。 |
+| 报告 §3.1 / §3.5 / §4.2「页划分逐项一致」 | 已补上多书实测口径：页数一致、无丢字；西文/参考文献章可能有页边界漂移。 |
+
+### 7.4 验证
+
+- `./gradlew :app:testDebugUnitTest :app:assembleDebug --console=plain --rerun-tasks` →
+  **BUILD SUCCESSFUL**；90 个测试套件 / **692 个用例** / 0 failures / 0 errors / 1 skipped
+  （`NasInteropTest.readIosRecordAndWriteBackOverSmb`，仓库原有环境依赖）。
+  `ChapterParallelPaginationTest` **11/11**。
+- APK：`app/build/outputs/apk/debug/app-debug.apk`（约 36.0 MB）。
+- 独占冷缓存分页复测（同一 AVD，清 `files/pagination`，只开 `BookselfPager` 耗时日志、
+  `BookselfPagerDiff` 关闭）：`伦敦蒙难记` 637 页 / 19 章，`paginate elapsedMs=352`
+  （layout 330 ms + assemble 21 ms，2 线程）。这是**单次样本**，与改造前在共享 AVD 上采集的
+  371 ms 中位不构成严格对比；修复未改变该书的窗口序列（一页 ~325 字 < 4096），耗时预期与
+  e5a814d 相同。
+
+### 7.5 仍未覆盖
+
+- 「并行 vs 串行逐页 diff」没有自动化用例（仓库无 Robolectric / androidTest）；本次的设备
+  `pagination-diff` 锁的是「新旧窗口」，并行正确性仍靠按章独立测量 + 下标回填的代码审读。
+- 真机（4 核墨水屏 / 2GB）未复测；本轮数据仍来自 AVD。

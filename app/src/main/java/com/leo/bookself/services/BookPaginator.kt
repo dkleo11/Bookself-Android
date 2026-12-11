@@ -702,14 +702,121 @@ object BookPaginator {
         pages: Int,
         threads: Int,
     ) {
-        val enabled = runCatching {
-            android.util.Log.isLoggable("BookselfPager", android.util.Log.DEBUG)
-        }.getOrDefault(false)
-        if (!enabled) return
+        if (!pagerDebugEnabled()) return
         android.util.Log.d(
             "BookselfPager",
             "paginate-phases layoutMs=$layoutElapsedMs assembleMs=$assembleElapsedMs " +
                 "chapters=$chapters pages=$pages threads=$threads",
+        )
+    }
+
+    /** `adb shell setprop log.tag.BookselfPager DEBUG` 打开的分页调试开关（JVM 单测安全）。 */
+    private fun pagerDebugEnabled(): Boolean = runCatching {
+        android.util.Log.isLoggable("BookselfPager", android.util.Log.DEBUG)
+    }.getOrDefault(false)
+
+    /**
+     * 新旧页划分对比开关（独立 tag）：对比要把每章多排一遍，不能和耗时常开日志绑在一起。
+     * `adb shell setprop log.tag.BookselfPagerDiff DEBUG` 才执行。
+     */
+    private fun pagerDiffDebugEnabled(): Boolean = runCatching {
+        android.util.Log.isLoggable("BookselfPagerDiff", android.util.Log.DEBUG)
+    }.getOrDefault(false)
+
+    /**
+     * 分页降级警告：非取消异常被降级为「保守估算切页」时必须留痕（否则线上只看到
+     * 页数异常 + 永不落盘，却查不到原因）。`Log.w` 常开；DEBUG 开关打开时带堆栈，
+     * 正式包只留一行摘要。`android.util.Log` 在 JVM 单测不可用，整条日志包在
+     * runCatching 里——日志不能把分页打挂。
+     */
+    private fun logPaginationDegraded(stage: String, chapterTitle: String, error: Exception) {
+        runCatching {
+            val title = chapterTitle.take(16)
+            if (android.util.Log.isLoggable("BookselfPager", android.util.Log.DEBUG)) {
+                android.util.Log.w("BookselfPager", "paginate-degraded stage=$stage ch=$title", error)
+            } else {
+                android.util.Log.w(
+                    "BookselfPager",
+                    "paginate-degraded stage=$stage ch=$title " +
+                        "error=${error.javaClass.simpleName}: ${error.message}",
+                )
+            }
+        }
+    }
+
+    /**
+     * 调试用：同一章文本分别按「新自适应窗口」与「旧固定 1200 窗口（无上限翻倍）」
+     * 排一遍，对比页数与每页范围，写一条 `pagination-diff` 日志。
+     *
+     * 仅在 `BookselfPagerDiff` DEBUG 开关打开时执行（分页会多排一遍，只在设备对比时用）。
+     * 纯 JVM 单测跑不了真实 StaticLayout，所以「新旧页划分是否逐字符一致」只能靠
+     * 设备日志回答；窗口循环本身的页划分一致性由 `paginateRanges(legacyFixedWindow=true)`
+     * 的纯逻辑用例覆盖。
+     */
+    private fun logPageRangeDiff(
+        chapter: ParsedChapter,
+        inline: Map<Int, InlineImage>,
+        current: List<Pair<Int, Int>>,
+        width: Int,
+        height: Int,
+        style: PageTextStyle,
+        lineHeightPx: Float,
+        isCancelled: () -> Boolean,
+    ) {
+        val legacy = try {
+            pageRanges(
+                text = chapter.text,
+                style = style,
+                width = width,
+                height = height,
+                imageBoxes = inlineImageBoxes(inline),
+                lineHeightPx = lineHeightPx,
+                isCancelled = isCancelled,
+                legacyFixedWindow = true,
+            )
+        } catch (e: PaginationCancelled) {
+            throw e
+        } catch (e: Exception) {
+            // 对比只是调试读数：旧窗口排失败不影响本次真实结果。
+            return
+        }
+        var diffPages = 0
+        var firstDiff = -1
+        val shared = minOf(current.size, legacy.size)
+        for (index in 0 until shared) {
+            if (current[index] != legacy[index]) {
+                diffPages += 1
+                if (firstDiff < 0) firstDiff = index
+            }
+        }
+        diffPages += abs(current.size - legacy.size)
+        // 无损检查：页范围必须首尾相接、覆盖整章。任何一步丢字都会在这里暴露。
+        var lossless = true
+        var cursor = 0
+        for ((start, end) in current) {
+            if (start != cursor || end <= start || end > chapter.text.length) {
+                lossless = false
+                break
+            }
+            cursor = end
+        }
+        if (cursor != chapter.text.length) lossless = false
+        val detail = if (firstDiff >= 0) {
+            val newRange = current[firstDiff]
+            val oldRange = legacy[firstDiff]
+            val newText = chapter.text.substring(newRange.first, newRange.second)
+                .replace('\n', '⏎')
+                .take(20)
+            " firstDiffPage=${firstDiff + 1} new=[${newRange.first},${newRange.second}) " +
+                "old=[${oldRange.first},${oldRange.second}) newText=$newText"
+        } else {
+            ""
+        }
+        android.util.Log.d(
+            "BookselfPagerDiff",
+            "pagination-diff ch=${chapter.title.take(16)} chars=${chapter.text.length} " +
+                "newPages=${current.size} oldPages=${legacy.size} " +
+                "samePages=${current == legacy} diffPages=$diffPages lossless=$lossless$detail",
         )
     }
 
@@ -733,11 +840,26 @@ object BookPaginator {
     } catch (e: PaginationCancelled) {
         throw e
     } catch (e: Exception) {
+        // 不能静默降级：非取消异常会让这一章退回估算切页（页数与正常路径不同，
+        // 且 degraded 结果永不落盘）——线上必须能查到是哪一章、什么异常。
+        logPaginationDegraded("layout-chapter", chapter.title, e)
         val ranges = estimateFallbackRanges(chapter, width, height, style)
+        // 降级也要保留占位符插图尺寸：否则正文里的 U+FFFC 不再挂 ImageSpan，
+        // 这一章的插图会整章消失（正常路径不会）。尺寸探不出来时才退回空表。
+        val inline = runCatching {
+            inlinePlaceholderImages(chapter, imageSource, width, height, style, emptySet())
+        }.getOrDefault(emptyMap())
         val specs = runCatching {
-            buildPageSpecs(ranges, chapter.images, imageSource, width, maxImageHeight, style)
+            buildPageSpecs(
+                ranges,
+                chapter.images.filterNot { image -> inline.containsKey(image.offset) },
+                imageSource,
+                width,
+                maxImageHeight,
+                style,
+            )
         }.getOrNull().orEmpty().ifEmpty { listOf(PageSpec(0 to 0)) }
-        ChapterWork(ranges, emptyMap(), specs, degraded = true)
+        ChapterWork(ranges, inline, specs, degraded = true)
     }
 
     /** 一章的测量产物：正文页范围、行内图尺寸、页规格（插图页已插好）。 */
@@ -839,6 +961,10 @@ object BookPaginator {
                     )
             }
         }
+        // debug：同一章按旧固定窗口再排一遍，对比页划分（只有开 BookselfPagerDiff DEBUG 才跑）。
+        if (pagerDiffDebugEnabled()) {
+            logPageRangeDiff(chapter, inline, ranges, width, height, style, lineHeightPx, isCancelled)
+        }
         return ChapterTextLayout(ranges, inline, degraded = false)
     }
 
@@ -859,14 +985,16 @@ object BookPaginator {
                 style,
                 width,
                 height,
-                inline.mapValues { it.value.widthPx to it.value.attachmentHeightPx }
-                    .filterValues { it.first > 0 && it.second > 0 },
+                inlineImageBoxes(inline),
                 lineHeightPx = lineHeightPx,
                 isCancelled = isCancelled,
             ).takeIf { it.isNotEmpty() }
         } catch (e: PaginationCancelled) {
             throw e
         } catch (e: Exception) {
+            // 不能静默降级：真实测量失败会让这一章退回「保守估算切页」，页数与正常路径
+            // 不同且 degraded 永不落盘。留一条 warning（runCatching 保证 JVM 单测安全）。
+            logPaginationDegraded("measure-chapter", chapter.title, e)
             null
         }
     }
@@ -1200,10 +1328,7 @@ object BookPaginator {
     ) {
         // 日志只用于调试读数：`android.util.Log` 在 JVM 单测里不可用，
         // 日志开关本身不能把分页打挂（分页结果与它无关）。
-        val enabled = runCatching {
-            android.util.Log.isLoggable("BookselfPager", android.util.Log.DEBUG)
-        }.getOrDefault(false)
-        if (!enabled) return
+        if (!pagerDebugEnabled()) return
         val pages = result?.pages.orEmpty()
         android.util.Log.d(
             "BookselfPager",
@@ -1409,59 +1534,46 @@ object BookPaginator {
         imageBoxes: Map<Int, Pair<Int, Int>> = emptyMap(),
         lineHeightPx: Float = 0f,
         isCancelled: () -> Boolean = { false },
+        legacyFixedWindow: Boolean = false,
     ): List<Pair<Int, Int>> {
         if (text.isEmpty()) return emptyList()
-        val ranges = ArrayList<Pair<Int, Int>>()
-        var consumed = 0
         // 测量窗口按这一页大致能装下的字数自适应（旧实现固定 1200 字符，一页只有两三百字
         // 时每页要白排 3~5 倍的行）。窗口只影响「一次 layout 排多少字」，切页仍由
-        // lastFittingLine 的**真实行底**决定，页划分结果与窗口大小无关。
+        // lastFittingLine 的**真实行底**决定；窗口/翻倍/切页的全部循环在 [paginateRanges]。
         val baseWindow = initialPaginationWindow(width, height, style.textSizePx, lineHeightPx)
-        var pageWindow = baseWindow
-        while (consumed < text.length) {
-            // 每切一页检查一次取消：一页一次 StaticLayout，600 页的书最多再排一页就退出。
-            if (isCancelled()) throw PaginationCancelled()
-            var window = minOf(text.length - consumed, pageWindow)
-            var lastLine: Int
-            var layout: StaticLayout
-            while (true) {
-                if (isCancelled()) throw PaginationCancelled()
-                val chunk = text.substring(consumed, consumed + window)
-                // 本窗口里真正挂了图片 span 的局部下标：算余量时必须跳过这些行，
-                // 否则「本页最高行」= 图片高度，余量 2 行就把页高吃穿，整页只剩一行。
-                val spanLocals = imageBoxes.keys.mapNotNull { offset ->
-                    val local = offset - consumed
-                    if (local in chunk.indices && chunk[local] == '\uFFFC') local else null
-                }
-                layout = style.buildLayout(
-                    spannedChunk(chunk, consumed, imageBoxes, style.effectiveLineSpacingMultiplier),
-                    width,
-                )
-                lastLine = lastFittingLine(layout, height, spanLocals)
-                val fitsWholeWindow = lastLine == layout.lineCount - 1
-                if (fitsWholeWindow && consumed + window < text.length) {
-                    // 窗口不够一页（或比预估值小）：翻倍重排。上限见 MAX_PAGE_WINDOW。
-                    window = minOf(text.length - consumed, window * 2, MAX_PAGE_WINDOW)
-                    continue
-                }
-                break
+        fun measureWindow(start: Int, end: Int): MeasuredPageWindow {
+            val chunk = text.substring(start, end)
+            // 本窗口里真正挂了图片 span 的局部下标：算余量时必须跳过这些行，
+            // 否则「本页最高行」= 图片高度，余量 2 行就把页高吃穿，整页只剩一行。
+            val spanLocals = imageBoxes.keys.mapNotNull { offset ->
+                val local = offset - start
+                if (local in chunk.indices && chunk[local] == '\uFFFC') local else null
             }
-            var end = layout.getLineEnd(lastLine)
-            // 版心高度连一行都放不下（窗口过渡/键盘弹出的中间帧）时，绝不能退化成
-            // 「一字符一页」：那会排出与字数同量级的页，既卡死又吃内存。至少吃掉第一行。
-            if (end <= 0) end = layout.getLineEnd(0)
-            if (end <= 0) end = 1
-            end = end.coerceAtMost(text.length - consumed)
-            ranges.add(consumed to consumed + end)
-            consumed += end
-            // 下一页的窗口：至少 baseWindow，且不小于「这一页字数的 1.5 倍」（下一页通常
-            // 比这一页长一点，1.5 倍留够余量；再长的页偶发一次翻倍重排也比每页多排一倍便宜）。
-            if (consumed < text.length) {
-                pageWindow = minOf(MAX_PAGE_WINDOW, maxOf(MIN_PAGE_WINDOW, maxOf(baseWindow, end * 3 / 2)))
-            }
+            val layout = style.buildLayout(
+                spannedChunk(chunk, start, imageBoxes, style.effectiveLineSpacingMultiplier),
+                width,
+            )
+            val lastLine = lastFittingLine(layout, height, spanLocals)
+            return MeasuredPageWindow(
+                lastFittingLine = lastLine,
+                lineCount = layout.lineCount,
+                fittingLineEnd = layout.getLineEnd(lastLine),
+                firstLineEnd = layout.getLineEnd(0),
+            )
         }
-        return ranges
+        return paginateRanges(
+            textLength = text.length,
+            initialWindow = baseWindow,
+            legacyFixedWindow = legacyFixedWindow,
+            isCancelled = isCancelled,
+            measure = ::measureWindow,
+        )
     }
+
+    /** 章内插图 → 测量用的占位符尺寸（无效尺寸不挂 span）。 */
+    private fun inlineImageBoxes(inline: Map<Int, InlineImage>): Map<Int, Pair<Int, Int>> =
+        inline.mapValues { it.value.widthPx to it.value.attachmentHeightPx }
+            .filterValues { it.first > 0 && it.second > 0 }
 
     /**
      * 给这一段文本里的图片占位符挂上同尺寸的 ImageSpan（用零成本 ColorDrawable，
@@ -2079,6 +2191,103 @@ internal fun initialPaginationWindow(
     return (pageChars * 12L / 10L)
         .coerceIn(MIN_PAGE_WINDOW.toLong(), MAX_PAGE_WINDOW.toLong())
         .toInt()
+}
+
+/** 旧实现（`c7eec5e`）每页固定的起始测量窗口；只用于 debug 对比新旧页划分。 */
+internal const val LEGACY_PAGE_WINDOW: Int = 1200
+
+/** 一次测量窗口的产物：切页只需要「装得下的最后一行」和两处行尾（相对窗口起点）。 */
+internal class MeasuredPageWindow(
+    val lastFittingLine: Int,
+    val lineCount: Int,
+    /** `layout.getLineEnd(lastFittingLine)`：这一页正文的结尾。 */
+    val fittingLineEnd: Int,
+    /** `layout.getLineEnd(0)`：版心连第一行都放不下时的兜底。 */
+    val firstLineEnd: Int,
+)
+
+/**
+ * 内层测量窗口翻倍：装得下整窗就翻倍重排，直到这一页装不下或吃掉剩余文本。
+ *
+ * **这里不封顶**：4096 只是每页**初始窗口**的上限（[initialPaginationWindow] /
+ * `pageRanges` 的页间窗口），不是翻倍路径的上限。旧实现 `window * 2` 无上限，正是
+ * 它保证「一页容量 ≥ 4096 字符」时窗口还能继续变大、`fitsWholeWindow` 最终为假。
+ * 若在这里封顶，`window` 不变 → 同一窗口重排 → [paginateRanges] 内层 `while(true)`
+ * 原地死循环（e5a814d 的 P0 回归）。终止条件：翻倍必须严格增大窗口，最大到
+ * 「本章剩余字符数」。
+ */
+internal fun nextPageWindow(currentWindow: Int, remaining: Int): Int {
+    if (remaining <= 0) return 0
+    val current = currentWindow.coerceIn(1, remaining)
+    return minOf(remaining.toLong(), current.toLong() * 2).toInt()
+}
+
+/**
+ * 一页的窗口→翻倍→切页循环（纯逻辑，布局测量通过 [measure] 注入）。
+ *
+ * 切页只由 [MeasuredPageWindow.lastFittingLine] 的真实行底决定；窗口只决定
+ * 「一次 StaticLayout 喂多少字」。窗口偏小会翻倍重排，偏大只是多排不参与切页的行。
+ *
+ * [legacyFixedWindow] = true 时复刻旧实现（`c7eec5e`）：每页从 1200 字起步、
+ * 无上限翻倍、页间不继承窗口；只用于 debug 对比「窗口改造前后页划分」。
+ *
+ * 抽成纯函数是为了能在 JVM 单测里用假 layout 跑完整个循环：终止性（窗口容量 ≥
+ * MAX_PAGE_WINDOW 时仍能退出）与「范围首尾相接、覆盖全文」都能在这里锁住，
+ * 不必构造 StaticLayout。
+ */
+internal fun paginateRanges(
+    textLength: Int,
+    initialWindow: Int,
+    legacyFixedWindow: Boolean = false,
+    isCancelled: () -> Boolean = { false },
+    measure: (start: Int, end: Int) -> MeasuredPageWindow,
+): List<Pair<Int, Int>> {
+    if (textLength <= 0) return emptyList()
+    val ranges = ArrayList<Pair<Int, Int>>()
+    var consumed = 0
+    val baseWindow = if (legacyFixedWindow) {
+        LEGACY_PAGE_WINDOW
+    } else {
+        initialWindow.coerceIn(MIN_PAGE_WINDOW, MAX_PAGE_WINDOW)
+    }
+    var pageWindow = baseWindow
+    while (consumed < textLength) {
+        // 每切一页检查一次取消：一页一次 StaticLayout，600 页的书最多再排一页就退出。
+        if (isCancelled()) throw PaginationCancelled()
+        var window = minOf(textLength - consumed, pageWindow)
+        var measured: MeasuredPageWindow
+        while (true) {
+            if (isCancelled()) throw PaginationCancelled()
+            measured = measure(consumed, consumed + window)
+            val fitsWholeWindow = measured.lastFittingLine == measured.lineCount - 1
+            if (fitsWholeWindow && consumed + window < textLength) {
+                // 窗口不够一页（或比预估值小）：翻倍重排。**不封顶**，见 [nextPageWindow]。
+                window = nextPageWindow(window, textLength - consumed)
+                continue
+            }
+            break
+        }
+        var end = measured.fittingLineEnd
+        // 版心高度连一行都放不下（窗口过渡/键盘弹出的中间帧）时，绝不能退化成
+        // 「一字符一页」：那会排出与字数同量级的页，既卡死又吃内存。至少吃掉第一行。
+        if (end <= 0) end = measured.firstLineEnd
+        if (end <= 0) end = 1
+        end = end.coerceAtMost(textLength - consumed)
+        ranges.add(consumed to consumed + end)
+        consumed += end
+        // 下一页的窗口：至少 baseWindow，且不小于「这一页字数的 1.5 倍」（下一页通常
+        // 比这一页长一点，1.5 倍留够余量；再长的页偶发一次翻倍重排也比每页多排一倍便宜）。
+        // 页间窗口仍以 MAX_PAGE_WINDOW 封顶：只是性能取舍，不参与终止性——翻倍路径无上限。
+        if (consumed < textLength) {
+            pageWindow = if (legacyFixedWindow) {
+                LEGACY_PAGE_WINDOW
+            } else {
+                val target = maxOf(baseWindow.toLong(), end.toLong() * 3 / 2)
+                target.coerceIn(MIN_PAGE_WINDOW.toLong(), MAX_PAGE_WINDOW.toLong()).toInt()
+            }
+        }
+    }
+    return ranges
 }
 
 /**

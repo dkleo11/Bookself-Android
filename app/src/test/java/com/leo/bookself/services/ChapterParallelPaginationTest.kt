@@ -15,7 +15,7 @@ import java.util.concurrent.atomic.AtomicInteger
  *  - 并行结果与串行**顺序逐项一致**（页号/链接/anchor 都按下标回填，不能错位）；
  *  - 取消信号穿透到工作线程（抛 [CancellationException]，不是「降级」）；
  *  - 任务异常原样上抛（分页失败的降级只在任务内部决定）；
- *  - 线程数受控（≤4，留一个核给 UI；单章/单核串行）。
+ *  - 线程数受控（≤3，留一半核给 UI；单章/单核串行）。
  */
 class ChapterParallelPaginationTest {
 
@@ -126,5 +126,102 @@ class ChapterParallelPaginationTest {
         )) {
             assertTrue("脏输入窗口必须落在 [MIN, MAX]（实际 $window）", window in MIN_PAGE_WINDOW..MAX_PAGE_WINDOW)
         }
+    }
+
+    /**
+     * P0 回归锁：一页容量 ≥ MAX_PAGE_WINDOW 字符时，翻倍路径必须能越过 4096。
+     *
+     * 假 layout：1 字符 = 1 行、每页最多 [capacityLines] 行。e5a814d 把翻倍封在 4096，
+     * `window` 到 4096 后原地打转 → 这里会死循环；JUnit timeout + 测量次数上限双重兜底，
+     * 回归时测试失败而不是把 CI 挂死。
+     */
+    @Test(timeout = 10_000)
+    fun paginationTerminatesWhenPageCapacityReachesOrExceedsMaxWindow() {
+        val textLength = 60_000
+        val text = buildString(textLength) { repeat(textLength) { append('字') } }
+        val capacities = listOf(MAX_PAGE_WINDOW, MAX_PAGE_WINDOW + 1, 5_000, 12_000)
+        for (capacityLines in capacities) {
+            val measureCalls = AtomicInteger(0)
+            val ranges = paginateRanges(
+                textLength = textLength,
+                initialWindow = MAX_PAGE_WINDOW,
+                measure = { start, end ->
+                    measureCalls.incrementAndGet()
+                    val lineCount = end - start
+                    val lastFitting = minOf(lineCount - 1, capacityLines - 1)
+                    MeasuredPageWindow(
+                        lastFittingLine = lastFitting,
+                        lineCount = lineCount,
+                        fittingLineEnd = lastFitting + 1,
+                        firstLineEnd = 1,
+                    )
+                },
+            )
+            val expectedPages = (textLength + capacityLines - 1) / capacityLines
+            assertEquals("容量 $capacityLines 行时页数应合理", expectedPages, ranges.size)
+            // 无字符丢失：范围首尾相接、覆盖全文，且逐页拼接 == 原文。
+            assertEquals(0, ranges.first().first)
+            assertEquals(textLength, ranges.last().second)
+            for (index in 1 until ranges.size) {
+                assertEquals(ranges[index - 1].second, ranges[index].first)
+            }
+            assertEquals(text, ranges.joinToString("") { text.substring(it.first, it.second) })
+            // 有限次测量：每页最多翻倍 3 次（4096 → 8192 → 16384）。
+            assertTrue(
+                "容量 $capacityLines 时测量次数 ${measureCalls.get()} 失控",
+                measureCalls.get() <= ranges.size * 4,
+            )
+        }
+    }
+
+    /**
+     * 纯逻辑层的「新旧窗口页划分一致」：在「行高 / 断行不受 chunk 边界影响」的理想
+     * layout 上，新自适应窗口与旧固定 1200 窗口必须切出完全相同的页范围。
+     *
+     * 真实 StaticLayout 的 HIGH_QUALITY 段级断行可能依赖 chunk 边界，JVM 测不到——
+     * 这条只锁窗口循环本身；真实排版一致性靠设备侧 `pagination-diff` 日志（见报告）。
+     */
+    @Test(timeout = 10_000)
+    fun newAdaptiveWindowMatchesLegacyWindowOnIdealizedLayout() {
+        val textLength = 40_000
+        val capacityLines = 5_000
+        val measure: (Int, Int) -> MeasuredPageWindow = { start, end ->
+            val lineCount = end - start
+            val lastFitting = minOf(lineCount - 1, capacityLines - 1)
+            MeasuredPageWindow(
+                lastFittingLine = lastFitting,
+                lineCount = lineCount,
+                fittingLineEnd = lastFitting + 1,
+                firstLineEnd = 1,
+            )
+        }
+        val current = paginateRanges(textLength, initialWindow = 390, measure = measure)
+        val legacy = paginateRanges(
+            textLength,
+            initialWindow = 390,
+            legacyFixedWindow = true,
+            measure = measure,
+        )
+        assertEquals(legacy, current)
+        assertEquals((textLength + capacityLines - 1) / capacityLines, current.size)
+    }
+
+    @Test
+    fun windowDoublingMakesStrictProgressBeyondMaxWindow() {
+        // 4096 只是初始窗口上限，不是翻倍上限：一页更大时必须继续增长。
+        assertEquals(8_192, nextPageWindow(MAX_PAGE_WINDOW, 100_000))
+        assertEquals(4_097, nextPageWindow(MAX_PAGE_WINDOW, 4_097))
+        assertEquals(0, nextPageWindow(MAX_PAGE_WINDOW, 0))
+
+        var window = MIN_PAGE_WINDOW
+        var steps = 0
+        while (window < 100_000) {
+            val next = nextPageWindow(window, 100_000)
+            assertTrue("窗口必须严格增长：$window → $next", next > window)
+            window = next
+            steps += 1
+        }
+        assertEquals(100_000, window)
+        assertTrue("从 $MIN_PAGE_WINDOW 到 10 万字应只需对数级步数（实际 $steps）", steps <= 10)
     }
 }

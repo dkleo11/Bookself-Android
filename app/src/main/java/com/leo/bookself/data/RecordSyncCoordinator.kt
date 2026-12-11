@@ -157,8 +157,8 @@ class RecordSyncCoordinator internal constructor(
      * 序号 ≤ 扫描起点的条目。
      *
      * 用 [ConcurrentHashMap] 而不是 `guard` 保护：seed 在 `_ui.update` 的 lambda 里
-     * 读序号，若这里也拿 `guard`，两把锁的顺序会与 [publish]（先 guard 再 update）
-     * 相反，存在死锁风险。
+     * 读序号，若这里也拿 `guard`，就会与 `guard → _ui.update` 的调用路径形成反向
+     * 锁序（StateFlow 内部锁 → guard），存在死锁风险。
      */
     private val stateSeq = AtomicLong(0L)
     private val stateRevs = ConcurrentHashMap<String, Long>()

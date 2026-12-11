@@ -15,3 +15,6 @@ verify/
 
 # JVM 崩溃日志（本地诊断产物，不入库）
 hs_err_pid*.log
+
+*.apk
+*.idsig

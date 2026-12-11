@@ -186,6 +186,20 @@ object ReaderFonts {
         }
     }
 
+    /**
+     * 某个字体 chip 实际该读的 plan：选中字体的**实际加载结果**优先于目录的
+     * 「文件存在」判断。内置字体文件存在但 createFromAsset 解析失败时，`plans()`
+     * 仍会说可用，必须用 `Loaded.plan.isFallback` 覆盖该字体的 chip，避免
+     * 「当前使用」与「当前：系统默认字体（已回退系统字体）」同屏矛盾。
+     */
+    internal fun fontChipPlan(
+        optionId: String,
+        plans: Map<String, ReaderFontPlan>,
+        applied: ReaderFontPlan,
+    ): ReaderFontPlan? =
+        if (applied.isFallback && normalizeId(applied.requestedId) == optionId) applied
+        else plans[optionId]
+
     fun option(id: String?): ReaderFontOption? {
         val key = id?.trim().orEmpty()
         if (key.isEmpty()) return null
@@ -279,6 +293,28 @@ internal fun readerFontLoadCacheKey(plan: ReaderFontPlan, bold: Boolean): String
     append('|').append(plan.source.name)
     append('|').append(plan.unavailableReason.orEmpty())
     append('|').append(if (bold) "bold" else "regular")
+}
+
+/** 字体 chip 的展示状态（纯逻辑，便于 JVM 单测）。 */
+internal data class FontChipState(
+    val available: Boolean,
+    /** plan 已回退系统字体：chip 必须显示「不可用」，绝不显示选中态。 */
+    val fallback: Boolean,
+    val selected: Boolean,
+)
+
+/**
+ * chip 状态：只有 plan 非回退且 effectiveId 命中的字体才算可用；回退的计划
+ * （与「当前：系统默认字体（已回退系统字体）」一致）不显示选中态。
+ */
+internal fun fontChipState(optionId: String, plan: ReaderFontPlan?, selectedId: String?): FontChipState {
+    val fallback = plan?.isFallback == true
+    val available = plan != null && !fallback && plan.effectiveId == optionId
+    return FontChipState(
+        available = available,
+        fallback = fallback,
+        selected = available && ReaderFonts.normalizeId(selectedId) == optionId,
+    )
 }
 
 /**

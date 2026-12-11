@@ -291,4 +291,104 @@ class ReaderFontCatalogTest {
             empty.deleteRecursively()
         }
     }
+
+    @Test fun importCommitCleansTempWhenValidationFails() {
+        // P2-10：旧实现 `createFromFile` 失败时直接 return，imported.ttf.tmp（最大 12MB）留在盘上。
+        val dir = Files.createTempDirectory("bookself-font-import").toFile()
+        try {
+            val file = dir.resolve("imported.ttf").apply { writeText("old-font") }
+            val bytes = "not-a-real-font".toByteArray()
+            assertFalse(ReaderTypefaces.commitImportedFont(dir, "imported.ttf", bytes) { false })
+            assertFalse("校验失败后仍残留 imported.ttf.tmp", dir.resolve("imported.ttf.tmp").exists())
+            // 失败不能覆盖用户原有的可用字体文件。
+            assertEquals("old-font", file.readText())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun importCommitCleansTempWhenValidatorThrows() {
+        // 解析抛异常（损坏 / 低内存）同样必须清掉临时文件，异常由调用方兜成 ImportResult.Failed。
+        val dir = Files.createTempDirectory("bookself-font-import").toFile()
+        try {
+            val bytes = "not-a-real-font".toByteArray()
+            val result = runCatching {
+                ReaderTypefaces.commitImportedFont(dir, "imported.ttf", bytes) {
+                    throw IllegalStateException("createFromFile failed")
+                }
+            }
+            assertTrue(result.isFailure)
+            assertFalse("解析抛异常后仍残留 imported.ttf.tmp", dir.resolve("imported.ttf.tmp").exists())
+            assertFalse("失败时不能创建目标字体文件", dir.resolve("imported.ttf").exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun importCommitReplacesTargetAndLeavesNoTemp() {
+        val dir = Files.createTempDirectory("bookself-font-import").toFile()
+        try {
+            val bytes = "new-font-bytes".toByteArray()
+            assertTrue(ReaderTypefaces.commitImportedFont(dir, "imported.ttf", bytes) { it.isFile })
+            val file = dir.resolve("imported.ttf")
+            assertTrue("导入成功后目标文件必须是新内容", file.readBytes().contentEquals(bytes))
+            assertFalse("rename 成功后不能残留 imported.ttf.tmp", dir.resolve("imported.ttf.tmp").exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun fallbackAppliedPlanMakesSelectedChipUnavailable() {
+        // 内置文件在但 createFromAsset 失败：plans() 仍报可用，chip 必须读实际回退 plan，
+        // 不能一边显示「当前使用」一边在「当前：」行显示「已回退系统字体」。
+        val plans = mapOf(
+            "kaiti" to planReaderFont("kaiti", setOf("kaiti"), emptySet()),
+            "yuanti" to planReaderFont("yuanti", setOf("yuanti"), emptySet()),
+        )
+        assertFalse(plans.getValue("yuanti").isFallback)
+        val applied = fallbackFontPlan(
+            plans.getValue("yuanti"),
+            "内置字体「圆体」加载失败：low memory，已用系统字体",
+        )
+
+        // 只有实际回退的那个字体被覆盖；其它字体继续读目录计划。
+        assertFalse(ReaderFonts.fontChipPlan("kaiti", plans, applied)!!.isFallback)
+        val yuantiPlan = ReaderFonts.fontChipPlan("yuanti", plans, applied)!!
+        assertTrue(yuantiPlan.isFallback)
+
+        val chip = fontChipState("yuanti", yuantiPlan, "yuanti")
+        assertFalse("回退时 chip 不能显示可用", chip.available)
+        assertFalse("回退时 chip 不能显示选中态", chip.selected)
+        assertTrue("回退时 chip 应显示不可用", chip.fallback)
+    }
+
+    @Test fun healthySelectedChipStaysSelected() {
+        val plan = planReaderFont("yuanti", setOf("yuanti"), emptySet())
+        val selected = fontChipState("yuanti", plan, "yuanti")
+        assertTrue(selected.available)
+        assertTrue(selected.selected)
+        assertFalse(selected.fallback)
+
+        // 可用但选中的是别的字体：chip 可用、不选中。
+        val other = fontChipState("yuanti", plan, "kaiti")
+        assertTrue(other.available)
+        assertFalse(other.selected)
+    }
+
+    @Test fun fallbackAppliedPlanForLegacyImportAliasMapsToImportedChip() {
+        // 旧偏好 cangerJinkai04 的加载回退也必须落到通用导入 chip 上（不能落到 system chip）。
+        val plans = mapOf(
+            ReaderFonts.ImportedId to planReaderFont(ReaderFonts.ImportedId, emptySet(), emptySet()),
+            ReaderFonts.SystemId to planReaderFont(ReaderFonts.SystemId, emptySet(), emptySet()),
+        )
+        val applied = fallbackFontPlan(
+            planReaderFont("cangerJinkai04", emptySet(), emptySet()),
+            "导入字体文件解析失败，已用系统字体",
+        )
+        val importedChip = ReaderFonts.fontChipPlan(ReaderFonts.ImportedId, plans, applied)!!
+        assertTrue(importedChip.isFallback)
+        assertFalse(fontChipState(ReaderFonts.ImportedId, importedChip, "cangerJinkai04").selected)
+        // 系统 chip 不应被导入项的回退计划污染。
+        assertFalse(ReaderFonts.fontChipPlan(ReaderFonts.SystemId, plans, applied)!!.isFallback)
+    }
 }

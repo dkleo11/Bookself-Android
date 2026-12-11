@@ -211,19 +211,43 @@ object ReaderTypefaces {
                 return ImportResult.WrongFont(info.familyName, option.faceName)
             }
             val dir = File(context.filesDir, FONT_DIR).apply { mkdirs() }
-            val file = File(dir, target)
-            val temp = File(dir, "$target.tmp")
-            temp.writeBytes(bytes)
-            runCatching { Typeface.createFromFile(temp) }.getOrNull()
-                ?: return ImportResult.Failed("字体无法解析（Android 只支持 TTF/OTF/TTC 字面）")
-            if (!temp.renameTo(file)) {
-                file.writeBytes(bytes)
-                temp.delete()
+            val committed = commitImportedFont(dir, target, bytes) { temp ->
+                runCatching { Typeface.createFromFile(temp) }.getOrNull() != null
+            }
+            if (!committed) {
+                return ImportResult.Failed("字体无法解析（Android 只支持 TTF/OTF/TTC 字面）")
             }
             clearCache()
             ImportResult.Success(info.familyName)
         }.getOrElse { error ->
             ImportResult.Failed(error.message ?: "导入失败")
+        }
+    }
+
+    /**
+     * 导入落盘：先写 `<target>.tmp` 并校验，通过后 rename 覆盖目标文件。
+     * 任何失败路径（校验不通过、rename 失败后回写失败、写盘异常）都在 finally 删除
+     * 临时文件，避免反复选坏字体在 filesDir 残留最大 12MB 的 imported.ttf.tmp（P2-10）。
+     * @return 校验是否通过并完成落盘。
+     */
+    internal fun commitImportedFont(
+        dir: File,
+        targetName: String,
+        bytes: ByteArray,
+        validate: (File) -> Boolean,
+    ): Boolean {
+        val file = File(dir, targetName)
+        val temp = File(dir, "$targetName.tmp")
+        return try {
+            temp.writeBytes(bytes)
+            if (!validate(temp)) return false
+            // rename 在同一目录内是原子的；极少数文件系统失败时回退为整文件覆盖写。
+            if (!temp.renameTo(file)) {
+                file.writeBytes(bytes)
+            }
+            true
+        } finally {
+            if (temp.exists()) temp.delete()
         }
     }
 

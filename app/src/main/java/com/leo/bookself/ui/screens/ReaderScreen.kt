@@ -153,6 +153,7 @@ import com.leo.bookself.services.ReaderPage
 import com.leo.bookself.services.ReaderTypefaces
 import com.leo.bookself.services.SidecarStore
 import com.leo.bookself.services.SyncOutcome
+import com.leo.bookself.services.fontChipState
 import com.leo.bookself.services.imageLineAscentPx
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -490,7 +491,6 @@ fun ReaderScreen(
     val chromeExit: ExitTransition = if (EinkMotion.enabled) ExitTransition.None else fadeOut() + shrinkOut()
     /** 导入字体后 +1，让字体解析、分页与预览一起刷新。 */
     var fontVersion by remember { mutableIntStateOf(0) }
-    var pendingImportFont by remember { mutableStateOf<ReaderFontOption?>(null) }
     var fontNotice by remember { mutableStateOf<String?>(null) }
 
     val dark = when (readerAppearance) {
@@ -1751,12 +1751,14 @@ fun ReaderScreen(
                     // 主界面口径：导入项只显示通用名，真实 family 只进上面的日志。
                     showToast(
                         if (option.id == ReaderFonts.ImportedId) ReaderFonts.importedDisplayName()
-                        else "已导入字体（${result.familyName}）",
+                        else "已导入字体文件",
                     )
                 }
                 is ReaderTypefaces.ImportResult.WrongFont -> {
                     android.util.Log.w("BookselfFonts", "import rejected id=${option.id} family=${result.familyName}")
-                    showToast("这个文件是「${result.familyName}」，不是${option.faceName}")
+                    // 防御性通用文案：当前只有通用导入项可导入（WrongFont 不可达），
+                    // 未来若给固定项加导入槽，真实 family 也只能留在日志里，不能进 toast。
+                    showToast("字体文件不包含「${option.label}」所需的字形，已拒绝导入")
                 }
                 is ReaderTypefaces.ImportResult.Failed -> {
                     android.util.Log.w("BookselfFonts", "import failed id=${option.id} reason=${result.message}")
@@ -1771,7 +1773,10 @@ fun ReaderScreen(
     val launchFontImport: (ReaderFontOption) -> Unit = { option ->
         importingFont = option
         runCatching { fontImportLauncher.launch(arrayOf("*/*")) }
-            .onFailure { error -> showToast("无法打开文件选择器：${error.message ?: "未知错误"}") }
+            .onFailure { error ->
+                importingFont = null
+                showToast("无法打开文件选择器：${error.message ?: "未知错误"}")
+            }
     }
 
     if (showCustomTheme) {
@@ -1794,6 +1799,9 @@ fun ReaderScreen(
                 fontFamily = customFont,
                 appliedFontLabel = ReaderFonts.importedDisplayLabel(appliedFont.plan)
                     ?: "${appliedFont.faceName}（${appliedFont.sourceLabel}）",
+                // chip 要读实际加载结果：内置字体文件在但解析失败时，plans() 仍说可用，
+                // 必须用回退 plan 覆盖该字体 chip，避免与「当前：系统默认字体」矛盾。
+                appliedPlan = appliedFont.plan,
                 // 预览必须复用正文实际用的 Typeface 与纸色/字色（P2-26）：
                 // 以前用 BookPaginator.typefaceFor 只认 songti/serif，导入字体/内置字体都显示成系统 sans。
                 previewTypeface = appliedFont.typeface,
@@ -1807,9 +1815,15 @@ fun ReaderScreen(
                 onMargin = { pageMargin = it; prefs.edit().putFloat("bookself.reader.pageMargin", it).apply() },
                 onBold = { customBold = it; prefs.edit().putBoolean("bookself.reader.bold", it).apply() },
                 onFont = { customFont = it; prefs.edit().putString(ReaderFonts.PREF_KEY, it).apply() },
-                // 通用「导入字体」直接开系统文件选择器；其余缺字体的选项走许可说明对话框。
+                // 通用「导入字体」直接开系统文件选择器；其余不可用项只提示「没有可用文件」，
+                // 不再进入对当前目录不可达的许可对话框（那些项没有 importedFileName，旧对话框
+                // 的「选择字体文件」实际是 no-op，P2-5）。
                 onFontUnavailable = { option ->
-                    if (option.id == ReaderFonts.ImportedId) launchFontImport(option) else pendingImportFont = option
+                    if (option.id == ReaderFonts.ImportedId) {
+                        launchFontImport(option)
+                    } else {
+                        showToast("「${option.label}」没有可用的字体文件，当前已用系统字体")
+                    }
                 },
                 // 已导入项也可以重新选文件：单击仍是选中，次级入口「更换字体文件…」走这里。
                 onFontReplace = launchFontImport,
@@ -1831,43 +1845,6 @@ fun ReaderScreen(
                 },
             )
         }
-    }
-
-    // 未内置字体或通用导入入口：说明许可、给导入入口，绝不悄悄换成系统字体。
-    pendingImportFont?.let { option ->
-        AlertDialog(
-            onDismissRequest = { pendingImportFont = null },
-            title = { Text("导入${option.label}", fontWeight = FontWeight.Bold) },
-            text = {
-                Column {
-                    Text(option.licenseNote, fontSize = 13.sp)
-                    Spacer(Modifier.height(10.dp))
-                    Text(
-                        "字体名：${if (option.id == ReaderFonts.ImportedId) ReaderFonts.importedDisplayName() else option.faceName}",
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Text("许可：${option.licenseName}", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        "导入时会读取文件里的字体名核对，名字对不上会被拒绝；支持 TTF / OTF / TTC（字体集合）。",
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    val target = option
-                    pendingImportFont = null
-                    if (target.importedFileName != null) {
-                        // 只接受字体文件；系统选择器给的 MIME 未必准确，所以放开 */* 后按 name 表核对。
-                        launchFontImport(target)
-                    }
-                }) { Text("选择字体文件") }
-            },
-            dismissButton = { TextButton(onClick = { pendingImportFont = null }) { Text("取消") } },
-        )
     }
 
     if (showContents) {
@@ -3389,8 +3366,11 @@ private fun FontChip(
     onFontReplace: (ReaderFontOption) -> Unit,
 ) {
     val importedAction = option.id == ReaderFonts.ImportedId
-    val available = plan != null && !plan.isFallback && plan.effectiveId == option.id
-    val selected = available && ReaderFonts.normalizeId(selectedId) == option.id
+    // 回退（如 createFromAsset 失败）的 plan 不算可用：不显示选中态，状态写「不可用」，
+    // 与「当前：系统默认字体（已回退系统字体）」保持一致。
+    val chip = fontChipState(option.id, plan, selectedId)
+    val available = chip.available
+    val selected = chip.selected
     Column {
         Surface(
             color = when {
@@ -3410,6 +3390,16 @@ private fun FontChip(
                     fontSize = 12.sp,
                 )
                 when {
+                    chip.fallback && importedAction -> Text(
+                        "不可用，点按重新导入",
+                        fontSize = 10.sp,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    chip.fallback -> Text(
+                        "不可用，已回退系统字体",
+                        fontSize = 10.sp,
+                        color = MaterialTheme.colorScheme.error,
+                    )
                     importedAction -> Text(
                         when {
                             selected -> "当前使用"
@@ -3472,6 +3462,8 @@ private fun CustomThemeSheet(
     bold: Boolean,
     fontFamily: String,
     appliedFontLabel: String,
+    /** 正文实际加载结果：回退时该字体 chip 必须同步显示「不可用」，不能还标「当前使用」。 */
+    appliedPlan: com.leo.bookself.services.ReaderFontPlan,
     /** 正文实际使用的 Typeface（含已导入字体/内置字体），预览与分页必须是同一个实例。 */
     previewTypeface: Typeface,
     /** 预览纸色/字色：与正文同一份 [previewPaper] 结果。 */
@@ -3570,15 +3562,18 @@ private fun CustomThemeSheet(
             fontSize = 11.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        // 字体来源必须看得见：内置 / 已导入 / 系统族；缺文件时标「未内置」，点开是许可说明与导入。
+        // 字体来源必须看得见：内置 / 已导入 / 系统族；缺文件或加载回退时标「未内置/不可用」，
+        // 点按只给明确提示（通用导入项才开文件选择器），绝不悄悄换字体。
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 6.dp)) {
             ReaderFonts.options.take(3).forEach { option ->
-                FontChip(option, fontFamily, fontPlans[option.id], onFont, onFontUnavailable, onFontReplace)
+                val plan = ReaderFonts.fontChipPlan(option.id, fontPlans, appliedPlan)
+                FontChip(option, fontFamily, plan, onFont, onFontUnavailable, onFontReplace)
             }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 6.dp)) {
             ReaderFonts.options.drop(3).forEach { option ->
-                FontChip(option, fontFamily, fontPlans[option.id], onFont, onFontUnavailable, onFontReplace)
+                val plan = ReaderFonts.fontChipPlan(option.id, fontPlans, appliedPlan)
+                FontChip(option, fontFamily, plan, onFont, onFontUnavailable, onFontReplace)
             }
         }
         Text("文字对齐", fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))

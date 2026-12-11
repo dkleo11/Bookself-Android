@@ -48,7 +48,7 @@ Android 是同一产品的 Material 3 移植：`/Users/leo/Desktop/Bookself-Andr
    - 页面口径：`page` 从 1 开始（旧客户端仍读它做粗略回退）；`locator` 新格式 `ep:<章节稳定 key>:<章内 UTF-16 偏移>:<长度>:<可校验片段>`（进度用长度 0，片段为页首/选区正文折空白后截 32~48 单元）。旧格式 `page:<0 基页号>`（进度/书签）与 `page:<0 基页号>:<start>:<length>`（重点标示/笔记）必须继续解析与渲染。
      - 章节稳定 key：EPUB 为 spine 归一化 zip 路径（解 `%XX`、反斜杠转 `/`、去 `.`/`..`/空段），PDF 为 `pdf/<页下标>`；空 key 退化为 `idx/<章下标>`，两端解析器同口径。
      - key 在 locator 里按 UTF-8 百分号编码，只保留 `[A-Za-z0-9._~/-]`；片段原样（解析只切前四段，片段里可含冒号）。
-     - 恢复优先级：新 locator → 按 key 找章 → 片段校验/纠正章内偏移 → 用当前排版的页锚点（章 key + 页首章内偏移 + 页长）落页；解析失败、章 key 不存在或片段对不上时回退 `page`/`progress`（`ReaderPageLogic` / `restoreReadingPage`）。
+     - 恢复优先级：`progress`/`page` 是跨端一致的位置权威（书库/详情页显示的百分比由 `progress` 派生）；新 locator 只在 progress 缺失（<=0 / NaN）时兜底，或与 progress 换算页偏差不超过 `max(2 页, 2%×总页数)` 时用于精修落页；偏差更大（章节级锚点、旧排版）一律弃用 locator。解析失败、章 key 不存在或片段对不上同样回退 `page`/`progress`（`ReaderPageLogic` / `resolveReadingPage`）。
 3. **缓存布局**：`BookCache/{Books,Covers}/<SHA256(key) 前 32 hex>.<小写扩展名>`；LRU 按 mtime，60 秒内文件不淘汰；改上限立即淘汰。
 4. **书架刷新**：服务器组整体替换，本机组保留；0 本且文件夹与上次成功不同 → 保留旧书架并提示。运行时不播种样书（新装为空书架）。
 5. **正文定位**：本机书 → `filesDir/Books/<fileName>`；服务器书 → 缓存命中才读；未缓存必须明确提示，不得用示例文本冒充（历史本机样书才允许示例文本 + 提示）。

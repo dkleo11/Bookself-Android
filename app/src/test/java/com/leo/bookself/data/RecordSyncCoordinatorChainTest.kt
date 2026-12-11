@@ -186,6 +186,7 @@ class RecordSyncCoordinatorChainTest {
         scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
         touchMirror: ((File) -> Boolean)? = null,
         deleteLocal: (String) -> Unit = {},
+        onApplied: ((String, BookRecord) -> Unit)? = null,
     ): RecordSyncCoordinator {
         val runtime = RecordSyncRuntime(
             filesDir = root,
@@ -212,10 +213,11 @@ class RecordSyncCoordinatorChainTest {
             logW = { _, _ -> },
             logE = { _, _ -> },
         )
+        val applied = onApplied ?: { _, _ -> }
         return if (touchMirror == null) {
-            RecordSyncCoordinator(runtime, scope)
+            RecordSyncCoordinator(runtime, scope, onApplied = applied)
         } else {
-            RecordSyncCoordinator(runtime, scope, touchMirror = touchMirror)
+            RecordSyncCoordinator(runtime, scope, onApplied = applied, touchMirror = touchMirror)
         }
     }
 
@@ -1608,5 +1610,104 @@ class RecordSyncCoordinatorChainTest {
 
         assertEquals(BookSyncState.CONFLICT, coordinator.stateOf("book-1")?.state)
         assertNotNull("冲突弹窗的两份记录不能被对账清掉", coordinator.stateOf("book-1")?.conflict)
+    // --------------------------------------- 跨端进度一致（服务器进度应用回书架）
+
+    /**
+     * 开书采纳服务器进度后，必须通过 `onApplied` 回写书架：详情页/书库显示 66%，
+     * 阅读器也按同一份记录落页。本机 books 表的 2% 不能留着（本机 updatedAt 更新也不行）。
+     */
+    @Test
+    fun prepareOnOpen_appliesServerProgressToShelfCallback() = runBlocking {
+        val root = tempRoot()
+        val local = rec(0.02, 2, "2026-02-01T00:00:00Z")
+        seed(root, base = local, mirror = local, mirrorNewerThanBaseline = true)
+        val remoteRecord = rec(0.6553, 154, "2026-01-15T00:00:00Z")
+        val remote = MemoryRemote(remoteRecord)
+        var applied: BookRecord? = null
+        val coordinator = coordinator(root, remote) { _, record -> applied = record }
+
+        val outcome = coordinator.prepareOnOpen(book().copy(progress = 0.02))
+
+        assertTrue(outcome is SyncOutcome.Synchronized)
+        assertEquals(0.6553, (outcome as SyncOutcome.Synchronized).record.progress, 0.0)
+        assertEquals("开书后书架必须采用服务器进度", 0.6553, applied!!.progress, 0.0)
+        assertEquals(154, applied.page)
+        assertEquals("开书不写远端", 0, remote.saves)
+    }
+
+    /**
+     * 指纹未变（服务器记录文件 mtime 不晚于 baseline+2s）也要防书架漂移：
+     * baseline 已经是服务器 66%，但 books 表停在 2% 时，不读远端、不写盘，
+     * 直接把 baseline 交给 onPulled 回写书架，否则列表永远显示 2%。
+     */
+    @Test
+    fun pullRecords_unchangedFingerprintStillAppliesBaselineToShelf() = runBlocking {
+        val root = tempRoot()
+        val base = rec(0.6553, 154, "2026-01-20T00:00:00Z")
+        seed(root, base, mirror = base)
+        val remote = MemoryRemote(base)
+        val modified = Instant.parse(base.updatedAt).toEpochMilli() + 1_000L
+        val coordinator = coordinator(root, remote, modified)
+
+        var applied: BookRecord? = null
+        val pull = coordinator.pullRecords(listOf(book().copy(progress = 0.02))) { _, record ->
+            applied = record
+        }
+
+        assertEquals("指纹未变不应逐本读远端", 0, remote.loads)
+        assertEquals(0, pull.pulled)
+        assertEquals(0, pull.failed)
+        assertEquals("baseline 的服务器进度必须回写书架", 0.6553, applied!!.progress, 0.0)
+        assertEquals(154, applied.page)
+        // 只回写书架：镜像/基线保持原样，没有远端写入。
+        assertEquals(0.6553, readMirror(root)!!.progress, 0.0)
+        assertEquals(0.6553, meta(root).readBaseline(bookKey)!!.progress, 0.0)
+        assertEquals(0, remote.saves)
+    }
+
+    /** 书架进度已与 baseline 一致 → 不做多余回写（避免每轮同步反复刷新书架）。 */
+    @Test
+    fun pullRecords_unchangedFingerprintWithMatchingShelfDoesNotReapply() = runBlocking {
+        val root = tempRoot()
+        val base = rec(0.6553, 154, "2026-01-20T00:00:00Z")
+        seed(root, base, mirror = base)
+        val remote = MemoryRemote(base)
+        val modified = Instant.parse(base.updatedAt).toEpochMilli() + 1_000L
+        val coordinator = coordinator(root, remote, modified)
+
+        var applied: BookRecord? = null
+        val pull = coordinator.pullRecords(listOf(book().copy(progress = 0.6553))) { _, record ->
+            applied = record
+        }
+
+        assertEquals(0, remote.loads)
+        assertEquals(0, pull.pulled)
+        assertNull("进度一致时不应回写", applied)
+    }
+
+    /**
+     * 服务器副本比 baseline 还旧（不回退进度），但 baseline 与书架不一致时同样要回写：
+     * 书架落后于已知的服务器进度，列表不能继续显示旧百分比。
+     */
+    @Test
+    fun pullRecords_remoteOlderThanBaselineStillAppliesBaselineToShelf() = runBlocking {
+        val root = tempRoot()
+        val base = rec(0.9, 90, "2026-01-20T00:00:00Z")
+        seed(root, base, mirror = base)
+        val staleRemote = rec(0.3, 30, "2026-01-10T00:00:00Z")
+        val remote = MemoryRemote(staleRemote)
+        val modified = Instant.parse(base.updatedAt).toEpochMilli() + 10_000L
+        val coordinator = coordinator(root, remote, modified)
+
+        var applied: BookRecord? = null
+        val pull = coordinator.pullRecords(listOf(book().copy(progress = 0.02))) { _, record ->
+            applied = record
+        }
+
+        assertEquals(1, remote.loads)
+        assertEquals(0, pull.pulled)
+        assertEquals("不回退到旧远端，仍以 baseline 回写书架", 0.9, applied!!.progress, 0.0)
+        assertEquals(0.9, readMirror(root)!!.progress, 0.0)
+        assertEquals(0, remote.saves)
     }
 }

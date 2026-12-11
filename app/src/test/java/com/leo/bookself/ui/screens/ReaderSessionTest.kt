@@ -1,5 +1,7 @@
 package com.leo.bookself.ui.screens
 
+import com.leo.bookself.data.chooseRecordOnOpen
+import com.leo.bookself.model.Book
 import com.leo.bookself.model.BookBookmark
 import com.leo.bookself.model.BookRecord
 import com.leo.bookself.model.ReaderLocator
@@ -62,6 +64,70 @@ class ReaderSessionTest {
     fun outOfRangePageNumberFallsBackToProgress() {
         // 旧排版 500 页的记录配 356 页的书：越界 → 按 progress 0.25 落第 89 页（下标 88）。
         assertEquals(88, restoreReadingPage(pageNumber = 500, progress = 0.25, pageCount = 356))
+    }
+
+    // ---------------------------------------------------------- 打开书进度权威（跨端对齐）
+
+    /**
+     * 实测 bug：服务器 progress=0.6553 / page=154 / locator=章首偏移 3470。
+     * locator 是章节级锚点，只能落到该章起始页（13/560 = 2%）；书库按 progress 显示 66%。
+     * 打开书必须落在 progress 对应的页，而不是被 locator 拽回章首。
+     */
+    @Test
+    fun serverProgressWinsOverLocalTwoPercentAndChapterAnchorLocator() {
+        val remote = BookRecord(
+            bookKey = "k",
+            title = "t",
+            progress = 0.6553,
+            page = 154,
+            locator = ReaderLocator.encode("OEBPS/text00012.html", 3470, 0, ""),
+            updatedAt = "2026-01-02T00:00:00Z",
+        )
+        val local = BookRecord(
+            bookKey = "k",
+            title = "t",
+            progress = 0.02,
+            page = 11,
+            locator = "page:11",
+            updatedAt = "2026-01-03T00:00:00Z",
+        )
+        // 开书以服务器标量为底：本机 updatedAt 更新也不能把 2% 留下。
+        val chosen = chooseRecordOnOpen(remote, local).record!!
+        assertEquals(0.6553, chosen.progress, 0.0)
+
+        // 13 = locator 落到的章首页；560 页 × 65.53% → 第 367 页（下标 366）。
+        // 偏差 353 > max(2, 2% × 560 = 12) → 弃用 locator，按 progress 落页。
+        assertEquals(366, resolveReadingPage(13, chosen.page, chosen.progress, 560))
+        // 书库/详情页的百分比与落页一致（0.6553 → 66%）。
+        assertEquals("66%", Book(title = "t", progress = chosen.progress).progressText)
+    }
+
+    @Test
+    fun locatorAgreeingWithProgressRefinesTheLandingPage() {
+        // 换排版差 1 页：locator 与 progress 说的是同一处，允许落到 locator 指的页。
+        assertEquals(100, resolveReadingPage(100, pageNumber = null, progress = 0.5, pageCount = 200))
+    }
+
+    @Test
+    fun locatorDeviatingBeyondToleranceFallsBackToProgress() {
+        // progress 0.5 × 200 → 下标 99；容差 = max(2, ceil(2% × 200)) = 4：
+        // 差 4 页仍信 locator，差 5 页弃用。
+        assertEquals(103, resolveReadingPage(103, pageNumber = null, progress = 0.5, pageCount = 200))
+        assertEquals(99, resolveReadingPage(104, pageNumber = null, progress = 0.5, pageCount = 200))
+        // 小书至少留 2 页容差（progress 0.5 × 10 → 下标 4）。
+        assertEquals(6, resolveReadingPage(6, pageNumber = null, progress = 0.5, pageCount = 10))
+        assertEquals(4, resolveReadingPage(7, pageNumber = null, progress = 0.5, pageCount = 10))
+    }
+
+    @Test
+    fun locatorIsTheOnlyClueWhenProgressIsMissing() {
+        // progress 缺失（0 / null 页码）→ locator 兜底。
+        assertEquals(300, resolveReadingPage(300, pageNumber = null, progress = 0.0, pageCount = 560))
+        assertEquals(300, resolveReadingPage(300, pageNumber = 154, progress = Double.NaN, pageCount = 560))
+        // 真正停在开头的老记录（progress=0 且 page<=1）：仍落首页，不被旧锚点拽到书中段。
+        assertEquals(0, resolveReadingPage(300, pageNumber = 1, progress = 0.0, pageCount = 560))
+        // 没有 locator → 仍按 progress/page。
+        assertEquals(0, resolveReadingPage(null, pageNumber = 1, progress = 0.0, pageCount = 560))
     }
 
 

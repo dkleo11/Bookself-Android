@@ -167,12 +167,15 @@ fun LibraryScreen(
 
     // 收藏夹：切换书库时重新 load；旧来源的结果不得更新当前 UI。
     var collections by remember { mutableStateOf<List<ShelfCollection>>(emptyList()) }
-    var selectedCollectionId by rememberSaveable { mutableStateOf<String?>(null) }
     var collectionBusy by remember { mutableStateOf(false) }
     var collectionError by remember { mutableStateOf<String?>(null) }
     var showCreateCollection by remember { mutableStateOf(false) }
     var createCollectionFor by remember { mutableStateOf<Book?>(null) }
     var newCollectionName by remember { mutableStateOf("") }
+    var renameCollectionTarget by remember { mutableStateOf<ShelfCollection?>(null) }
+    var renameCollectionName by remember { mutableStateOf("") }
+    var renameCollectionError by remember { mutableStateOf<String?>(null) }
+    var deleteCollectionTarget by remember { mutableStateOf<ShelfCollection?>(null) }
     // 收藏夹读写由仓库的长生命周期串行队列执行，页面只观察结果。
     val collectionRepoState by library.collectionState.collectAsState()
 
@@ -182,6 +185,10 @@ fun LibraryScreen(
         val now = settingsNow()
         return if (usingServer) "server|${now.serverURLText}|${now.normalizedFolderPath()}" else "local"
     }
+
+    // 当前选中收藏夹由仓库持有（删除选中项时仓库统一置空，回到「全部」）。
+    val activeCollectionState = collectionRepoState?.takeIf { it.tag == sourceTag() }
+    val selectedCollectionId = activeCollectionState?.selectedCollectionId
 
     fun bookKeyOf(book: Book): String? {
         val now = settingsNow()
@@ -292,6 +299,46 @@ fun LibraryScreen(
         )
     }
 
+    fun renameCollection(target: ShelfCollection, name: String) {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty() || collectionBusy) return
+        // 没改名就当作取消，不发一次无意义的服务器读改写。
+        if (trimmed == target.name) {
+            renameCollectionTarget = null
+            renameCollectionName = ""
+            renameCollectionError = null
+            return
+        }
+        collectionBusy = true
+        renameCollectionError = null
+        collectionError = null
+        val now = settingsNow()
+        val useServer = useServerFor(null)
+        library.renameCollection(
+            tag = sourceTag(),
+            useServer = useServer,
+            settings = now,
+            password = if (useServer) library.settingsStore.passwordFor(now) else "",
+            collectionId = target.id,
+            name = trimmed,
+        )
+    }
+
+    fun deleteCollection(target: ShelfCollection) {
+        if (collectionBusy) return
+        collectionBusy = true
+        collectionError = null
+        val now = settingsNow()
+        val useServer = useServerFor(null)
+        library.deleteCollection(
+            tag = sourceTag(),
+            useServer = useServer,
+            settings = now,
+            password = if (useServer) library.settingsStore.passwordFor(now) else "",
+            collectionId = target.id,
+        )
+    }
+
     // 切换书库（本机 ↔ 服务器，或换服务器/目录）时重载收藏夹；旧请求结果丢弃。
     LaunchedEffect(
         source,
@@ -301,7 +348,7 @@ fun LibraryScreen(
     ) {
         val requested = sourceTag()
         collections = emptyList()
-        selectedCollectionId = null
+        // 选中项随书库标签切换由仓库 load 重置（见 loadCollections）。
         collectionError = null
         collectionBusy = false
         if (source == com.leo.bookself.data.LibrarySource.SERVER && !settings.isConfigured) {
@@ -323,13 +370,25 @@ fun LibraryScreen(
         collectionBusy = state.busy
         if (state.loaded) {
             collections = state.collections
-            selectedCollectionId = selectedCollectionId?.takeIf { id -> state.collections.any { it.id == id } }
         }
-        if (state.error != null) collectionError = state.error
+        if (state.error != null) {
+            collectionError = state.error
+            if (renameCollectionTarget != null) renameCollectionError = state.error
+        }
         if (state.created && !state.busy) {
             showCreateCollection = false
             createCollectionFor = null
             newCollectionName = ""
+            collectionError = null
+        }
+        if (state.renamedId != null && !state.busy) {
+            renameCollectionTarget = null
+            renameCollectionName = ""
+            renameCollectionError = null
+            collectionError = null
+        }
+        if (state.deletedId != null && !state.busy) {
+            deleteCollectionTarget = null
             collectionError = null
         }
     }
@@ -438,14 +497,12 @@ fun LibraryScreen(
                                 DropdownMenuItem(text = { Text("本机") }, onClick = {
                                     library.setSource(com.leo.bookself.data.LibrarySource.LOCAL)
                                     filter = ShelfFilter.ALL
-                                    selectedCollectionId = null
                                     showSources = false
                                 })
                                 if (settings.isConfigured) {
                                     DropdownMenuItem(text = { Text(serverLabel) }, onClick = {
                                         library.setSource(com.leo.bookself.data.LibrarySource.SERVER)
                                         filter = ShelfFilter.ALL
-                                        selectedCollectionId = null
                                         showSources = false
                                     })
                                 }
@@ -541,7 +598,7 @@ fun LibraryScreen(
                         Spacer(Modifier.height(8.dp))
                         ActiveFilterChip(
                             label = "收藏夹：${selectedCollection.name}",
-                            onClear = { selectedCollectionId = null },
+                            onClear = { library.selectCollection(sourceTag(), null) },
                         )
                     }
                     collectionError?.let { message ->
@@ -695,16 +752,29 @@ fun LibraryScreen(
                     },
                     onSelect = { selected ->
                         filter = selected
-                        selectedCollectionId = null
+                        library.selectCollection(sourceTag(), null)
                         showCollections = false
                     },
                     onSelectCollection = { collection ->
-                        selectedCollectionId = collection.id
+                        library.selectCollection(sourceTag(), collection.id)
+                        showCollections = false
+                    },
+                    onRename = { collection ->
+                        renameCollectionTarget = collection
+                        renameCollectionName = collection.name
+                        renameCollectionError = null
+                        collectionError = null
+                        showCollections = false
+                    },
+                    onDelete = { collection ->
+                        deleteCollectionTarget = collection
+                        collectionError = null
                         showCollections = false
                     },
                     onCreate = {
                         createCollectionFor = null
                         newCollectionName = ""
+                        collectionError = null
                         showCreateCollection = true
                         showCollections = false
                     },
@@ -797,6 +867,96 @@ fun LibraryScreen(
                         showCreateCollection = false
                         createCollectionFor = null
                     },
+                ) { Text("取消") }
+            },
+        )
+    }
+
+    renameCollectionTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = {
+                if (!collectionBusy) {
+                    renameCollectionTarget = null
+                    renameCollectionError = null
+                }
+            },
+            title = { Text("重命名收藏夹", fontWeight = FontWeight.Bold) },
+            text = {
+                Column {
+                    OutlinedTextField(
+                        value = renameCollectionName,
+                        onValueChange = { renameCollectionName = it },
+                        placeholder = { Text("收藏夹名称") },
+                        singleLine = true,
+                        isError = renameCollectionError != null,
+                    )
+                    Text(
+                        "原名称：《${target.name}》",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 8.dp),
+                    )
+                    // 校验失败（空名 / 超长 / 重名）就地提示，对话框不关。
+                    renameCollectionError?.let { message ->
+                        Text(
+                            message,
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.padding(top = 8.dp),
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !collectionBusy && renameCollectionName.trim().isNotEmpty(),
+                    onClick = { renameCollection(target, renameCollectionName) },
+                ) { Text(if (collectionBusy) "正在保存…" else "保存") }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !collectionBusy,
+                    onClick = {
+                        renameCollectionTarget = null
+                        renameCollectionError = null
+                    },
+                ) { Text("取消") }
+            },
+        )
+    }
+
+    deleteCollectionTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { if (!collectionBusy) deleteCollectionTarget = null },
+            title = { Text("删除收藏夹？", fontWeight = FontWeight.Bold) },
+            text = {
+                Column {
+                    Text("将删除收藏夹「${target.name}」。收藏夹里的书不会从书库删除，只是不再属于这个收藏夹。")
+                    collectionError?.let { message ->
+                        Text(
+                            message,
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.padding(top = 8.dp),
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !collectionBusy,
+                    onClick = { deleteCollection(target) },
+                ) {
+                    Text(
+                        if (collectionBusy) "正在删除…" else "删除",
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !collectionBusy,
+                    onClick = { deleteCollectionTarget = null },
                 ) { Text("取消") }
             },
         )
@@ -1091,6 +1251,8 @@ private fun CollectionsSheet(
     countFor: (ShelfCollection) -> Int,
     onSelect: (ShelfFilter) -> Unit,
     onSelectCollection: (ShelfCollection) -> Unit,
+    onRename: (ShelfCollection) -> Unit,
+    onDelete: (ShelfCollection) -> Unit,
     onCreate: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -1141,7 +1303,55 @@ private fun CollectionsSheet(
                 count = countFor(collection),
                 selected = collection.id == selectedCollectionId,
                 enabled = !collectionBusy,
-            ) { onSelectCollection(collection) }
+                onClick = { onSelectCollection(collection) },
+                trailing = {
+                    CollectionRowMenu(
+                        name = collection.name,
+                        enabled = !collectionBusy,
+                        onRename = { onRename(collection) },
+                        onDelete = { onDelete(collection) },
+                    )
+                },
+            )
+        }
+    }
+}
+
+/** 收藏夹行尾菜单：重命名 / 删除（与书籍「更多」菜单同样用 DropdownMenu）。 */
+@Composable
+private fun CollectionRowMenu(
+    name: String,
+    enabled: Boolean,
+    onRename: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        Icon(
+            imageVector = Icons.Filled.MoreHoriz,
+            contentDescription = "管理收藏夹「$name」",
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier
+                .size(32.dp)
+                .clip(CircleShape)
+                .clickable(enabled = enabled) { expanded = true }
+                .padding(6.dp),
+        )
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            DropdownMenuItem(
+                text = { Text("重命名", fontSize = 14.sp) },
+                onClick = {
+                    expanded = false
+                    onRename()
+                },
+            )
+            DropdownMenuItem(
+                text = { Text("删除", fontSize = 14.sp, color = MaterialTheme.colorScheme.error) },
+                onClick = {
+                    expanded = false
+                    onDelete()
+                },
+            )
         }
     }
 }
@@ -1214,6 +1424,7 @@ private fun CollectionsRow(
     count: Int,
     selected: Boolean = false,
     enabled: Boolean = true,
+    trailing: (@Composable () -> Unit)? = null,
     onClick: () -> Unit,
 ) {
     Row(
@@ -1241,11 +1452,15 @@ private fun CollectionsRow(
             fontSize = 16.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        Icon(
-            imageVector = Icons.Filled.ChevronRight,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.size(16.dp),
-        )
+        if (trailing != null) {
+            trailing()
+        } else {
+            Icon(
+                imageVector = Icons.Filled.ChevronRight,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(16.dp),
+            )
+        }
     }
 }

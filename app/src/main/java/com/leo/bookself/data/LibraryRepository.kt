@@ -705,6 +705,12 @@ class LibraryRepository(val context: Context) {
         val error: String? = null,
         /** 仅 create 成功时为 true，页面据此关闭「新建收藏夹」对话框。 */
         val created: Boolean = false,
+        /** 当前作为书库筛选条件的收藏夹；删除选中项后自动置空（回到「全部」）。 */
+        val selectedCollectionId: String? = null,
+        /** 仅 rename 成功时携带目标 id，页面据此关闭重命名对话框。 */
+        val renamedId: String? = null,
+        /** 仅 delete 成功时携带被删 id，页面据此关闭确认对话框。 */
+        val deletedId: String? = null,
     )
 
     private val _collectionState = MutableStateFlow<CollectionUiState?>(null)
@@ -750,19 +756,27 @@ class LibraryRepository(val context: Context) {
         bookKey: String,
         collectionId: String,
     ) {
-        val previous = _collectionState.value?.takeIf { it.tag == tag }?.collections.orEmpty()
+        val previousState = _collectionState.value?.takeIf { it.tag == tag }
+        val previous = previousState?.collections.orEmpty()
+        val selected = previousState?.selectedCollectionId
         scope.launch {
             collectionMutex.withLock {
-                _collectionState.value = CollectionUiState(tag, previous, loaded = true, busy = true)
+                _collectionState.value = CollectionUiState(
+                    tag, previous, loaded = true, busy = true, selectedCollectionId = selected,
+                )
                 try {
                     val updated = collectionStore(useServer, settings, password).toggle(bookKey, collectionId)
-                    _collectionState.value = CollectionUiState(tag, updated, loaded = true)
+                    _collectionState.value = CollectionUiState(
+                        tag, updated, loaded = true,
+                        selectedCollectionId = selected?.takeIf { id -> updated.any { it.id == id } },
+                    )
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     _collectionState.value = CollectionUiState(
                         tag, previous, loaded = true,
                         error = "收藏夹保存失败：${e.message ?: e.javaClass.simpleName}",
+                        selectedCollectionId = selected,
                     )
                 }
             }
@@ -777,19 +791,125 @@ class LibraryRepository(val context: Context) {
         name: String,
         bookKey: String?,
     ) {
-        val previous = _collectionState.value?.takeIf { it.tag == tag }?.collections.orEmpty()
+        val previousState = _collectionState.value?.takeIf { it.tag == tag }
+        val previous = previousState?.collections.orEmpty()
+        val selected = previousState?.selectedCollectionId
         scope.launch {
             collectionMutex.withLock {
-                _collectionState.value = CollectionUiState(tag, previous, loaded = true, busy = true)
+                _collectionState.value = CollectionUiState(
+                    tag, previous, loaded = true, busy = true, selectedCollectionId = selected,
+                )
                 try {
                     val updated = collectionStore(useServer, settings, password).create(name, bookKey)
-                    _collectionState.value = CollectionUiState(tag, updated, loaded = true, created = true)
+                    _collectionState.value = CollectionUiState(
+                        tag, updated, loaded = true, created = true, selectedCollectionId = selected,
+                    )
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     _collectionState.value = CollectionUiState(
                         tag, previous, loaded = true,
                         error = e.message ?: "收藏夹创建失败",
+                        selectedCollectionId = selected,
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * 页面选中 / 取消选中一个收藏夹作为筛选条件。
+     *
+     * 只是内存状态（不读写服务器），但仍然放在仓库里：删除收藏夹时由仓库统一
+     * 判断「删的是不是当前选中项」，UI 不需要各自记一份选择状态。
+     */
+    fun selectCollection(tag: String, collectionId: String?) {
+        _collectionState.update { current ->
+            if (current == null || current.tag != tag) return@update current
+            if (collectionId != null && current.collections.none { it.id == collectionId }) {
+                return@update current
+            }
+            // 一次新的选择开启新一轮 UI 交互：清掉上一次操作的成功信号。
+            current.copy(
+                selectedCollectionId = collectionId,
+                created = false,
+                renamedId = null,
+                deletedId = null,
+            )
+        }
+    }
+
+    /** 删除收藏夹：走与 create/toggle 相同的串行队列；选中项被删时回到「全部」。 */
+    fun deleteCollection(
+        tag: String,
+        useServer: Boolean,
+        settings: ServerSettings,
+        password: String,
+        collectionId: String,
+    ) {
+        val previousState = _collectionState.value?.takeIf { it.tag == tag }
+        val previous = previousState?.collections.orEmpty()
+        val selected = previousState?.selectedCollectionId
+        scope.launch {
+            collectionMutex.withLock {
+                _collectionState.value = CollectionUiState(
+                    tag, previous, loaded = true, busy = true, selectedCollectionId = selected,
+                )
+                try {
+                    val updated = collectionStore(useServer, settings, password).delete(collectionId)
+                    _collectionState.value = collectionStateAfterDelete(
+                        CollectionUiState(
+                            tag, previous, loaded = true, selectedCollectionId = selected,
+                        ),
+                        remaining = updated,
+                        deletedId = collectionId,
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    _collectionState.value = CollectionUiState(
+                        tag, previous, loaded = true,
+                        error = "收藏夹删除失败：${e.message ?: e.javaClass.simpleName}",
+                        selectedCollectionId = selected,
+                    )
+                }
+            }
+        }
+    }
+
+    /** 重命名收藏夹：校验（非空 / ≤80 码点 / 不重名）在 Store 内统一做，失败留在对话框里。 */
+    fun renameCollection(
+        tag: String,
+        useServer: Boolean,
+        settings: ServerSettings,
+        password: String,
+        collectionId: String,
+        name: String,
+    ) {
+        val previousState = _collectionState.value?.takeIf { it.tag == tag }
+        val previous = previousState?.collections.orEmpty()
+        val selected = previousState?.selectedCollectionId
+        scope.launch {
+            collectionMutex.withLock {
+                _collectionState.value = CollectionUiState(
+                    tag, previous, loaded = true, busy = true, selectedCollectionId = selected,
+                )
+                try {
+                    val updated = collectionStore(useServer, settings, password).rename(collectionId, name)
+                    _collectionState.value = collectionStateAfterRename(
+                        CollectionUiState(
+                            tag, previous, loaded = true, selectedCollectionId = selected,
+                        ),
+                        remaining = updated,
+                        renamedId = collectionId,
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    _collectionState.value = CollectionUiState(
+                        tag, previous, loaded = true,
+                        error = e.message ?: "收藏夹重命名失败",
+                        selectedCollectionId = selected,
                     )
                 }
             }
@@ -1685,6 +1805,46 @@ class LibraryRepository(val context: Context) {
         private const val PASSIVE_PULL_LIMIT = 10
     }
 }
+
+/**
+ * 收藏夹删除后的 UI 状态迁移（纯逻辑，仓库与 JVM 单测共用）：
+ * 列表替换为剩余收藏夹；若被删的是当前选中项，选择置空——界面自然回到「全部」。
+ */
+internal fun collectionStateAfterDelete(
+    state: LibraryRepository.CollectionUiState,
+    remaining: List<ShelfCollection>,
+    deletedId: String,
+): LibraryRepository.CollectionUiState = state.copy(
+    collections = remaining,
+    busy = false,
+    error = null,
+    created = false,
+    selectedCollectionId = state.selectedCollectionId?.takeIf { selected ->
+        remaining.any { it.id == selected }
+    },
+    renamedId = null,
+    deletedId = deletedId,
+)
+
+/**
+ * 收藏夹重命名后的 UI 状态迁移：列表即时换成新名称，选中项保持
+ * （收藏夹 id 与成员不变，筛选结果不受影响）。
+ */
+internal fun collectionStateAfterRename(
+    state: LibraryRepository.CollectionUiState,
+    remaining: List<ShelfCollection>,
+    renamedId: String,
+): LibraryRepository.CollectionUiState = state.copy(
+    collections = remaining,
+    busy = false,
+    error = null,
+    created = false,
+    selectedCollectionId = state.selectedCollectionId?.takeIf { selected ->
+        remaining.any { it.id == selected }
+    },
+    renamedId = renamedId,
+    deletedId = null,
+)
 
 /**
  * 「本机保存阅读进度后立即插一轮被动同步」的节流闸门（纯逻辑，时间由调用方传入）。

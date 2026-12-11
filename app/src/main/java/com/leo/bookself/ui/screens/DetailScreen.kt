@@ -57,7 +57,10 @@ import com.leo.bookself.design.RefDate
 import com.leo.bookself.model.Book
 import com.leo.bookself.model.BookFormat
 import com.leo.bookself.model.BookOrigin
+import com.leo.bookself.model.FileSizeFormatter
+import com.leo.bookself.model.bookLocationName
 import com.leo.bookself.model.authorLine
+import com.leo.bookself.services.BookFileParser
 import com.leo.bookself.services.CoverStore
 import com.leo.bookself.ui.components.BookCover
 import com.leo.bookself.ui.components.HeaderCircleButton
@@ -355,7 +358,11 @@ fun DetailScreen(
                     }
                 }
 
-                MetaCard(book = current)
+                MetaCard(
+                    book = current,
+                    parser = library.parser,
+                    locationName = bookLocationName(current, library.settingsStore.profiles),
+                )
             }
         }
 
@@ -422,7 +429,26 @@ fun DetailScreen(
 // MARK: - Metadata card
 
 @Composable
-private fun MetaCard(book: Book) {
+private fun MetaCard(book: Book, parser: BookFileParser, locationName: String) {
+    // 文件长度是磁盘 IO：不在组合里直接 File.length()（同详情页 needsDownload 的约定），
+    // 在 IO 线程按书的文件身份重算一次；算好之前先显示「—」，不闪一个假数字。
+    val fileSizeBytes by produceState<Long?>(
+        initialValue = null,
+        book.id,
+        book.fileName,
+        book.remotePath,
+        book.remoteSize,
+        book.origin,
+    ) {
+        value = withContext(Dispatchers.IO) {
+            val localFile = if (book.originResolved == BookOrigin.local) {
+                parser.localFile(book)?.length()
+            } else {
+                null
+            }
+            FileSizeFormatter.bookBytes(book, localFile)
+        }
+    }
     Card(
         modifier = Modifier
             .fillMaxWidth()
@@ -438,6 +464,16 @@ private fun MetaCard(book: Book) {
                 label = "格式",
                 value = if (book.format == BookFormat.epub) "EPUB" else "PDF",
             )
+            HorizontalDivider(
+                modifier = Modifier.padding(start = 16.dp),
+                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f),
+            )
+            MetaRow(label = "文件大小", value = FileSizeFormatter.format(fileSizeBytes))
+            HorizontalDivider(
+                modifier = Modifier.padding(start = 16.dp),
+                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f),
+            )
+            MetaRow(label = "位置", value = locationName)
             HorizontalDivider(
                 modifier = Modifier.padding(start = 16.dp),
                 color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f),

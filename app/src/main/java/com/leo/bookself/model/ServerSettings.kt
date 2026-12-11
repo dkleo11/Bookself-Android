@@ -70,6 +70,21 @@ fun bookSourceName(book: Book, profiles: List<ServerSettings>): String {
     return profiles.firstOrNull { serverIdentityFor(it) == identity }?.displayName ?: "服务器"
 }
 
+/**
+ * 详情页「位置」一行：本机书 → 「本机」；服务器书按 [Book.remoteShelfIdentity]
+ * 匹配 profile 的显示名（如「家庭服务器」「书房 NAS」），匹配不到（旧数据没有
+ * 身份、或这台服务器已被删除）→ 「服务器」；连 [Book.origin] 都没记录（既不是
+ * 本机也不是服务器）→ 「—」，不猜一个看起来合理的位置。
+ *
+ * 与作者栏 [bookSourceName] 共用同一套身份匹配；纯函数，便于单测。
+ */
+fun bookLocationName(book: Book, profiles: List<ServerSettings>): String {
+    val origin = book.origin ?: return "—"
+    if (origin == BookOrigin.local) return "本机"
+    val identity = book.remoteShelfIdentity?.takeIf { it.isNotBlank() } ?: return "服务器"
+    return profiles.firstOrNull { serverIdentityFor(it) == identity }?.displayName ?: "服务器"
+}
+
 object CacheLimitOption {
     data class Option(val bytes: Long, val label: String)
     val ALL = listOf(

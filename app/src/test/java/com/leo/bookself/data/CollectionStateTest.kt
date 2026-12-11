@@ -78,4 +78,35 @@ class CollectionStateTest {
         assertEquals("a", next.selectedCollectionId)
         assertEquals("待读", next.collections.first { it.id == "b" }.name)
     }
+
+    /**
+     * 重命名撞上远端同名收藏夹时写前合并会移除原 id（成员并进同名那份）：
+     * 若被合并掉的正是当前选中项，筛选也必须回到「全部」，否则顶栏会挂着不存在的收藏夹。
+     */
+    @Test
+    fun renamingIntoExistingNameDropsMergedAwaySelection() {
+        val merged = listOf(
+            ShelfCollection("a", "想读", listOf("x.epub", "q.epub")),
+            ShelfCollection("c", "文学", listOf("y.epub")),
+        )
+        val next = collectionStateAfterRename(state(selected = "b"), merged, "b")
+
+        assertNull(next.selectedCollectionId)
+        assertEquals(listOf("a", "c"), next.collections.map { it.id })
+        assertEquals(
+            "重名合并后成员应并进同名收藏夹",
+            listOf("x.epub", "q.epub"),
+            next.collections.first { it.id == "a" }.bookKeys,
+        )
+    }
+
+    /** store 返回的列表里已经没有当前选中项（另一台设备删了它）时，同样回到「全部」。 */
+    @Test
+    fun danglingSelectionAfterRemoteChangeFallsBackToAll() {
+        val remaining = sample().filterNot { it.id == "a" }
+        val next = collectionStateAfterDelete(state(selected = "a"), remaining, "a")
+
+        assertNull(next.selectedCollectionId)
+        assertEquals(listOf("b", "c"), next.collections.map { it.id })
+    }
 }

@@ -252,3 +252,21 @@ adb shell am start -n com.leo.bookself/.MainActivity
 - 新增 `HomeShelfSectionsTest`（11 条）：home.json 派生与排序、无条目视为未读、
   home.json 缺失按书架快照回退、离线镜像优先于旧书架快照、旧路径归一化匹配、
   已删除书残留条目忽略、切服务器三分区整组变化且本机分区不变。
+
+## 2026-12-11 收藏夹删除 / 重命名（对齐 iOS `7caa24c`）
+
+- **Store 写入 = 读 → 改 → 原子写**：`ShelfCollectionStore` 的 `create / toggle / delete / rename`
+  不再直接覆盖本机快照，而是写前重读服务器最新 `collections-v1.json`，按意图重放
+  （`applyCollectionEdit`，与 iOS `ShelfCollectionMerge.apply` 逐项对应），只改这次操作碰到的收藏夹；
+  服务器侧改走 `SmbClient.writeFileAtomically`（`.bak` 保留上一份可解码内容）。
+- **重名语义**：交互式重命名撞名 → 拒绝并提示「当前书库已有同名收藏夹，请换一个名称。」
+  （与 iOS Store 一致）；写前合并阶段撞名（另一台设备同时改名 / 新建了同名收藏夹）→
+  成员取并集并进同名那份、移除原 id，文件里不会留下两份同名。
+- **删除当前选中的收藏夹 → 回到「全部」**：选中项由 `LibraryRepository.CollectionUiState` 持有，
+  `collectionStateAfterDelete` / `collectionStateAfterRename` 在剩余列表里找不到选中 id 时置空
+  （覆盖「删的正是选中项」与「另一台设备删了它」两种来路）。
+- **UI**：`CollectionsSheet` 每行行尾「…」菜单提供重命名 / 删除；重命名对话框预填旧名，
+  失败（空名 / 超长 / 重名）就地提示且不关闭对话框；删除有确认框，文案说明书不会从书库删除。
+- 单测：`ShelfCollectionStoreTest`（18 条：原子写、缺失文件、重名合并、跨设备成员不被覆盖）、
+  `CollectionStateTest`（6 条：选中项回退）、`ShelfCollectionTest`（9 条：纯规则）。
+- 全量单测 790 条 0 failed（1 skip）。

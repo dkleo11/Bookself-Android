@@ -1,11 +1,14 @@
 package com.leo.bookself.services
 
 import android.content.Context
+import android.content.SharedPreferences
 import com.leo.bookself.model.ServerSettings
 import com.hierynomus.mssmb2.SMBApiException
 import com.hierynomus.mserref.NtStatus
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import java.io.FileNotFoundException
+import java.nio.file.NoSuchFileException
 import java.util.UUID
 
 @Serializable
@@ -56,70 +59,258 @@ internal object ShelfCollectionRules {
     }
 }
 
-class ShelfCollectionStore(
-    context: Context,
-    private val smb: SmbClient,
-    private val settings: ServerSettings? = null,
-    private val password: String = "",
-) {
-    private val prefs = context.getSharedPreferences("bookself", Context.MODE_PRIVATE)
-    private val key = "bookself.localShelfCollections.v1"
-    private val path = SmbClient.normalizePath((settings?.normalizedFolderPath() ?: "/") + "/.bookself/collections-v1.json")
-    private val json = Json { encodeDefaults = true; ignoreUnknownKeys = true }
+/**
+ * 一次写入的意图，与 iOS `ShelfCollectionEdit` 逐项对应。
+ *
+ * `save` 会先重读远端最新快照再按意图重放，所以这里必须描述「这次操作想做什么」，
+ * 而不是直接给出一份本机算好的完整列表——否则会把另一台设备同时写进去的成员覆盖掉。
+ */
+internal sealed interface ShelfCollectionEdit {
+    data class Create(val collectionId: String) : ShelfCollectionEdit
+    data class Add(val bookKey: String, val collectionId: String) : ShelfCollectionEdit
+    data class Remove(val bookKey: String, val collectionId: String) : ShelfCollectionEdit
+    data class Delete(val collectionId: String) : ShelfCollectionEdit
+    data class Rename(val collectionId: String, val newName: String) : ShelfCollectionEdit
+}
 
-    suspend fun load(): List<ShelfCollection> {
-        val source = if (settings == null) {
-            prefs.getString(key, null) ?: return emptyList()
-        } else {
-            try {
-                smb.readFile(settings, password, path).decodeToString()
-            } catch (error: Exception) {
-                val missing = generateSequence<Throwable>(error) { it.cause }
-                    .filterIsInstance<SMBApiException>().any {
-                        it.statusCode == NtStatus.STATUS_OBJECT_NAME_NOT_FOUND.value ||
-                            it.statusCode == NtStatus.STATUS_OBJECT_PATH_NOT_FOUND.value ||
-                            it.statusCode == NtStatus.STATUS_NO_SUCH_FILE.value
-                    }
-                if (missing) return emptyList()
-                throw error
+/**
+ * 写前合并（与 iOS `ShelfCollectionMerge.apply` 对称）：把意图作用在**远端最新**快照上。
+ *
+ * 只重放这次操作碰到的收藏夹，其余一律保留远端版本——两台设备各改一处时不会互相抹掉；
+ * 重命名撞上远端同名收藏夹时成员取并集、移除原 id，收藏夹文件里不会留下两份同名。
+ */
+internal fun applyCollectionEdit(
+    local: List<ShelfCollection>,
+    remote: List<ShelfCollection>,
+    edit: ShelfCollectionEdit,
+): List<ShelfCollection> {
+    val result = remote.toMutableList()
+
+    fun appendLocalOnly() {
+        for (item in local) {
+            if (result.none { it.id == item.id }) result.add(item)
+        }
+    }
+
+    fun unionKeys(index: Int, keys: List<String>) {
+        val merged = result[index].bookKeys.toMutableList()
+        for (key in keys) {
+            if (key !in merged) merged.add(key)
+        }
+        result[index] = result[index].copy(bookKeys = merged)
+    }
+
+    when (edit) {
+        is ShelfCollectionEdit.Create -> {
+            val item = local.firstOrNull { it.id == edit.collectionId } ?: return result
+            // 同 id 已在远端（另一台设备先同步了这一份）：成员取并集。
+            val sameId = result.indexOfFirst { it.id == edit.collectionId }
+            if (sameId >= 0) {
+                unionKeys(sameId, item.bookKeys)
+                return result
+            }
+            // 远端已有同名收藏夹：把成员并进去，不建第二份重名收藏夹。
+            val sameName = result.indexOfFirst { it.name == item.name }
+            if (sameName >= 0) {
+                unionKeys(sameName, item.bookKeys)
+                return result
+            }
+            result.add(item)
+        }
+
+        is ShelfCollectionEdit.Add -> {
+            // 本机新建、远端快照里还没有的收藏夹：整份并入，不能因为「远端没有」就丢掉。
+            appendLocalOnly()
+            val index = result.indexOfFirst { it.id == edit.collectionId }
+            if (index < 0) return result
+            if (edit.bookKey !in result[index].bookKeys) {
+                result[index] = result[index].copy(bookKeys = result[index].bookKeys + edit.bookKey)
             }
         }
-        return json.decodeFromString(source)
+
+        is ShelfCollectionEdit.Remove -> {
+            appendLocalOnly()
+            val index = result.indexOfFirst { it.id == edit.collectionId }
+            if (index >= 0) {
+                result[index] = result[index].copy(bookKeys = result[index].bookKeys - edit.bookKey)
+            }
+        }
+
+        is ShelfCollectionEdit.Delete -> {
+            // 意图是「这份收藏夹不存在了」：从远端最新快照移除；
+            // 本机新建、远端还没有的收藏夹照常并入；被删的那份不能借并入复活。
+            result.removeAll { it.id == edit.collectionId }
+            for (item in local) {
+                if (item.id != edit.collectionId && result.none { it.id == item.id }) result.add(item)
+            }
+        }
+
+        is ShelfCollectionEdit.Rename -> {
+            // 远端最新快照里找 id 改名；找不到就不动（另一台设备可能已删掉它）。
+            val index = result.indexOfFirst { it.id == edit.collectionId }
+            if (index < 0) return result
+            val duplicate = result.indexOfFirst { it.id != edit.collectionId && it.name == edit.newName }
+            if (duplicate >= 0) {
+                // 改后与另一份重名：成员取并集并进同名那份，移除原 id。
+                unionKeys(duplicate, result[index].bookKeys)
+                result.removeAt(index)
+                return result
+            }
+            result[index] = result[index].copy(name = edit.newName)
+        }
     }
+    return result
+}
+
+/** 收藏夹文件的最小存储端口：本机是 SharedPreferences，服务器是 SMB sidecar。 */
+internal interface ShelfCollectionStorage {
+    /** 返回文件原文；文件不存在时返回 null（读失败一律抛给调用方）。 */
+    suspend fun read(): String?
+
+    /** 原子写入整份文件；`backup` 是上一份可解码的内容，服务器侧会写成 `.bak`。 */
+    suspend fun write(encoded: String, backup: String?)
+}
+
+internal class LocalShelfCollectionStorage(
+    private val prefs: SharedPreferences,
+    private val key: String,
+) : ShelfCollectionStorage {
+    override suspend fun read(): String? = prefs.getString(key, null)
+
+    override suspend fun write(encoded: String, backup: String?) {
+        check(prefs.edit().putString(key, encoded).commit()) { "无法保存收藏夹。" }
+    }
+}
+
+internal class ServerShelfCollectionStorage(
+    private val fs: SidecarFileSystem,
+    private val settings: ServerSettings,
+    private val password: String,
+    private val path: String,
+) : ShelfCollectionStorage {
+    override suspend fun read(): String? {
+        val bytes = try {
+            fs.readFile(settings, password, path)
+        } catch (error: Exception) {
+            // 文件不存在是正常态（第一次建收藏夹）；其它读失败要抛，不能当成空列表写回去。
+            if (isMissingFile(error)) return null
+            throw error
+        }
+        return bytes.decodeToString()
+    }
+
+    override suspend fun write(encoded: String, backup: String?) {
+        // 原子写：截断的 collections-v1.json 会让收藏夹整份无法加载。
+        fs.writeFileAtomically(
+            settings = settings,
+            password = password,
+            path = path,
+            bytes = encoded.encodeToByteArray(),
+            backupBytes = backup?.encodeToByteArray(),
+        )
+    }
+
+    private fun isMissingFile(error: Exception): Boolean {
+        val chain = generateSequence<Throwable>(error) { it.cause }.toList()
+        if (chain.any { it is FileNotFoundException || it is NoSuchFileException }) return true
+        return chain.filterIsInstance<SMBApiException>().any {
+            it.statusCode == NtStatus.STATUS_OBJECT_NAME_NOT_FOUND.value ||
+                it.statusCode == NtStatus.STATUS_OBJECT_PATH_NOT_FOUND.value ||
+                it.statusCode == NtStatus.STATUS_NO_SUCH_FILE.value
+        }
+    }
+}
+
+/**
+ * 收藏夹读写：`load` 读整份，`create/delete/rename/toggle` 都是「读 → 改 → 原子写」。
+ *
+ * 写入不是直接覆盖本机算好的列表，而是重读远端最新快照后按意图重放（见 [applyCollectionEdit]），
+ * 这样两台设备同时改不同收藏夹时不会互相丢成员；重命名撞名也在这一层合并。
+ * 同进程内的并发由 `LibraryRepository` 的单一 Mutex 串行（与 iOS 的写闸门等价）。
+ */
+class ShelfCollectionStore internal constructor(
+    private val storage: ShelfCollectionStorage,
+) {
+    constructor(
+        context: Context,
+        smb: SmbClient,
+        settings: ServerSettings? = null,
+        password: String = "",
+    ) : this(
+        if (settings == null) {
+            LocalShelfCollectionStorage(context.getSharedPreferences("bookself", Context.MODE_PRIVATE), LOCAL_KEY)
+        } else {
+            ServerShelfCollectionStorage(smb, settings, password, collectionPath(settings))
+        },
+    )
+
+    /** 单测用：直接给一份服务器 sidecar 端口，不需要 Android `Context`。 */
+    internal constructor(fs: SidecarFileSystem, settings: ServerSettings, password: String) : this(
+        ServerShelfCollectionStorage(fs, settings, password, collectionPath(settings)),
+    )
+
+    private val json = Json { encodeDefaults = true; ignoreUnknownKeys = true }
+
+    suspend fun load(): List<ShelfCollection> = decode(storage.read())
 
     suspend fun create(name: String, bookKey: String? = null): List<ShelfCollection> {
         val collections = load()
         val trimmed = ShelfCollectionRules.validateName(name, collections)
-        return (collections + ShelfCollection(UUID.randomUUID().toString(), trimmed, listOfNotNull(bookKey))).also { save(it) }
+        val created = ShelfCollection(UUID.randomUUID().toString(), trimmed, listOfNotNull(bookKey))
+        return persist(collections + created, ShelfCollectionEdit.Create(created.id))
     }
 
     suspend fun delete(id: String): List<ShelfCollection> {
         val collections = load()
-        return ShelfCollectionRules.delete(collections, id).also { save(it) }
+        // 只删收藏夹本身，成员书目的文件留在书库。
+        ShelfCollectionRules.delete(collections, id)
+        return persist(collections, ShelfCollectionEdit.Delete(id))
     }
 
     suspend fun rename(id: String, newName: String): List<ShelfCollection> {
         val collections = load()
-        return ShelfCollectionRules.rename(collections, id, newName).also { save(it) }
+        val renamed = ShelfCollectionRules.rename(collections, id, newName)
+        return persist(renamed, ShelfCollectionEdit.Rename(id, renamed.first { it.id == id }.name))
     }
 
     suspend fun toggle(bookKey: String, id: String): List<ShelfCollection> {
         val collections = load()
         check(collections.any { it.id == id }) { "这个收藏夹已不存在，请刷新书库后重试。" }
-        return collections.map { collection ->
+        val adding = bookKey !in collections.first { it.id == id }.bookKeys
+        val local = collections.map { collection ->
             if (collection.id != id) collection else {
                 val keys = collection.bookKeys
-                collection.copy(bookKeys = if (bookKey in keys) keys - bookKey else keys + bookKey)
+                collection.copy(bookKeys = if (adding) keys + bookKey else keys - bookKey)
             }
-        }.also { save(it) }
+        }
+        val edit = if (adding) {
+            ShelfCollectionEdit.Add(bookKey, id)
+        } else {
+            ShelfCollectionEdit.Remove(bookKey, id)
+        }
+        return persist(local, edit)
     }
 
-    private suspend fun save(collections: List<ShelfCollection>) {
-        val encoded = json.encodeToString(collections)
-        if (settings == null) {
-            check(prefs.edit().putString(key, encoded).commit()) { "无法保存收藏夹。" }
-        } else {
-            smb.writeFile(settings, password, path, encoded.encodeToByteArray())
-        }
+    /**
+     * 写整份文件：先重读远端最新，按意图合并后再写回。
+     *
+     * 旧实现直接写本机快照：两台设备同时改、或本机另一条入口并发写时，后写的一方
+     * 会基于旧快照覆盖前一次的成员。
+     */
+    private suspend fun persist(local: List<ShelfCollection>, edit: ShelfCollectionEdit): List<ShelfCollection> {
+        val remoteText = storage.read()
+        val merged = applyCollectionEdit(local, decode(remoteText), edit)
+        storage.write(json.encodeToString(merged), backup = remoteText)
+        return merged
+    }
+
+    private fun decode(source: String?): List<ShelfCollection> =
+        if (source == null) emptyList() else json.decodeFromString(source)
+
+    companion object {
+        const val LOCAL_KEY = "bookself.localShelfCollections.v1"
+
+        fun collectionPath(settings: ServerSettings): String =
+            SmbClient.normalizePath(settings.normalizedFolderPath() + "/.bookself/collections-v1.json")
     }
 }

@@ -891,10 +891,16 @@ fun LibraryScreen(
                         isError = renameCollectionError != null,
                     )
                     Text(
-                        "原名称：《${target.name}》",
+                        "名称需为 1 至 80 个字符，且不能与其它收藏夹重名。",
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(top = 8.dp),
+                    )
+                    Text(
+                        "原名称：《${target.name}》",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 4.dp),
                     )
                     // 校验失败（空名 / 超长 / 重名）就地提示，对话框不关。
                     renameCollectionError?.let { message ->
@@ -911,7 +917,7 @@ fun LibraryScreen(
                 TextButton(
                     enabled = !collectionBusy && renameCollectionName.trim().isNotEmpty(),
                     onClick = { renameCollection(target, renameCollectionName) },
-                ) { Text(if (collectionBusy) "正在保存…" else "保存") }
+                ) { Text(if (collectionBusy) "正在保存…" else "重命名") }
             },
             dismissButton = {
                 TextButton(

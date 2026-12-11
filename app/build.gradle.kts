@@ -1,9 +1,17 @@
+import java.io.File
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
     id("org.jetbrains.kotlin.plugin.serialization")
 }
+
+// 发布签名：沿用 ~/.android/debug.keystore（与已发布的 1.1.x 同一证书，
+// SHA-256 e67f8057…5d9db2，老用户可覆盖升级）。口令是公开的 "android"，
+// keystore 本身不入库；在其他机器上若没有该文件则跳过签名，
+// assembleRelease 仍产出 unsigned 包而不是配置失败。
+val releaseKeystore = File(System.getProperty("user.home"), ".android/debug.keystore")
 
 android {
     namespace = "com.leo.bookself"
@@ -18,10 +26,22 @@ android {
         vectorDrawables { useSupportLibrary = true }
     }
 
+    signingConfigs {
+        create("release") {
+            if (releaseKeystore.exists()) {
+                storeFile = releaseKeystore
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            if (releaseKeystore.exists()) signingConfig = signingConfigs.getByName("release")
         }
     }
 

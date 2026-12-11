@@ -123,6 +123,36 @@ class BookCache private constructor(
         return target
     }
 
+    /**
+     * 从本机文件流式写入缓存（导入上传成功后调用）。语义与 [store] 相同：
+     * 先写唯一临时文件、原子替换、失败清理；整本书不读进内存。
+     */
+    @Throws(IOException::class)
+    fun storeFile(source: File, key: String, fileExtension: String): File {
+        if (!source.isFile) throw IOException("本机文件不存在")
+        if (source.length() <= 0) throw IOException("空文件不能写入缓存")
+        ensureDirs()
+        val target = fileFor(key, fileExtension)
+        val temp = File(tmpDir, target.name + "-" + System.nanoTime() + ".tmp")
+        try {
+            source.inputStream().use { input ->
+                temp.outputStream().use { output ->
+                    input.copyTo(output, bufferSize = 256 * 1024)
+                }
+            }
+            if (temp.length() <= 0) throw IOException("缓存写入失败")
+            try {
+                Files.move(temp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            } catch (e: IOException) {
+                throw IOException("缓存写入失败", e)
+            }
+        } finally {
+            if (temp.exists()) temp.delete()
+        }
+        evict(preserving = setOf(target))
+        return target
+    }
+
     /** Cache hit refreshes lastModified (LRU touch) and returns the file. */
     fun cachedFile(key: String, fileExtension: String, touch: Boolean = true): File? {
         val file = fileFor(key, fileExtension)

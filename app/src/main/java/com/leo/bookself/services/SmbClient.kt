@@ -1,8 +1,10 @@
 package com.leo.bookself.services
 
 import com.hierynomus.msdtyp.AccessMask
+import com.hierynomus.mserref.NtStatus
 import com.hierynomus.msfscc.FileAttributes
 import com.hierynomus.msfscc.fileinformation.FileIdBothDirectoryInformation
+import com.hierynomus.mssmb2.SMBApiException
 import com.hierynomus.mssmb2.SMB2CreateDisposition
 import com.hierynomus.mssmb2.SMB2ShareAccess
 import com.hierynomus.smbj.SMBClient
@@ -15,13 +17,17 @@ import com.hierynomus.smbj.share.DiskShare
 import com.leo.bookself.model.ServerSettings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
-class SmbError(message: String, cause: Throwable? = null) : IOException(message, cause)
+open class SmbError(message: String, cause: Throwable? = null) : IOException(message, cause)
+
+/** 服务器上目标路径已存在（FILE_CREATE 冲突）。调用方据此保留本机书并提示，绝不覆盖。 */
+class SmbFileExistsError(val path: String) : SmbError("服务器上已有同名文件：$path")
 
 data class RemoteEntry(
     val name: String,
@@ -75,6 +81,31 @@ internal fun Throwable.isStaleShareError(): Boolean {
     while (cause != null) {
         if (cause is SMBRuntimeException &&
             cause.message.orEmpty().contains(STALE_SHARE_MESSAGE_SUFFIX, ignoreCase = true)
+        ) {
+            return true
+        }
+        cause = cause.cause
+    }
+    return false
+}
+
+/**
+ * 异常链里是否有「同名目标已存在」（STATUS_OBJECT_NAME_COLLISION）。
+ *
+ * 上传新书用 `FILE_CREATE`：服务器以原子语义拒绝覆盖已有文件。把这个状态从
+ * smbj 的异常链里识别出来，才能给用户一条明确提示（而不是笼统的「SMB 操作失败」），
+ * 同时保证绝不覆盖服务器上的同名书。
+ */
+internal fun Throwable.isNameCollision(): Boolean {
+    var cause: Throwable? = this
+    while (cause != null) {
+        if (cause is SMBApiException && cause.status == NtStatus.STATUS_OBJECT_NAME_COLLISION) {
+            return true
+        }
+        // 个别服务器/传输层会把状态只带在消息里（没有 SMBApiException 类型），
+        // 认这段标准状态名即可；不会把普通网络错误误判成「同名」。
+        if (cause is SMBRuntimeException &&
+            cause.message.orEmpty().contains("STATUS_OBJECT_NAME_COLLISION", ignoreCase = true)
         ) {
             return true
         }
@@ -379,6 +410,62 @@ class SmbClient : SidecarFileSystem {
 
     override suspend fun writeFile(settings: ServerSettings, password: String, path: String, bytes: ByteArray) =
         withShare(settings, password) { share -> writeBytesInternal(share, smbPath(path), bytes) }
+
+    /**
+     * 流式上传一本**新书**：`FILE_CREATE` 语义 —— 目标已存在时抛出 [SmbFileExistsError]，
+     * 绝不覆盖服务器上的同名文件（导入的「同名冲突」保护靠这个原子性，而不是先
+     * `exists()` 再写，避免两步之间被另一台设备抢先）。
+     *
+     * 整本书不读进内存：本机文件 → SMB OutputStream 流式复制。写入失败会尽力删掉
+     * 自己刚创建出来的半份文件；若冲突/写入发生在 openFile 之前，则不会误删别人的文件。
+     *
+     * @return 服务器确认的文件字节数（与调用方传入的本机文件大小比对，防止短写）。
+     */
+    suspend fun uploadNewFile(
+        settings: ServerSettings,
+        password: String,
+        path: String,
+        source: File,
+    ): Long = withShare(settings, password) { share ->
+        val target = smbPath(path)
+        mkdirsInternal(share, target.substringBeforeLast('\\', ""))
+        val file = try {
+            share.openFile(
+                target,
+                setOf(AccessMask.GENERIC_WRITE),
+                null,
+                SMB2ShareAccess.ALL,
+                SMB2CreateDisposition.FILE_CREATE,
+                null,
+            )
+        } catch (e: Exception) {
+            // 只把「目标已存在」翻译成业务错误；其它失败保留原始异常（会被 withShare
+            // 统一包成 SmbError 并按需要重连）。
+            if (e.isNameCollision()) throw SmbFileExistsError(path)
+            throw e
+        }
+        val expected = source.length()
+        var completed = false
+        try {
+            file.use { handle ->
+                handle.outputStream.use { output ->
+                    source.inputStream().use { input ->
+                        input.copyTo(output, bufferSize = 256 * 1024)
+                    }
+                }
+            }
+            val written = share.getFileInformation(target).standardInformation.endOfFile
+            if (written != expected) {
+                throw SmbError("服务器写入不完整：$written / $expected 字节")
+            }
+            completed = true
+            written
+        } finally {
+            // 半份文件是下次导入的「同名冲突」来源，写入失败时尽量清掉；清理失败不影响
+            // 原始异常上抛，用户仍会收到「已保留本机书」的提示。
+            if (!completed) runCatching { share.rm(target) }
+        }
+    }
 
     /**
      * 小文件原子写：先刷新 `.bak`（默认取当前主文件整份；调用方可传 `backupBytes`

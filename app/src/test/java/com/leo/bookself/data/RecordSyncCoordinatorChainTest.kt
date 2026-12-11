@@ -113,6 +113,10 @@ class RecordSyncCoordinatorChainTest {
         var tombstoned = false
         /** 墓碑判定被读了几次：用来等「后台补推确实走到了闸门」。 */
         var tombstoneReads = 0
+        /** 墓碑文件 mtime（epoch ms）；null = 服务器没提供 / 拿不到 → 回退永久压制。 */
+        var tombstoneMtime: Long? = null
+        var tombstoneMtimeReads = 0
+        var deletes = 0
         var gate: CompletableDeferred<Unit>? = null
         val saveStarted = CompletableDeferred<Unit>()
         /** 让远端读挂住：验证其它写路径（退出 flush）是否被 bookLock 串行化。 */
@@ -129,6 +133,18 @@ class RecordSyncCoordinatorChainTest {
         override suspend fun isTombstone(bookKey: String): Boolean {
             tombstoneReads += 1
             return tombstoned
+        }
+
+        override suspend fun tombstoneModifiedAt(bookKey: String): Long? {
+            tombstoneMtimeReads += 1
+            return tombstoneMtime
+        }
+
+        override suspend fun deleteRecord(bookKey: String): Boolean {
+            deletes += 1
+            current = null
+            tombstoned = true
+            return true
         }
 
         override suspend fun saveRecord(input: BookRecord) {
@@ -169,12 +185,14 @@ class RecordSyncCoordinatorChainTest {
         modified: Long? = null,
         scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
         touchMirror: ((File) -> Boolean)? = null,
+        deleteLocal: (String) -> Unit = {},
     ): RecordSyncCoordinator {
         val runtime = RecordSyncRuntime(
             filesDir = root,
             prefs = FakeSharedPreferences(),
             loadLocal = { null },
             saveLocal = { true },
+            deleteLocal = deleteLocal,
             currentSettings = { settings },
             profiles = { listOf(settings) },
             passwordFor = { "" },
@@ -706,6 +724,9 @@ class RecordSyncCoordinatorChainTest {
      * P2-5 残遗（实测复现）：墓碑只拦开书首推时，`pushAllPending`（启动 + 每 3 分钟）会
      * 把本机 0.5 按「远端无记录」推回去，saves=1、tombstoned=false。闸门统一后：
      * 0 次远端写、墓碑保持 true，本机内容保留（镜像 + pending）但不推进基线。
+     *
+     * 一次性压制：墓碑 mtime（2026-01-10）晚于本机镜像 updatedAt（2026-01-02），
+     * 属于删除前的旧副本，即使没有 pending 也必须继续压制。
      */
     @Test
     fun pushAllPending_tombstonedRecord_doesNotReviveDeletedRecord() = runBlocking {
@@ -713,7 +734,10 @@ class RecordSyncCoordinatorChainTest {
         val base = rec(0.3, 3, "2026-01-01T00:00:00Z")
         val mirror = rec(0.5, 5, "2026-01-02T00:00:00Z")
         seed(root, base, mirror, mirrorNewerThanBaseline = true)
-        val remote = MemoryRemote(null).apply { tombstoned = true }
+        val remote = MemoryRemote(null).apply {
+            tombstoned = true
+            tombstoneMtime = Instant.parse("2026-01-10T00:00:00Z").toEpochMilli()
+        }
         val coordinator = coordinator(root, remote)
 
         val summary = coordinator.pushAllPending(listOf(book()))
@@ -721,6 +745,7 @@ class RecordSyncCoordinatorChainTest {
         assertEquals("墓碑不能被后台补推复活", 0, remote.saves)
         assertEquals(0, summary.pushed)
         assertTrue("墓碑状态保持（不复活）", remote.tombstoned)
+        assertEquals("必须实际读取墓碑 mtime 才能判一次性压制", 1, remote.tombstoneMtimeReads)
         // 本机这一页不丢：镜像原位保留，并落一份 pending 供进程被杀后恢复。
         assertEquals(0.5, readMirror(root)!!.progress, 0.0)
         assertEquals(0.5, meta(root).readPending(bookKey)!!.record.progress, 0.0)
@@ -778,6 +803,104 @@ class RecordSyncCoordinatorChainTest {
         assertEquals(0.3, remote.current!!.progress, 0.0)
         assertEquals(3, remote.current!!.page)
         assertFalse(remote.tombstoned)
+    }
+
+    /**
+     * 一次性压制：墓碑 + **旧 pending**（updatedAt 早于墓碑 mtime）→ 继续压制。
+     * 这是「删除之前就存在的副本」，不能被当成删除后的新进度推回去。
+     */
+    @Test
+    fun pushAllPending_tombstonePendingOlderThanMtime_staysSuppressed() = runBlocking {
+        val root = tempRoot()
+        val base = rec(0.3, 3, "2026-01-01T00:00:00Z")
+        val mirror = rec(0.5, 5, "2026-01-02T00:00:00Z")
+        seed(root, base, mirror, mirrorNewerThanBaseline = true)
+        meta(root).writePending(
+            bookKey,
+            PendingEdit(rec(0.5, 5, "2026-01-02T00:00:00Z"), "断网暂存", "2026-01-02T00:00:00Z"),
+        )
+        val remote = MemoryRemote(null).apply {
+            tombstoned = true
+            tombstoneMtime = Instant.parse("2026-01-10T00:00:00Z").toEpochMilli()
+        }
+        val coordinator = coordinator(root, remote)
+
+        val summary = coordinator.pushAllPending(listOf(book()))
+
+        assertEquals("旧 pending 不能复活删除", 0, remote.saves)
+        assertEquals(0, summary.pushed)
+        assertTrue(remote.tombstoned)
+        // 压制后 pending 仍保留内容自身的 updatedAt；下一次用户读到更晚进度才可能重建。
+        assertEquals(
+            "2026-01-02T00:00:00Z",
+            meta(root).readPending(bookKey)!!.record.updatedAt,
+        )
+        assertEquals(0.3, meta(root).readBaseline(bookKey)!!.progress, 0.0)
+    }
+
+    /**
+     * 一次性压制：墓碑 + **新 pending**（updatedAt 晚于墓碑 mtime + 2 秒容忍）→
+     * 删除之后用户又重新读出了进度，允许覆盖墓碑重建记录；远端非空、progress 正确，
+     * baseline 推进、pending 清空。
+     */
+    @Test
+    fun prepareOnOpen_tombstonePendingNewerThanMtime_rebuildsRecord() = runBlocking {
+        val root = tempRoot()
+        val base = rec(0.3, 3, "2026-01-01T00:00:00Z")
+        val mirror = rec(0.55, 5, "2026-01-20T00:00:00Z")
+        seed(root, base, mirror, mirrorNewerThanBaseline = true)
+        meta(root).writePending(
+            bookKey,
+            PendingEdit(rec(0.55, 5, "2026-01-20T00:00:00Z"), "断网暂存", "2026-01-20T00:00:00Z"),
+        )
+        val remote = MemoryRemote(null).apply {
+            tombstoned = true
+            tombstoneMtime = Instant.parse("2026-01-10T00:00:00Z").toEpochMilli()
+        }
+        val coordinator = coordinator(root, remote)
+
+        val outcome = coordinator.prepareOnOpen(book())
+
+        assertTrue("删除后新进度必须允许重建", outcome is SyncOutcome.Synchronized)
+        assertTrue((outcome as SyncOutcome.Synchronized).wroteRemote)
+        assertEquals(1, remote.saves)
+        assertFalse("墓碑被覆盖，记录已重建", remote.tombstoned)
+        assertEquals(0.55, remote.current!!.progress, 0.0)
+        assertEquals(5, remote.current!!.page)
+        assertEquals(0.55, meta(root).readBaseline(bookKey)!!.progress, 0.0)
+        assertNull(meta(root).readPending(bookKey))
+    }
+
+    /**
+     * `deleteRecord`：墓碑写成功后必须清掉本机镜像 / pending / baseline / 回退记录，
+     * 否则删除前最后一页会在墓碑 mtime 之后被当成新进度重建。
+     */
+    @Test
+    fun deleteRecord_clearsLocalMirrorPendingAndBaseline() = runBlocking {
+        val root = tempRoot()
+        val base = rec(0.3, 3, "2026-01-01T00:00:00Z")
+        val mirror = rec(0.5, 5, "2026-01-02T00:00:00Z")
+        seed(root, base, mirror, mirrorNewerThanBaseline = true)
+        meta(root).writePending(
+            bookKey,
+            PendingEdit(rec(0.5, 5, "2026-01-02T00:00:00Z"), "断网暂存", "2026-01-02T00:00:00Z"),
+        )
+        var deletedLocal: String? = null
+        val remote = MemoryRemote(base)
+        val coordinator = coordinator(root, remote, deleteLocal = { deletedLocal = it })
+
+        assertTrue("墓碑写入成功时 deleteRecord 应返回 true", coordinator.deleteRecord(book()))
+
+        assertEquals(1, remote.deletes)
+        assertTrue("远端已写墓碑", remote.tombstoned)
+        assertNull("镜像必须清掉", readMirror(root))
+        assertNull("pending 必须清掉", meta(root).readPending(bookKey))
+        assertNull("baseline 必须清掉", meta(root).readBaseline(bookKey))
+        assertEquals("回退记录也要清", "book-1", deletedLocal)
+        // 清完后后台扫描不应再把旧副本当成待推送进度。
+        val summary = coordinator.pushAllPending(listOf(book()))
+        assertEquals(0, summary.pushed)
+        assertEquals(0, remote.saves)
     }
 
     /**

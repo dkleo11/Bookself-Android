@@ -75,6 +75,20 @@ class RecordSyncCoordinatorTest {
             // expected
         }
         assertEquals(0, fake.tombstoneReads)
+        try {
+            remote.tombstoneModifiedAt("key")
+            fail("切换服务器后不应读取墓碑 mtime")
+        } catch (_: IllegalStateException) {
+            // expected
+        }
+        assertEquals(0, fake.tombstoneMtimeReads)
+        try {
+            remote.deleteRecord("key")
+            fail("切换服务器后不应写删除墓碑")
+        } catch (_: IllegalStateException) {
+            // expected
+        }
+        assertEquals(0, fake.deletes)
     }
 
     @Test
@@ -89,6 +103,11 @@ class RecordSyncCoordinatorTest {
         fake.tombstone = true
         assertTrue("墓碑判定必须转发到底层", remote.isTombstone("key"))
         assertEquals(1, fake.tombstoneReads)
+        fake.tombstoneMtime = 123_456L
+        assertEquals("墓碑 mtime 必须转发到底层", 123_456L, remote.tombstoneModifiedAt("key"))
+        assertEquals(1, fake.tombstoneMtimeReads)
+        assertTrue("删除墓碑必须转发到底层", remote.deleteRecord("key"))
+        assertEquals(1, fake.deletes)
     }
 
     /**
@@ -135,10 +154,25 @@ class RecordSyncCoordinatorTest {
 
         var tombstone = false
         var tombstoneReads = 0
+        var tombstoneMtime: Long? = null
+        var tombstoneMtimeReads = 0
+        var deletes = 0
 
         override suspend fun isTombstone(bookKey: String): Boolean {
             tombstoneReads++
             return tombstone
+        }
+
+        override suspend fun tombstoneModifiedAt(bookKey: String): Long? {
+            tombstoneMtimeReads++
+            return tombstoneMtime
+        }
+
+        override suspend fun deleteRecord(bookKey: String): Boolean {
+            deletes++
+            tombstone = true
+            current = null
+            return true
         }
     }
 

@@ -29,7 +29,9 @@ import com.leo.bookself.services.SidecarStore
 import com.leo.bookself.services.SmbClient
 import com.leo.bookself.services.SyncConflict
 import com.leo.bookself.services.SyncOutcome
+import com.leo.bookself.services.TOMBSTONE_REBUILD_TOLERANCE_MS
 import com.leo.bookself.services.TOMBSTONE_SUPPRESSED_REASON
+import com.leo.bookself.services.clearRecord
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -84,6 +86,8 @@ internal class RecordSyncRuntime(
     val logE: (String, Throwable?) -> Unit = { message, error ->
         runCatching { android.util.Log.e("Bookself", message, error) }
     },
+    /** 删除本机回退记录（`Records/<bookId>.json`）。默认 no-op：单测运行时无需实现。 */
+    val deleteLocal: (bookId: String) -> Unit = {},
 )
 
 /**
@@ -174,6 +178,7 @@ class RecordSyncCoordinator internal constructor(
                 prefs = app.getSharedPreferences("bookself", Context.MODE_PRIVATE),
                 loadLocal = { bookId -> local.loadRecord(bookId) },
                 saveLocal = { record -> local.saveRecord(record) },
+                deleteLocal = { bookId -> local.deleteRecord(bookId) },
                 currentSettings = { settingsStore.settings },
                 profiles = { settingsStore.profiles },
                 passwordFor = { settings -> settingsStore.passwordFor(settings) },
@@ -676,8 +681,17 @@ class RecordSyncCoordinator internal constructor(
             return SyncOutcome.Synchronized(adopted.record, wroteRemote = false)
         }
 
-        // 服务器上没有这本书的记录。先判墓碑：记录文件存在但内容为空（deleteRecord 的
-        // 删除语义）。按「无记录」首推会把本机进度写回去，等于复活一条被删除的记录。
+        // 服务器上没有这本书的记录。先读本机副本：墓碑是「一次性压制」还是一次重建，
+        // 取决于本机待推送记录的 updatedAt 是否晚于墓碑 mtime。
+        val (pending, mirror) = withContext(Dispatchers.IO) {
+            val pendingNow = runCatching { meta.readPending(key) }.getOrNull()
+            val mirrorNow = readMirror(namespace, key)
+                ?: runCatching { runtime.loadLocal(book.id) }.getOrNull()
+            pendingNow to mirrorNow
+        }
+
+        // 先判墓碑：记录文件存在但内容为空（deleteRecord 的删除语义）。按「无记录」首推
+        // 会把本机旧进度写回去，等于复活一条被删除的记录。
         // 判不了（远端异常/旧 fake）才退回旧行为，并在报告里注明风险。
         val tombstoned = try {
             withContext(Dispatchers.IO) {
@@ -690,20 +704,83 @@ class RecordSyncCoordinator internal constructor(
             false
         }
         if (tombstoned) {
-            runtime.logW("服务器上这本书的记录已删除（墓碑空文件），本次不首推本机进度：$key", null)
-            // null → 阅读器退回本机副本展示；不写 pending、不推送，墓碑保持删除状态。
-            return null
+            val tombstoneMillis = try {
+                withContext(Dispatchers.IO) {
+                    bookLock(book.id).withLock { remoteClient.tombstoneModifiedAt(key) }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                runtime.logW("打开书读取墓碑 mtime 失败：${e.message}", e)
+                null
+            }
+            val local = localRecordsForOpen(pending?.record, mirror)
+            val localMillis = iso8601Parse(local?.updatedAt)?.toEpochMilli()
+            // mtime 拿不到 / 本机没有可解析的时间 → 没证据，保守压制（不复活删除）。
+            val rebuild = tombstoneMillis != null && localMillis != null &&
+                localMillis > tombstoneMillis + TOMBSTONE_REBUILD_TOLERANCE_MS
+            if (!rebuild) {
+                runtime.logW("服务器上这本书的记录已删除（墓碑），本机副本不晚于墓碑 mtime，本次不首推：$key", null)
+                // null → 阅读器退回本机副本展示；不写 pending、不推送，墓碑保持删除状态。
+                return null
+            }
+            runtime.logW("本机进度晚于墓碑 mtime（删除后重新阅读），允许覆盖重建：$key", null)
         }
 
         // 服务器上没有这本书的记录：本机是唯一副本，有内容就沿用原同步路径把它推上去。
-        val (pending, mirror) = withContext(Dispatchers.IO) {
-            val pendingNow = runCatching { meta.readPending(key) }.getOrNull()
-            val mirrorNow = readMirror(namespace, key)
-                ?: runCatching { runtime.loadLocal(book.id) }.getOrNull()
-            pendingNow to mirrorNow
-        }
         if (pending == null && !hasBody(mirror)) return null
         return syncNow(book, automatic = true)
+    }
+
+    /**
+     * 删除服务器书阅读记录：先写远端墓碑，再把本机镜像 / pending / baseline / 回退记录
+     * 一并清掉。
+     *
+     * 为什么必须清本机副本：只写墓碑的话，删除前最后一页还留在 mirror/pending 里，
+     * 下一轮同步在墓碑 mtime 之后会把它当成「删除后重新读出的新进度」覆盖重建，删除
+     * 等于没删。
+     *
+     * 远端墓碑写失败时不清本机副本：否则既没有墓碑，也没有本机唯一副本，进度直接丢。
+     * @return true 仅当墓碑写成功且本机副本已清。
+     */
+    suspend fun deleteRecord(book: Book): Boolean {
+        val settings = runtime.currentSettings()
+        if (!settings.isConfigured) return false
+        val namespace = namespaceOf(settings) ?: return false
+        val key = keyFor(book) ?: return false
+        val remote = ServerScopedRemote(
+            runtime.remoteFor(settings, runtime.passwordFor(settings)),
+            isSameServer = { runtime.currentSettings().isConfigured && namespaceOf() == namespace },
+            changedMessage = "服务器配置已切换，本次未删除",
+        )
+        val deleted = withContext(Dispatchers.IO) {
+            bookLock(book.id).withLock {
+                val written = try {
+                    remote.deleteRecord(key)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    runtime.logW("删除阅读记录：写远端墓碑失败：${e.message}", e)
+                    false
+                }
+                if (written) {
+                    // 顺序：镜像 → pending/baseline → 本机回退记录。清完前不会再有读者
+                    // 读到旧副本；bookLock 保证与在途同步 / pull 的写序不交叉。
+                    deleteMirror(namespace, key)
+                    metaFor(namespace).clearRecord(key)
+                    runtime.deleteLocal(book.id)
+                }
+                written
+            }
+        }
+        if (!deleted) return false
+        synchronized(guard) {
+            queued.remove(book.id)
+            flushNow.remove(book.id)
+            debounceSignals[book.id]?.trySend(Unit)
+        }
+        _ui.update { it - book.id }
+        return true
     }
 
     /**
@@ -1209,7 +1286,11 @@ class RecordSyncCoordinator internal constructor(
             changedMessage = "服务器配置已切换，本次未写入",
         )
         val meta = metaFor(namespace)
-        val syncer = BookRecordSyncer(remote, meta)
+        val syncer = BookRecordSyncer(
+            remote,
+            meta,
+            logW = { message, error -> runtime.logW(message, error) },
+        )
 
         var local = prepared
         var outcome = attempt(syncer, bookKey, local, choice, localTrusted)
@@ -1395,6 +1476,19 @@ class RecordSyncCoordinator internal constructor(
             }
         }
         return written
+    }
+
+    /** 删除本机镜像（与 [writeMirror] 共用同一把按文件锁，避免与在途写入交叉）。 */
+    private suspend fun deleteMirror(namespace: String, bookKey: String): Boolean {
+        val file = mirrorFile(namespace, bookKey)
+        val lock = synchronized(guard) {
+            mirrorLocks.getOrPut(file.absolutePath) { Mutex() }
+        }
+        return lock.withLock {
+            withContext(Dispatchers.IO) {
+                runCatching { !file.exists() || file.delete() }.getOrDefault(false)
+            }
+        }
     }
 
     private suspend fun saveMirror(
@@ -1602,5 +1696,17 @@ internal class ServerScopedRemote(
     override suspend fun isTombstone(bookKey: String): Boolean {
         if (!isSameServer()) throw IllegalStateException(changedMessage)
         return store.isTombstone(bookKey)
+    }
+
+    /** 墓碑 mtime（一次性压制判据）同样只能读发起同步时那台服务器。 */
+    override suspend fun tombstoneModifiedAt(bookKey: String): Long? {
+        if (!isSameServer()) throw IllegalStateException(changedMessage)
+        return store.tombstoneModifiedAt(bookKey)
+    }
+
+    /** 删除墓碑写入同样要过闸门：配置切走后不能把旧服务器删掉。 */
+    override suspend fun deleteRecord(bookKey: String): Boolean {
+        if (!isSameServer()) throw IllegalStateException(changedMessage)
+        return store.deleteRecord(bookKey)
     }
 }

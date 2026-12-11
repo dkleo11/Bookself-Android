@@ -6,6 +6,21 @@ import kotlinx.serialization.json.Json
 import java.io.File
 
 /**
+ * 删除这本书的全部本机同步副本：基线 + pending。
+ *
+ * 镜像由 `RecordSyncCoordinator.deleteRecord` 在同一把 bookLock 内清掉。只写远端墓碑
+ * 不清本机，会让删除前最后一页留在 mirror/pending 里；墓碑 mtime 之后它会被当成
+ * 「删除后又读出的新进度」覆盖重建，删除等于失效。
+ *
+ * 用扩展函数而不是改 `LocalRecordStore.kt` 里的类定义：实现只用两个公开清理方法，
+ * 放在这个名字相符的文件里即可，避免把删除语义拆到无关的本机记录文件。
+ */
+fun FileSyncMetaStore.clearRecord(bookKey: String) {
+    clearBaseline(bookKey)
+    clearPending(bookKey)
+}
+
+/**
  * P1-1：打开书采纳服务器记录前的「本机覆盖前备份」。
  *
  * 单独一个存储，不实现 [SyncMetaStore]，也不放在 `base/`、`pending/`、`mirror/` 任何一个

@@ -311,3 +311,110 @@ export ANDROID_HOME=$HOME/Library/Android/sdk
   仍会读一次墓碑判定；这是「本机内容不丢、远端不复活」的取舍，未新增墓碑持久标记/清理策略。
 - `open-backup` 无清理、备份不可自助恢复、`publishAdoptedState` 的 UI 竞态（复检 P2-2/P2-3/P2-4）
   不在本次白名单范围，维持原状。
+
+## 产品决策：墓碑从「永久压制」改为「一次性压制」（2026-12-11 10:36–10:47）
+
+用户决策：删除墓碑不再永久压制本机副本——**删除之后用户又重新读出的新进度应允许覆盖
+墓碑重建记录；删除之前留下的旧副本继续压制**。目标是解决「删除后重新拿起这本书读了几页，
+进度却被墓碑永久挡住，只能等另一台设备先建记录」的问题。
+
+### 语义
+
+`BookRecordSyncer.runSync` 的统一 Push 闸门（`plan is SyncPlan.Push && remoteNow == null &&
+isRemoteTombstone`）改成按时间判定：
+
+| 条件 | 行为 |
+|---|---|
+| 本机待推送记录 `updatedAt > 墓碑 mtime + 2s` | 允许 Push：覆盖墓碑、重建远端记录，推进 baseline |
+| `updatedAt <= 墓碑 mtime + 2s`（含相等） | 继续压制：不写远端、不推进 baseline、本机镜像 + pending 保留 |
+| 墓碑 mtime 拿不到（服务器未提供 / 列目录失败 / 文件已消失） | 回退永久压制并写日志（没有证据就不复活删除） |
+| 本机 `updatedAt` 无法解析 | 回退永久压制并写日志 |
+| 远端文件缺失（非墓碑） | 仍按新书首推（`isTombstone` 的 not-found=false 语义不变） |
+
+「本机待推送记录」取 `mergePendingIntoLocal` 之后的那份：磁盘镜像、pending、队列三者
+按原有规则合并，因此旧 pending 和新镜像不会互相遮盖。
+
+### 实现
+
+- **`SidecarRemote.tombstoneModifiedAt(bookKey): Long?`**（默认 null）：`SidecarStore` 实现为
+  列 `records` 父目录、按 `fileNameFor(bookKey)` 匹配 `RemoteEntry.modified`（epoch ms，
+  来自 smbj `lastWriteTime`）。不做额外 `stat`，复用 `SmbClient.list`。
+- **`SidecarRemote.deleteRecord(bookKey): Boolean`**（默认 false）：`SidecarStore` 写空文件并
+  返回是否成功。写墓碑失败时不返回成功，协调器据此**不清本机副本**（否则既没墓碑也没
+  唯一副本）。
+- **`BookRecordSyncer.allowsTombstoneRebuild`**：严格 `>` 比较；mtime / updatedAt 缺失或
+  读取异常一律 false（保守压制），异常路径走新增的 `logW` 诊断口（协调器传 `runtime.logW`，
+  单测默认静默）。
+- **`RecordSyncCoordinator.prepareOnOpen`**：原来「墓碑一律 return null」改为同一判据：
+  本机可推送记录晚于墓碑 mtime + 2s → 继续走首推路径（`syncNow`）；否则 return null 并
+  日志「本机副本不晚于墓碑 mtime」。
+- **`RecordSyncCoordinator.deleteRecord(book)`**：先写远端墓碑（经 `ServerScopedRemote`
+  服务器身份闸门），成功后在同一把 `bookLock` 内清本机镜像 → pending/baseline →
+  `Records/<bookId>.json` 回退记录，再清内存队列并移除 UI 状态。
+- **`FileSyncMetaStore.clearRecord(bookKey)`**：新增扩展函数（`services/FileSyncMetaStore.kt`），
+  清 baseline + pending；镜像由协调器的 `deleteMirror` 用同一把按文件锁删除。
+- **`ServerScopedRemote`**：`tombstoneModifiedAt` / `deleteRecord` 同样过「服务器没被切走」闸门。
+
+### 新增/调整测试（净增 7）
+
+`RecordSyncCoreTest`（+4，22 → 26）：
+
+| 用例 | 断言 |
+|---|---|
+| `tombstoneOlderLocal_isSuppressedWithoutRemoteWrite` | 墓碑 mtime 2026-01-10 + 本机 2026-01-02 → suppressed、`saveCount=0`、无 baseline、pending 保留 0.5 |
+| `tombstoneLocalAtToleranceBoundary_isStillSuppressed` | 恰好 `mtime+2s` 不算更新（严格大于才放行） |
+| `tombstoneNewerLocal_rebuildsRemoteRecord` | 本机 2026-01-20 → Push、`saveCount=1`、远端非空 0.55、baseline 0.55、墓碑被覆盖 |
+| `tombstoneMtimeUnavailable_fallsBackToSuppressionAndLogs` | `tombstoneModifiedAt` 抛 IO → suppressed、0 写、日志含「永久压制」 |
+
+`RecordSyncCoordinatorChainTest`（+3，36 → 39）：
+
+| 用例 | 断言 |
+|---|---|
+| `pushAllPending_tombstonePendingOlderThanMtime_staysSuppressed` | 墓碑 + 旧 pending → 0 写、pending 保留原 `updatedAt` 2026-01-02、baseline 仍 0.3 |
+| `prepareOnOpen_tombstonePendingNewerThanMtime_rebuildsRecord` | 墓碑 + 新 pending 2026-01-20 → 开书 Synchronized/wroteRemote、远端 0.55/第 5 页、baseline 推进、pending 清空、墓碑消失 |
+| `deleteRecord_clearsLocalMirrorPendingAndBaseline` | `deleteRecord` 后镜像/pending/baseline 全不存在、本机回退记录被删；随后 `pushAllPending` 0 推送 0 写 |
+
+原 `pushAllPending_tombstonedRecord_doesNotReviveDeletedRecord` 补上墓碑 mtime（2026-01-10 >
+镜像 2026-01-02），由「mtime 缺失回退」升级为「墓碑 + 无 pending 的旧副本」显式用例；
+`prepareOnOpen_tombstonedRecord_doesNotPushLocalBack` 保持 mtime 缺失，继续覆盖 fallback 分支。
+`RecordSyncCoordinatorTest` 增加 `ServerScopedRemote` 对 `tombstoneModifiedAt` / `deleteRecord`
+的闸门与转发断言。
+
+### 验证（本次全量重跑）
+
+```bash
+cd /Users/leo/Desktop/.bookself-wt/android-progress
+export JAVA_HOME=$(cat ~/.android-java-home-x64)
+export ANDROID_HOME=$HOME/Library/Android/sdk
+./gradlew :app:testDebugUnitTest :app:assembleDebug --console=plain --rerun-tasks
+```
+
+- `BUILD SUCCESSFUL in 55s`，`41 actionable tasks: 41 executed`。
+- JUnit：`suites=89 tests=707 failures=0 errors=0 skipped=1`（700 → 707，净增 7）；
+  唯一 skip 仍是需真实 NAS 的 `NasInteropTest.readIosRecordAndWriteBackOverSmb`。
+- 重点套件：`RecordSyncCoordinatorChainTest 39/0/0`（36 → 39）、
+  `RecordSyncCoreTest 26/0/0`（22 → 26）、`RecordSyncCoordinatorTest 10/0/0`、
+  `FileSyncMetaStoreTest 6/0/0`。
+- APK：`app/build/outputs/apk/debug/app-debug.apk`，35,730,994 bytes。
+
+### 时钟偏差限制（必须知悉）
+
+判据跨两个时钟：本机 pending 的 `updatedAt` 来自**手机时钟**，墓碑 mtime 来自**服务器时钟**。
+`+2s` 只吸收正常 NTP 抖动，不能消除真实偏差：
+
+- **手机时钟慢于服务器超过 2s**：删除后真实的新进度可能仍被判为旧副本 → 继续压制。
+  本机内容不丢（镜像 + pending 保留），但要等手机时钟追上，或用户读到更晚时间点才会重建。
+- **手机时钟快于服务器超过 2s**：删除前的旧副本可能被误判为「删除后的新进度」→ 覆盖墓碑
+  重建，删除失效。概率低于前者（需要旧副本刚好落在偏差窗口内且仍被同步触发），但存在。
+- 两端时间都可解析且墓碑 mtime 缺失时一律压制，不会因时间未知而复活删除。
+
+### 仍存边界
+
+- `RecordSyncCoordinator.deleteRecord` 已实现并测试，但当前 app 没有「删除服务器书记录」的
+  UI/仓库入口，本次未接线（白名单外）；将来接删除书的入口时应调用它，而不是只写
+  `SidecarStore.deleteRecord`。
+- 判墓碑 / 读 mtime / 写远端仍是多次 SMB 往返，与「另一台设备刚删除」之间的 TOCTOU 窗口
+  存在（SMB 无 CAS）；闸门只能把窗口收窄到本次 plan 之后。
+- 压制后该书 pending 仍会长期保留（`pendingBookKeys` 计入剩余待同步），每次被动同步仍读一次
+  墓碑 + 一次目录列表；未新增墓碑持久标记 / 自动清理策略。
+- 2s 容忍是常量 `TOMBSTONE_REBUILD_TOLERANCE_MS`，未做设备间时钟校准。

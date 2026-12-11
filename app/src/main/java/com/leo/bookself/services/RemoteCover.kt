@@ -257,6 +257,55 @@ object RemoteCoverExtractor {
         return null
     }
 
+    /**
+     * 远端 EPUB 的作者：与封面同一条 range 路径（container.xml → OPF），只解析
+     * `dc:creator`，不读正文、不下载整本。读不到返回 null，调用方保持原状。
+     *
+     * 旧版从 SMB 目录建书时把作者写死成「家庭服务器」，服务器书首次刷新后由
+     * 后台补全流程用这个函数拿真实作者。
+     */
+    suspend fun authorOf(source: ByteRangeSource): String? {
+        val zip = RangeZipReader(source)
+        if (!zip.open()) return null
+        // container.xml 缺失 / 异常时，退到 zip 里任意 .opf（与封面兜底同级）。
+        val opfPath = packagePath(zip)
+            ?: zip.names.firstOrNull { it.endsWith(".opf", ignoreCase = true) }
+            ?: return null
+        val text = zip.data(opfPath)?.toString(Charsets.UTF_8) ?: return null
+        return creatorOf(text)
+    }
+
+    /** OPF 里的第一个非空 `dc:creator`（含实体反转义、去内嵌标签）；没有返回 null。 */
+    internal fun creatorOf(opfText: String): String? {
+        val matches = CREATOR_TAG.findAll(opfText)
+        for (match in matches) {
+            val text = stripTags(match.groupValues[1])
+                .let(::decodeEntities)
+                .trim()
+            if (text.isNotEmpty()) return text
+        }
+        return null
+    }
+
+    private fun stripTags(text: String): String = text.replace(Regex("<[^>]+>"), "")
+
+    private fun decodeEntities(raw: String): String {
+        var text = raw
+        text = text.replace("&lt;", "<").replace("&gt;", ">")
+        text = text.replace("&quot;", "\"").replace("&apos;", "'")
+        text = Regex("&#x([0-9a-fA-F]+);").replace(text) { match ->
+            match.groupValues[1].toIntOrNull(16)?.let { code ->
+                runCatching { String(Character.toChars(code)) }.getOrNull()
+            } ?: match.value
+        }
+        text = Regex("&#([0-9]+);").replace(text) { match ->
+            match.groupValues[1].toIntOrNull()?.let { code ->
+                runCatching { String(Character.toChars(code)) }.getOrNull()
+            } ?: match.value
+        }
+        return text.replace("&amp;", "&")
+    }
+
     /** EPUB2 `<meta name="cover" content="item-id">` → 对应图片条目 href。 */
     private fun coverHrefOf(items: List<String>, opfText: String): String? {
         val coverId = tags("meta", opfText)
@@ -308,4 +357,14 @@ object RemoteCoverExtractor {
     }
 
     private val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "gif", "webp", "bmp")
+
+    /**
+     * `<dc:creator …>…</dc:creator>`（前缀可有可无、大小写不敏感）。
+     * OPF 是 XML 片段，正则只取第一个非空 creator；不做完整 XML DOM 解析，
+     * 因为 range 读回来的只是 OPF 文本，坏 XML 也不能让整条补全流程崩。
+     */
+    private val CREATOR_TAG = Regex(
+        "<(?:[A-Za-z_][A-Za-z0-9_.-]*:)?creator(?:\\s[^>]*)?>(.*?)</(?:[A-Za-z_][A-Za-z0-9_.-]*:)?creator\\s*>",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+    )
 }

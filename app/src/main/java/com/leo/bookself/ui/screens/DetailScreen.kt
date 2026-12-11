@@ -57,6 +57,7 @@ import com.leo.bookself.design.RefDate
 import com.leo.bookself.model.Book
 import com.leo.bookself.model.BookFormat
 import com.leo.bookself.model.BookOrigin
+import com.leo.bookself.model.authorLine
 import com.leo.bookself.services.CoverStore
 import com.leo.bookself.ui.components.BookCover
 import com.leo.bookself.ui.components.HeaderCircleButton
@@ -203,7 +204,7 @@ fun DetailScreen(
                         textAlign = TextAlign.Center,
                     )
                     Text(
-                        text = current.authorText,
+                        text = authorLine(current.author, library.settingsStore.sourceNameFor(current)),
                         fontSize = 15.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center,

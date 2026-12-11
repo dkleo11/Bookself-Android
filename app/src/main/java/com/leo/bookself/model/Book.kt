@@ -16,6 +16,29 @@ enum class BookFormat { epub, pdf }
 enum class BookOrigin { local, server }
 
 /**
+ * 旧版从服务器目录建书时写死的占位作者。
+ * 只用于识别「待补全」的旧数据，绝不再作为真实作者写入或显示。
+ */
+const val LEGACY_PLACEHOLDER_AUTHOR = "家庭服务器"
+
+/** author 为空，或仍是旧版占位 → 需要从远端 EPUB 的 OPF 补全真实作者。 */
+fun needsRealAuthor(author: String): Boolean {
+    val trimmed = author.trim()
+    return trimmed.isEmpty() || trimmed == LEGACY_PLACEHOLDER_AUTHOR
+}
+
+/**
+ * 作者栏文案：有作者 → `作者-来源`；作者为空（或旧占位）→ 只显示来源，
+ * 避免出现「未知作者-服务器」/「家庭服务器-家庭服务器」。
+ *
+ * 纯函数；来源名由 `ServerSettingsStore.sourceNameFor` 解析。
+ */
+fun authorLine(author: String, sourceName: String): String {
+    val realAuthor = author.trim().takeUnless { needsRealAuthor(it) }.orEmpty()
+    return if (realAuthor.isEmpty()) sourceName else "$realAuthor-$sourceName"
+}
+
+/**
  * Mirrors the iOS `Book` model, including field names and date encoding
  * (seconds since 2001-01-01), so `library.json` remains interchangeable.
  */
@@ -75,8 +98,6 @@ data class Book(
             val percent = floor(clamped * 100 + 0.5).toInt()
             return if (percent <= 0) "<1%" else "$percent%"
         }
-
-    val authorText: String get() = author.ifEmpty { "未知作者" }
 
     companion object {
         /** Same derivation as iOS: SHA256("local|<fileName>|<byteCount>") first 16 bytes → UUID. */

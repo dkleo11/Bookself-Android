@@ -135,6 +135,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.LifecycleEventObserver
 import com.leo.bookself.data.LibraryRepository
 import com.leo.bookself.data.chooseRecordOnOpen
+import com.leo.bookself.data.shouldAutoFinish
 import com.leo.bookself.design.BooksTheme
 import com.leo.bookself.model.BookRecord
 import com.leo.bookself.model.BookHighlight
@@ -615,6 +616,10 @@ fun ReaderScreen(
         if (!userMovedPage || unavailable != null || pages.isEmpty()) return
         val progress = (index + 1).toDouble() / pages.size
         repo.markOpened(book, progress)
+        // 最后一页保存即 100%：自动标记已读完（markFinished 幂等，已读完直接返回）。
+        // 本函数只在 userMovedPage 为真时执行，恢复落页 / 重排不会触发；写入后
+        // 不再改页码，不会反向调用保存形成循环。
+        if (shouldAutoFinish(progress, book.isFinished)) repo.markFinished(book)
         val current = record ?: BookRecord(
             bookKey = if (serverBook) SidecarStore.bookKeyForRelativePath(book.remotePath.orEmpty()) else book.id,
             relativePath = book.remotePath.orEmpty(),

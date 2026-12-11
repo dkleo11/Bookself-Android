@@ -567,18 +567,31 @@ class LibraryRepository(val context: Context) {
                 finishedUpdatedAt = stamp,
             )
         } else {
-            existing.copy(
-                isFinished = true,
-                progressBeforeFinish = existing.progress,
-                progress = 1.0,
-                finishedUpdatedAt = stamp,
-            )
+            finishedBookState(existing, stamp)
         }
         update(updated, immediate = true)
         // 服务器书：用户按下按钮后立刻写 home.json（不走 3 秒翻页防抖），
         // 让另一台设备尽快看到完成状态；本机书状态仍只留本机。
         if (updated.originResolved == BookOrigin.server) {
             // 首页「已读完/继续阅读」由 home.json 派生：先本地合并一次，点击即生效。
+            publishLocalHomeIndexChange()
+            scheduleHomeSync(0)
+        }
+    }
+
+    /**
+     * 幂等的「标记为已读完」：阅读页读到 100% 自动调用，详情页按钮也可以直接调。
+     *
+     * 已读完直接返回，不重复写状态、不重复触发 home.json 同步；否则复用
+     * [toggleFinished] 的已读完分支（进度置 1.0、记录 progressBeforeFinish、
+     * 写完成时间并立即落盘）。与手动勾选共用 [finishedBookState]，两端行为一致。
+     */
+    fun markFinished(book: Book) {
+        val existing = bookById(book.id) ?: book
+        if (existing.isFinished) return
+        val updated = finishedBookState(existing, RefDate.now())
+        update(updated, immediate = true)
+        if (updated.originResolved == BookOrigin.server) {
             publishLocalHomeIndexChange()
             scheduleHomeSync(0)
         }
@@ -1706,6 +1719,30 @@ internal fun dedupeServerBooks(books: List<Book>, fallbackIdentity: String?): Li
     }
     return out.values.toList()
 }
+
+/**
+ * 「标记已读完」的纯状态迁移，[LibraryRepository.markFinished] 与
+ * [LibraryRepository.toggleFinished] 共用：
+ *  - 已读完：原样返回（同一对象），保证重复调用幂等、不覆盖完成时间与旧进度；
+ *  - 未读完：记住当前进度（progressBeforeFinish）、进度置 1.0、写完成时间。
+ */
+internal fun finishedBookState(book: Book, stamp: Double): Book {
+    if (book.isFinished) return book
+    return book.copy(
+        isFinished = true,
+        progressBeforeFinish = book.progress,
+        progress = 1.0,
+        finishedUpdatedAt = stamp,
+    )
+}
+
+/**
+ * 阅读页保存进度时是否要自动完成：只有读到 100%（`(index + 1) / pages.size`
+ * 的最后一页）且尚未标记已读完才触发。调用点仍受 `userMovedPage` 闸门保护，
+ * 恢复落页 / 重排不会误触发。
+ */
+internal fun shouldAutoFinish(progress: Double, isFinished: Boolean): Boolean =
+    !isFinished && progress.isFinite() && progress >= 1.0
 
 /** 同一本书的两条旧记录合并：元数据取较新一条，缺口用另一条补齐。 */
 internal fun richerOf(a: Book, b: Book): Book {

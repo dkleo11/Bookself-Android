@@ -59,7 +59,7 @@ Android 是同一产品的 Material 3 移植：`/Users/leo/Desktop/Bookself-Andr
 - SF Symbol → Material Icons；中文文案不变。
 - 搜索框为 40dp `BasicTextField` 包 Surface（M3 `TextField` 最小 56dp）；不放无功能麦克风。
 - 阅读器选区菜单用 Android `ActionMode`，条目保持：重点标示 / 加入笔记 / 复制 / 搜索 / 共享。
-- 字体映射：系统→sans、宋体→serif、苹方/圆体→sans（Android 无对应字体）；字距（kerning）暂不支持。
+- 字体映射：系统→sans、宋体→serif、苹方→sans（Android 无苹方，系统无衬线降级）；圆体→内置寒蝉圆黑体（Chill Round Gothic，SIL OFL 1.1）；导入字体为通用入口（TTF/OTF/TTC，接受任意合法字体，不绑定具体 family）；字距（kerning）暂不支持。
 
 ## 本轮已对齐（对应 PARITY-AUDIT）
 
@@ -188,8 +188,9 @@ adb shell am start -n com.leo.bookself/.MainActivity
   页面只观察 `StateFlow`，切页/旋转不取消、不产生孤儿书、不丢下载结果。
 - **搜索卡顿**：折叠索引在 `Dispatchers.Default` 构建一次（key 含书库来源与 `activeServerID`），
   结果用 `LazyColumn`，输入只做 O(n) contains；结果封面拉取 350ms 防抖。
-- **字体导入**：字体面板列出系统字体族 / 内置霞鹜文楷 / 用户导入字体；导入入口 `OpenDocument("*/*")`，
-  支持 TTF/OTF/TTC，读字体 name 表校验 family（只认「仓耳今楷04」等目标字体，别的字体改名冒充会被拒绝），
+- **字体导入**：字体面板列出系统字体族 / 内置霞鹜文楷 / 内置寒蝉圆黑体 / 通用「导入字体」；导入入口 `OpenDocument("*/*")`，
+  支持 TTF/OTF/TTC，读字体 name 表校验；通用导入接受任意合法字体，主界面固定显示「导入字体（已导入）」，
+  真实 family 只进日志、不显示；已导入项可「更换字体文件…」重新走 SAF picker；
   缺文件时明示「未内置 / 文件缺失」，绝不静默换字体。
 - **阅读器亮度滑杆**：改为 `mutableFloatStateOf` 受控状态，拖动即时回显；`-1`（跟随系统）映射 0.5，
   `onDispose` 恢复原亮度。
@@ -213,8 +214,8 @@ adb shell am start -n com.leo.bookself/.MainActivity
   `contentOffset`；已分页的页仍禁滚。
 - **IME 遮挡**：输入型页面统一 `EnsureImeResize()`（钉 `adjustResize`）+ `rememberImeDismiss()`
   （清焦点、主动藏 IME、请求重算 insets），墨水屏 ROM 键盘收起后不再留半屏空白。
-- **字体导入**：字体面板列出系统字体族 / 内置霞鹜文楷 / 用户导入字体；导入按字体 name 表核对 family，
-  缺文件时明示「未内置 / 文件缺失」，绝不静默换字体。
+- **字体导入**：字体面板列出系统字体族 / 内置霞鹜文楷 / 内置寒蝉圆黑体 / 通用「导入字体」；导入按字体 name 表校验，
+  通用项接受任意合法字体且主界面不显示具体 family 名；缺文件时明示「未内置 / 文件缺失」，绝不静默换字体。
 - 本轮全量单测 393 条 0 failed（1 skip，`NasInteropTest` 在未挂载/无凭据时跳过）。
 
 ## 2026-12-09 首页数据源收口（本轮）

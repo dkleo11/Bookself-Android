@@ -4,6 +4,7 @@ import com.leo.bookself.model.BookRecord
 import com.leo.bookself.model.PDFMark
 import com.leo.bookself.model.PDFPoint
 import com.leo.bookself.model.PdfMarkType
+import com.leo.bookself.model.cleanRecord
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -75,5 +76,31 @@ class PdfMarkSyncTest {
         val rec = record(mark("a"))
         assertTrue(rec.highlights.isEmpty())
         assertEquals(PdfMarkType.ink, rec.pdfMarks.single().type)
+    }
+
+    @Test
+    fun deletionTombsUnionAndSuppressMarks() {
+        val deleted = mark("gone", "2026-02-01T00:00:00Z")
+        val local = record(mark("mine", "2026-02-02T00:00:00Z")).copy(
+            pdfMarkDeletions = listOf("GONE"),
+        )
+        val remote = record(deleted, mark("theirs", "2026-01-15T00:00:00Z")).copy(
+            pdfMarkDeletions = listOf("gone", " OTHER "),
+        )
+        val merged = mergeSidecarRecordForSave(local, remote)
+        assertEquals(setOf("mine", "theirs"), merged.pdfMarks.map { it.id }.toSet())
+        assertEquals(listOf("gone", "other"), merged.pdfMarkDeletions)
+        // 墓碑清理后仍参与集合比较（否则 planner 会判「没变」而不再推送）。
+        val cleaned = cleanRecord(merged)
+        assertEquals(listOf("gone", "other"), cleaned.pdfMarkDeletions)
+        assertFalse(BookRecordSyncPlanner.collectionsEqual(cleaned, cleanRecord(local)))
+    }
+
+    @Test
+    fun cleanRecordKeepsDeletionTombsAndDropsDeadMarks() {
+        val rec = record(mark("dead"), mark("alive")).copy(pdfMarkDeletions = listOf("DEAD"))
+        val cleaned = cleanRecord(rec)
+        assertEquals(listOf("alive"), cleaned.pdfMarks.map { it.id })
+        assertEquals(listOf("dead"), cleaned.pdfMarkDeletions)
     }
 }

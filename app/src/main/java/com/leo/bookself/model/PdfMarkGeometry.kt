@@ -284,6 +284,25 @@ fun pdfPageForProgress(progress: Double, pageCount: Int): Int {
     return floor(p * pageCount - 0.5).toInt().coerceIn(0, pageCount - 1)
 }
 
+/** 打开书时按记录恢复 0 基页（与 iOS `PDFReaderProgress.pageIndex` 同判据）。
+ *
+ * `page` 是 1 基当前页，但只有「落在本 PDF 页数内**且**与 progress 自洽（±1.5 页）」
+ * 才可信：旧版把 PDF 当文本流分页/EPUB 记录混入时，页号属于另一套排版，必须按
+ * progress 兜底。越界页号绝不能夹到末页——那会把「读到一半」变成「已读完」，
+ * 退出时再把 100% 推回服务器。`progress == 0` 且 `page > 1` 同样视为污染，落第 1 页。
+ */
+fun pdfPageIndexForRecord(recordPage: Int?, progress: Double, pageCount: Int): Int {
+    if (pageCount <= 0) return 0
+    val fraction = if (progress.isFinite()) progress.coerceIn(0.0, 1.0) else 0.0
+    val progressIndex = if (fraction > 0) pdfPageForProgress(fraction, pageCount) else 0
+    val page = recordPage?.takeIf { it >= 1 } ?: return progressIndex
+    val candidate = page - 1
+    if (candidate >= pageCount) return progressIndex
+    if (fraction <= 0) return 0
+    val expected = fraction * pageCount - 1.0
+    return if (kotlin.math.abs(candidate - expected) <= 1.5) candidate else progressIndex
+}
+
 /** 拖动进度条时 x 在轨道内的位置 → 0 基页（局部坐标，clamp 0..1）。 */
 fun pdfPageForTrackX(x: Float, trackWidth: Float, pageCount: Int): Int {
     if (trackWidth <= 0f || pageCount <= 0) return 0

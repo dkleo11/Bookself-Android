@@ -189,4 +189,23 @@ class PdfMarkGeometryTest {
             assertEquals("page=$page", page, pdfPageForProgress(progress, count))
         }
     }
+
+    @Test
+    fun recordPageRestorePrefersConsistentPageThenProgress() {
+        // page 与 progress 自洽 → 信 1 基 page（实测毛主席语录：46 / 281）。
+        assertEquals(45, pdfPageIndexForRecord(46, 46.0 / 281.0, 281))
+        // page 与 progress 不自洽（旧排版 / 另一端写入）→ 按 progress 兜底。
+        assertEquals(8, pdfPageIndexForRecord(4, 0.9, 10))
+        // page 越界 → 按 progress，绝不夹到末页。
+        assertEquals(8, pdfPageIndexForRecord(99, 0.9, 10))
+        // 越界且 progress == 0 → 第 1 页（不能落末页，否则退出会推 100%）。
+        assertEquals(0, pdfPageIndexForRecord(99, 0.0, 10))
+        // 旧 Android 文本排版污染：page=356 / count=356 / progress 0 → 第 1 页。
+        assertEquals(0, pdfPageIndexForRecord(356, 0.0, 356))
+        // 没有 page 时按 progress。
+        assertEquals(3, pdfPageIndexForRecord(null, 0.4, 10))
+        assertEquals(9, pdfPageIndexForRecord(null, 1.0, 10))
+        // 已读完重读记录的 progressFromBeforeFinish 0.99 + 旧末页 page 也按 progress 走。
+        assertEquals(9, pdfPageIndexForRecord(10, 0.99, 10))
+    }
 }

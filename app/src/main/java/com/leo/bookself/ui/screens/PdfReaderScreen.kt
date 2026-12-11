@@ -93,7 +93,7 @@ import com.leo.bookself.model.PdfMarkType
 import com.leo.bookself.model.hitTestPdfMark
 import com.leo.bookself.model.iso8601Now
 import com.leo.bookself.model.nearestPdfCharIndex
-import com.leo.bookself.model.pdfPageForProgress
+import com.leo.bookself.model.pdfPageIndexForRecord
 import com.leo.bookself.model.pdfPageForTrackX
 import com.leo.bookself.model.pdfProgressForPage
 import com.leo.bookself.model.pdfSelectionRange
@@ -199,16 +199,12 @@ fun PdfReaderScreen(
         }
         service = opened
         cache = PdfPageBitmapCache(opened)
-        // PDF 页码以「进度」为准：旧版 Android 把 PDF 当文本流排版，服务器记录里的 page
+        // PDF 页码以「页号 + 进度自洽」为准：新阅读器写出的 page/progress 严格对应，
+        // 可以直接信 page；旧版 Android 把 PDF 当文本流排版，服务器记录里的 page
         // 是旧排版页号，跨版本时和真实 PDF 页数完全对不上（会出现 281/281 落在末页）。
-        // progress 是跨排版唯一稳定的标量；新阅读器写出的 page/progress 又严格对应，
-        // 两边都能落到同一页。只有 progress<=0 时才退回旧 page 字段。
-        val pageFromProgress = if (record.progress > 0.0) {
-            pdfPageForProgress(record.progress, opened.pageCount)
-        } else {
-            (record.page?.takeIf { it >= 1 }?.minus(1) ?: 0).coerceIn(0, opened.pageCount - 1)
-        }
-        initialPage = pageFromProgress
+        // 判据：page 越界或与 progress 相差 > 1.5 页 → 按 progress 兜底；
+        // progress=0 且 page>1 视为污染，落第 1 页。
+        initialPage = pdfPageIndexForRecord(record.page, record.progress, opened.pageCount)
         preparing = false
     }
 
@@ -323,8 +319,10 @@ private fun PdfReaderBody(
     }
     val deletedMarkIds = remember(markTombsKey) {
         // iOS `UUID` 写回时是大写，Android 侧统一按小写比较，避免同一条划线
-        // 因大小写不同被当成两条（并集重复 / 删除后复活）。
-        prefs.getStringSet(markTombsKey, emptySet()).orEmpty().map { it.lowercase() }.toMutableSet()
+        // 因大小写不同被当成两条（并集重复 / 删除后复活）。记录里的
+        // `pdfMarkDeletions` 与旧版本机 prefs 墓碑都要遵守。
+        val stored = prefs.getStringSet(markTombsKey, emptySet()).orEmpty()
+        (stored + initialRecord.allPdfMarkDeletions).map { it.lowercase() }.toMutableSet()
     }
     var marks by remember {
         mutableStateOf(initialRecord.pdfMarks.filterNot { it.id.lowercase() in deletedMarkIds })
@@ -358,15 +356,23 @@ private fun PdfReaderBody(
     fun persistCurrent(flush: Boolean = false, page: Int = currentPage, newMarks: List<PDFMark> = marks) {
         val index = page.coerceIn(0, pageCount - 1)
         val progress = pdfProgressForPage(index, pageCount)
+        // 删除墓碑：记录里已有的 + 本次会话删掉的，一起写进 `pdfMarkDeletions`
+        // （跨端字段名与 iOS 一致），否则另一端的并集合并会把删掉的划线带回来。
+        val markDeletions = (record.allPdfMarkDeletions + deletedMarkIds)
+            .map { it.lowercase() }
+            .filter { it.isNotBlank() }
+            .toSortedSet()
+            .toList()
         val updated = record.copy(
             page = index + 1,
             progress = progress,
             locator = "pdf:${index + 1}",
-            pdfMarks = newMarks,
+            pdfMarks = newMarks.filterNot { it.id.lowercase() in markDeletions },
+            pdfMarkDeletions = markDeletions.ifEmpty { null },
             updatedAt = iso8601Now(),
         )
         val unchanged = !flush && updated.page == record.page && updated.progress == record.progress &&
-            updated.pdfMarks == record.pdfMarks
+            updated.pdfMarks == record.pdfMarks && updated.pdfMarkDeletions == record.pdfMarkDeletions
         if (unchanged) return
         dirty = true
         record = updated

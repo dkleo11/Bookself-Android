@@ -33,6 +33,12 @@ data class BookRecord(
      * 靠 `ignoreUnknownKeys` 忽略它。
      */
     var pdfMarks: List<PDFMark> = emptyList(),
+    /**
+     * PDF 划线的删除墓碑（小写 UUID 字符串）。旧客户端不认识这个键会忽略；
+     * 合并取并集并在落库前过滤，避免「一端删掉的划线被另一端的旧副本并集复活」。
+     * Optional + 默认 null 保证旧侧车 JSON 可解码。
+     */
+    var pdfMarkDeletions: List<String>? = null,
     var updatedAt: String = iso8601Now(),
     var deviceName: String = "",
     /**
@@ -52,6 +58,7 @@ data class BookRecord(
     var footnoteOffsetVersion: String? = null,
 ) {
     val allDeletions: List<RecordDeletion> get() = deletions ?: emptyList()
+    val allPdfMarkDeletions: List<String> get() = pdfMarkDeletions ?: emptyList()
 }
 
 /** 一条删除墓碑：kind + id + 删除时刻（ISO-8601 无小数秒，与 iOS 同一线格式）。 */
@@ -152,9 +159,13 @@ fun mergeRecords(local: BookRecord, remote: BookRecord): BookRecord {
         idOf = { it.id },
         stamp = { it.createdAt },
     )
-    // PDF 划线：按 id 并集。schema 里没有墓碑，删除只在写入方生效；
-    // 同 id 两端都有时取 createdAt 较新的一份（划线不可编辑，通常只有一份）。
-    // 排序在 tieBreak 里做确定性裁决，避免同秒两端各留一份互相覆盖。
+    // PDF 划线：按 id 并集。同一个 id 两端都有时取 createdAt 较新的一份
+    // （划线不可编辑，通常只有一份）。删除用独立的 `pdfMarkDeletions` 墓碑传递：
+    // 只有并集才能让「A 端新画的线」不被「B 端的旧记录」整组覆盖；墓碑并集保证
+    // 删除不会被另一端的旧副本复活。两端字段名与语义与 iOS 逐字一致。
+    val pdfMarkDeletions = mergePdfMarkDeletions(local.pdfMarkDeletions, remote.pdfMarkDeletions)
+    merged.pdfMarkDeletions = pdfMarkDeletions.ifEmpty { null }
+    val deletedMarkIds = pdfMarkDeletions.toSet()
     merged.pdfMarks = mergeByID(
         local.pdfMarks, remote.pdfMarks,
         // iOS UUID 写回是大写、Android 默认小写：按小写 id 归并，避免同一条
@@ -162,9 +173,17 @@ fun mergeRecords(local: BookRecord, remote: BookRecord): BookRecord {
         idOf = { it.id.lowercase() },
         newer = { a, b -> stampOf(a.createdAt) > stampOf(b.createdAt) },
         tieBreak = { mark -> markStableKey(mark) },
-    )
+    ).filterNot { it.id.lowercase() in deletedMarkIds }
     return merged
 }
+
+/** PDF 划线删除墓碑的并集（小写、去空、排序保证序列化稳定）。 */
+fun mergePdfMarkDeletions(local: List<String>?, remote: List<String>?): List<String> =
+    (local.orEmpty() + remote.orEmpty())
+        .map { it.trim().lowercase() }
+        .filter { it.isNotEmpty() }
+        .toSortedSet()
+        .toList()
 
 /** 同 id 的 PDF 划线在 createdAt 相同时的确定性裁决串（与参数顺序无关）。 */
 private fun markStableKey(mark: PDFMark): String = buildString {
@@ -280,13 +299,21 @@ private fun stampOf(value: String): Instant = iso8601Parse(value) ?: Instant.MIN
 /** Clamp external input exactly like the iOS record cleaner. */
 fun cleanRecord(record: BookRecord): BookRecord {
     val progress = if (record.progress.isFinite()) record.progress.coerceIn(0.0, 1.0) else 0.0
+    val pdfMarkDeletions = record.pdfMarkDeletions
+        ?.map { it.trim().lowercase() }
+        ?.filter { it.isNotEmpty() }
+        ?.toSortedSet()
+        ?.toList()
+        ?.ifEmpty { null }
     return record.copy(
         progress = progress,
         page = record.page?.let { if (it < 0) 0 else it },
         bookmarks = record.bookmarks.filter { it.locator.isNotBlank() },
         notes = record.notes.filter { it.locator.isNotBlank() && it.text.isNotBlank() },
         highlights = record.highlights.filter { it.locator.isNotBlank() },
-        pdfMarks = cleanPdfMarks(record.pdfMarks),
+        pdfMarks = cleanPdfMarks(record.pdfMarks)
+            .filterNot { it.id.lowercase() in pdfMarkDeletions.orEmpty() },
+        pdfMarkDeletions = pdfMarkDeletions,
         // 墓碑必须原样保留（否则下一次保存就把删除证据洗掉了）；只丢掉空 id。
         deletions = record.deletions?.filter { it.id.isNotBlank() }?.ifEmpty { null },
     )

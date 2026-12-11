@@ -914,6 +914,8 @@ object BookRecordSyncPlanner {
             a.notes.sortedBy { it.id } == b.notes.sortedBy { it.id } &&
             a.highlights.sortedBy { it.id } == b.highlights.sortedBy { it.id } &&
             a.pdfMarks.sortedBy { it.id } == b.pdfMarks.sortedBy { it.id } &&
+            a.allPdfMarkDeletions.map { it.lowercase() }.sorted() ==
+            b.allPdfMarkDeletions.map { it.lowercase() }.sorted() &&
             deletionsEqual(a, b)
 
     /** 记录「内容」是否不同（忽略 updatedAt / deviceName 这些元数据）。 */

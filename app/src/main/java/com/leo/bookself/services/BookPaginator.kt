@@ -534,22 +534,37 @@ object BookPaginator {
     ): Result {
         val safeWidth = widthPx.coerceAtLeast(1)
         val safeHeight = heightPx.coerceAtLeast(1)
+        val startedAtNanos = System.nanoTime()
         // ① 落盘缓存命中：二次打开直接还原页蓝图，不重跑 StaticLayout（基线 5449ms）。
         if (isCancelled()) return cancelledResult()
         val cached = cachedPagination(chapters, safeWidth, safeHeight, style, imageSource)
         if (cached != null) {
-            logPagination("cache-hit", cached, style, safeWidth, safeHeight)
+            logPagination(
+                "cache-hit", cached, style, safeWidth, safeHeight,
+                elapsedMs = (System.nanoTime() - startedAtNanos) / 1_000_000,
+                chapterCount = chapters.size,
+            )
             return cached
         }
         val result = try {
             paginateFresh(chapters, safeWidth, safeHeight, style, imageSource, isCancelled)
         } catch (e: PaginationCancelled) {
-            logPagination("cancelled", null, style, safeWidth, safeHeight)
+            logPagination(
+                "cancelled", null, style, safeWidth, safeHeight,
+                elapsedMs = (System.nanoTime() - startedAtNanos) / 1_000_000,
+                chapterCount = chapters.size,
+            )
             return cancelledResult()
         }
+        // 分页耗时只算测量本身：写盘时间不属于「开书要等的排版」。
+        val freshElapsedMs = (System.nanoTime() - startedAtNanos) / 1_000_000
         // ② 首次分页成功后写缓存；降级结果（估算切页）与「整章一页」不落盘。
         persistPagination(chapters, safeWidth, safeHeight, style, imageSource, result)
-        logPagination("paginate", result, style, safeWidth, safeHeight)
+        logPagination(
+            "paginate", result, style, safeWidth, safeHeight,
+            elapsedMs = freshElapsedMs,
+            chapterCount = chapters.size,
+        )
         return result
     }
 
@@ -625,42 +640,143 @@ object BookPaginator {
         val maxImageHeight = imagePageHeightBudget(safeHeight)
 
         // 先逐章测量。链接要把 anchor 偏移解析成全书页号，所以页范围必须先全部算好。
-        val chapterRanges = ArrayList<List<Pair<Int, Int>>>(chapters.size)
-        val chapterSpecs = ArrayList<List<PageSpec>>(chapters.size)
-        // 占位符插图（正文里已有 1 个 U+FFFC 的条目型插图）原地渲染：尺寸由这里算好，
-        // 测量与渲染共用同一份；没有占位符的图（data URI）仍走插图页。
-        val chapterInline = ArrayList<Map<Int, InlineImage>>(chapters.size)
-        // 有任何一章退到「保守估算切页」就算降级：降级结果不写缓存。
-        var degraded = false
-        for ((chapterIndex, chapter) in chapters.withIndex()) {
-            // 章节边界检查取消：被字号滑杆打断的旧排版在这里立刻退出，不把半本书排完。
-            if (isCancelled()) throw PaginationCancelled()
-            val text = layoutChapterText(
-                chapter = chapter,
+        //
+        // 章节之间互不依赖：每章的 StaticLayout/TextPaint 都是 `buildLayout` 里新建的
+        // （`PageTextStyle.newPaint()` 每次调用一个新实例），Typeface 只读共享，
+        // 插图尺寸由 BookImageSource 内部的锁串行化 → 按章分片并行测量是安全的。
+        // 线程数受控（[paginationThreadCount]：4 核机只开 2 个测量线程，实测 4 线程
+        // 会与 UI/ART 抢核反而更慢，见 docs/AGENT-ANDROID-EINK-REPORT.md）。
+        val parallelism = paginationThreadCount(
+            Runtime.getRuntime().availableProcessors(),
+            chapters.size,
+        )
+        val layoutStartedAtNanos = System.nanoTime()
+        val chapterWork = mapChapters(chapters.size, parallelism, isCancelled) { chapterIndex ->
+            safeLayoutChapterWork(
+                chapter = chapters[chapterIndex],
                 imageSource = imageSource,
                 width = safeWidth,
                 height = paginateHeight,
+                maxImageHeight = maxImageHeight,
                 style = style,
+                lineHeightPx = lineHeight,
                 isCancelled = isCancelled,
             )
-            val inline = text.inline
-            val ranges = text.ranges
-            if (text.degraded) degraded = true
-            chapterInline.add(inline)
-            chapterRanges.add(ranges)
-            // 兜底：插图读不出来（文件缺失 / 非 EPUB）时也要留一页，否则这一章会从目录里消失。
-            chapterSpecs.add(
-                buildPageSpecs(
-                    ranges,
-                    chapter.images.filterNot { image -> inline.containsKey(image.offset) },
-                    imageSource,
-                    safeWidth,
-                    maxImageHeight,
-                    style,
-                ).ifEmpty { listOf(PageSpec(0 to 0)) }
-            )
         }
-        return assemblePages(chapters, chapterSpecs, chapterInline, lineHeight, degraded, isCancelled)
+        val layoutElapsedMs = (System.nanoTime() - layoutStartedAtNanos) / 1_000_000
+        // 并行结果按下标回填：装配顺序、页号、链接与 anchor 换算与串行路径逐项一致。
+        val chapterRanges = ArrayList<List<Pair<Int, Int>>>(chapterWork.size)
+        val chapterSpecs = ArrayList<List<PageSpec>>(chapterWork.size)
+        // 占位符插图（正文里已有 1 个 U+FFFC 的条目型插图）原地渲染：尺寸由这里算好，
+        // 测量与渲染共用同一份；没有占位符的图（data URI）仍走插图页。
+        val chapterInline = ArrayList<Map<Int, InlineImage>>(chapterWork.size)
+        // 有任何一章退到「保守估算切页」就算降级：降级结果不写缓存。
+        var degraded = false
+        for (work in chapterWork) {
+            if (work.degraded) degraded = true
+            chapterInline.add(work.inline)
+            chapterRanges.add(work.ranges)
+            // 兜底：插图读不出来（文件缺失 / 非 EPUB）时也要留一页，否则这一章会从目录里消失。
+            chapterSpecs.add(work.specs.ifEmpty { listOf(PageSpec(0 to 0)) })
+        }
+        val assembleStartedAtNanos = System.nanoTime()
+        val assembled = assemblePages(chapters, chapterSpecs, chapterInline, lineHeight, degraded, isCancelled)
+        logPaginationPhase(
+            layoutElapsedMs = layoutElapsedMs,
+            assembleElapsedMs = (System.nanoTime() - assembleStartedAtNanos) / 1_000_000,
+            chapters = chapters.size,
+            pages = assembled.pages.size,
+            threads = parallelism,
+        )
+        return assembled
+    }
+
+    /**
+     * 现算两段耗时的调试日志（`adb shell setprop log.tag.BookselfPager DEBUG` 才输出）：
+     * 逐章测量（含 StaticLayout）与页装配分开记，调参时才知道该动哪一段。
+     */
+    private fun logPaginationPhase(
+        layoutElapsedMs: Long,
+        assembleElapsedMs: Long,
+        chapters: Int,
+        pages: Int,
+        threads: Int,
+    ) {
+        val enabled = runCatching {
+            android.util.Log.isLoggable("BookselfPager", android.util.Log.DEBUG)
+        }.getOrDefault(false)
+        if (!enabled) return
+        android.util.Log.d(
+            "BookselfPager",
+            "paginate-phases layoutMs=$layoutElapsedMs assembleMs=$assembleElapsedMs " +
+                "chapters=$chapters pages=$pages threads=$threads",
+        )
+    }
+
+    /**
+     * 一章的「测量 + 排页规格」：并行分片的最小工作单元。
+     *
+     * 任何没预料到的测量异常都退回这一章的保守估算（与串行路径的降级同一口径），
+     * 既不让整本书排版失败，也不把结果写进缓存（`degraded = true`）。
+     */
+    private fun safeLayoutChapterWork(
+        chapter: ParsedChapter,
+        imageSource: BookImageSource?,
+        width: Int,
+        height: Int,
+        maxImageHeight: Int,
+        style: PageTextStyle,
+        lineHeightPx: Float,
+        isCancelled: () -> Boolean,
+    ): ChapterWork = try {
+        layoutChapterWork(chapter, imageSource, width, height, maxImageHeight, style, lineHeightPx, isCancelled)
+    } catch (e: PaginationCancelled) {
+        throw e
+    } catch (e: Exception) {
+        val ranges = estimateFallbackRanges(chapter, width, height, style)
+        val specs = runCatching {
+            buildPageSpecs(ranges, chapter.images, imageSource, width, maxImageHeight, style)
+        }.getOrNull().orEmpty().ifEmpty { listOf(PageSpec(0 to 0)) }
+        ChapterWork(ranges, emptyMap(), specs, degraded = true)
+    }
+
+    /** 一章的测量产物：正文页范围、行内图尺寸、页规格（插图页已插好）。 */
+    private data class ChapterWork(
+        val ranges: List<Pair<Int, Int>>,
+        val inline: Map<Int, InlineImage>,
+        val specs: List<PageSpec>,
+        val degraded: Boolean,
+    )
+
+    private fun layoutChapterWork(
+        chapter: ParsedChapter,
+        imageSource: BookImageSource?,
+        width: Int,
+        height: Int,
+        maxImageHeight: Int,
+        style: PageTextStyle,
+        lineHeightPx: Float,
+        isCancelled: () -> Boolean,
+    ): ChapterWork {
+        val text = layoutChapterText(
+            chapter = chapter,
+            imageSource = imageSource,
+            width = width,
+            height = height,
+            style = style,
+            lineHeightPx = lineHeightPx,
+            isCancelled = isCancelled,
+        )
+        val inline = text.inline
+        val specs = buildPageSpecs(
+            text.ranges,
+            chapter.images.filterNot { image -> inline.containsKey(image.offset) },
+            imageSource,
+            width,
+            maxImageHeight,
+            style,
+        ).ifEmpty { listOf(PageSpec(0 to 0)) }
+        return ChapterWork(text.ranges, inline, specs, text.degraded)
     }
 
     /** 一章的正文页划分 + 行内图尺寸（现算路径的唯一入口）。 */
@@ -689,6 +805,7 @@ object BookPaginator {
         width: Int,
         height: Int,
         style: PageTextStyle,
+        lineHeightPx: Float,
         isCancelled: () -> Boolean,
     ): ChapterTextLayout {
         var fullPage: Set<Int> = emptySet()
@@ -696,7 +813,7 @@ object BookPaginator {
         // 纯图版章：没有正文页，只有插图页（走 planImagePages 的 85% 预算）。
         if (chapter.text.isEmpty()) return ChapterTextLayout(emptyList(), inline, degraded = false)
         // 取消信号必须穿透出去：runCatching 会把 CancellationException 当成测量失败吞掉。
-        var ranges = measureChapterRanges(chapter, inline, width, height, style, isCancelled)
+        var ranges = measureChapterRanges(chapter, inline, width, height, style, lineHeightPx, isCancelled)
             ?: return ChapterTextLayout(estimateFallbackRanges(chapter, width, height, style), inline, true)
         if (inline.isNotEmpty()) {
             var passes = 0
@@ -705,7 +822,7 @@ object BookPaginator {
                 if (next == fullPage) break
                 fullPage = next
                 inline = inlinePlaceholderImages(chapter, imageSource, width, height, style, fullPage)
-                ranges = measureChapterRanges(chapter, inline, width, height, style, isCancelled)
+                ranges = measureChapterRanges(chapter, inline, width, height, style, lineHeightPx, isCancelled)
                     ?: return ChapterTextLayout(
                         estimateFallbackRanges(chapter, width, height, style), inline, true,
                     )
@@ -716,7 +833,7 @@ object BookPaginator {
             if (confirmed != fullPage) {
                 fullPage = fullPage.intersect(confirmed)
                 inline = inlinePlaceholderImages(chapter, imageSource, width, height, style, fullPage)
-                ranges = measureChapterRanges(chapter, inline, width, height, style, isCancelled)
+                ranges = measureChapterRanges(chapter, inline, width, height, style, lineHeightPx, isCancelled)
                     ?: return ChapterTextLayout(
                         estimateFallbackRanges(chapter, width, height, style), inline, true,
                     )
@@ -732,6 +849,7 @@ object BookPaginator {
         width: Int,
         height: Int,
         style: PageTextStyle,
+        lineHeightPx: Float,
         isCancelled: () -> Boolean,
     ): List<Pair<Int, Int>>? {
         if (chapter.text.isEmpty()) return emptyList()
@@ -743,6 +861,7 @@ object BookPaginator {
                 height,
                 inline.mapValues { it.value.widthPx to it.value.attachmentHeightPx }
                     .filterValues { it.first > 0 && it.second > 0 },
+                lineHeightPx = lineHeightPx,
                 isCancelled = isCancelled,
             ).takeIf { it.isNotEmpty() }
         } catch (e: PaginationCancelled) {
@@ -772,13 +891,6 @@ object BookPaginator {
             style = style,
         )
     }
-
-    /**
-     * 分页取消信号（P2-17）：`paginate` 是阻塞函数，协程取消不会自动打断它。
-     * 用协程同一套 [java.util.concurrent.CancellationException] 类型抛出，
-     * 由 `paginate` 转成 [Result.cancelled] 的空结果，不会被误当成测量失败降级。
-     */
-    private class PaginationCancelled : java.util.concurrent.CancellationException("pagination cancelled")
 
     /**
      * 页装配：章节页规格 → ReaderPage（含链接页号换算）。现算与「缓存还原」共用这一个
@@ -1083,6 +1195,8 @@ object BookPaginator {
         style: PageTextStyle,
         width: Int,
         height: Int,
+        elapsedMs: Long = -1,
+        chapterCount: Int = 0,
     ) {
         // 日志只用于调试读数：`android.util.Log` 在 JVM 单测里不可用，
         // 日志开关本身不能把分页打挂（分页结果与它无关）。
@@ -1093,7 +1207,8 @@ object BookPaginator {
         val pages = result?.pages.orEmpty()
         android.util.Log.d(
             "BookselfPager",
-            "$tag typeface=${style.typeface} px=${style.textSizePx} lineHeight=${result?.lineHeightPx ?: 0f} " +
+            "$tag elapsedMs=$elapsedMs chapters=$chapterCount typeface=${style.typeface} px=${style.textSizePx} " +
+                "lineHeight=${result?.lineHeightPx ?: 0f} " +
                 "height=$height width=$width eInk=${style.eInk} just=${style.effectiveJustify} " +
                 "ls=${style.effectiveLetterSpacingEm} mult=${style.effectiveLineSpacingMultiplier} " +
                 "pages=${pages.size} imagePages=${pages.count { page -> page.isImagePage }} " +
@@ -1292,17 +1407,21 @@ object BookPaginator {
         width: Int,
         height: Int,
         imageBoxes: Map<Int, Pair<Int, Int>> = emptyMap(),
+        lineHeightPx: Float = 0f,
         isCancelled: () -> Boolean = { false },
     ): List<Pair<Int, Int>> {
         if (text.isEmpty()) return emptyList()
         val ranges = ArrayList<Pair<Int, Int>>()
         var consumed = 0
+        // 测量窗口按这一页大致能装下的字数自适应（旧实现固定 1200 字符，一页只有两三百字
+        // 时每页要白排 3~5 倍的行）。窗口只影响「一次 layout 排多少字」，切页仍由
+        // lastFittingLine 的**真实行底**决定，页划分结果与窗口大小无关。
+        val baseWindow = initialPaginationWindow(width, height, style.textSizePx, lineHeightPx)
+        var pageWindow = baseWindow
         while (consumed < text.length) {
             // 每切一页检查一次取消：一页一次 StaticLayout，600 页的书最多再排一页就退出。
             if (isCancelled()) throw PaginationCancelled()
-            // Adaptive window: normally one page needs a few hundred chars, so
-            // don't lay out 20k chars per page (O(n²) for a whole novel).
-            var window = minOf(text.length - consumed, 1200)
+            var window = minOf(text.length - consumed, pageWindow)
             var lastLine: Int
             var layout: StaticLayout
             while (true) {
@@ -1321,7 +1440,8 @@ object BookPaginator {
                 lastLine = lastFittingLine(layout, height, spanLocals)
                 val fitsWholeWindow = lastLine == layout.lineCount - 1
                 if (fitsWholeWindow && consumed + window < text.length) {
-                    window = minOf(text.length - consumed, window * 2)
+                    // 窗口不够一页（或比预估值小）：翻倍重排。上限见 MAX_PAGE_WINDOW。
+                    window = minOf(text.length - consumed, window * 2, MAX_PAGE_WINDOW)
                     continue
                 }
                 break
@@ -1334,6 +1454,11 @@ object BookPaginator {
             end = end.coerceAtMost(text.length - consumed)
             ranges.add(consumed to consumed + end)
             consumed += end
+            // 下一页的窗口：至少 baseWindow，且不小于「这一页字数的 1.5 倍」（下一页通常
+            // 比这一页长一点，1.5 倍留够余量；再长的页偶发一次翻倍重排也比每页多排一倍便宜）。
+            if (consumed < text.length) {
+                pageWindow = minOf(MAX_PAGE_WINDOW, maxOf(MIN_PAGE_WINDOW, maxOf(baseWindow, end * 3 / 2)))
+            }
         }
         return ranges
     }
@@ -1903,5 +2028,142 @@ internal class MeasuredImageSpan(
         paint: android.graphics.Paint,
     ) {
         // 测量阶段不画任何东西。
+    }
+}
+
+/**
+ * 分页取消信号（P2-17）：`paginate` 是阻塞函数，协程取消不会自动打断它。
+ * 用协程同一套 [java.util.concurrent.CancellationException] 类型抛出，
+ * 由 `paginate` 转成 `Result.cancelled` 的空结果，不会被误当成测量失败降级。
+ *
+ * 放在文件顶层（而不是 `BookPaginator` 内部）：按章并行的 [mapChapters] 在工作线程里
+ * 抛的就是它，`paginate` 的 `catch` 必须认得出「取消」而不是「降级」。
+ */
+internal class PaginationCancelled : java.util.concurrent.CancellationException("pagination cancelled")
+
+/** 单次测量窗口的字符上限：窗口再大也只是白排更多行（一页最多几百字）。 */
+internal const val MAX_PAGE_WINDOW: Int = 4096
+
+/** 单页测量窗口的字符下限（版心极小 / 字号极大时也不至于一字符一窗）。 */
+internal const val MIN_PAGE_WINDOW: Int = 256
+
+/** 分页并行测量的线程上限：再多也吃不满，还会和 UI/系统抢核。 */
+internal const val PAGINATION_MAX_THREADS: Int = 3
+
+/**
+ * 一页的初始测量窗口（字符数）。
+ *
+ * **只影响「一次 StaticLayout 排多少字」**，不参与页划分：`pageRanges` 仍然按
+ * `lastFittingLine` 的真实行底切页，窗口大小改变不了任何一页的范围。
+ *
+ * 旧实现每页固定 1200 字符起步、装得下就翻倍。E-Ink 行距 1.8、字号 22sp 时一页只有
+ * 300 字左右，于是每页要白排 3600 字（1200 装得下 → 2400）——整本书的测量量是多出来的
+ * 十倍量级的行。这里按「每行字数 × 每页行数 × 1.2」给窗口，让一页基本只排一次。
+ *
+ * 汉字按 1 个字号宽估每行字数：西文更窄 → 估小，只会多一次翻倍重排，不会切错页。
+ */
+internal fun initialPaginationWindow(
+    widthPx: Int,
+    heightPx: Int,
+    textSizePx: Float,
+    lineHeightPx: Float,
+): Int {
+    val width = widthPx.coerceAtLeast(1)
+    val height = heightPx.coerceAtLeast(1)
+    val textSize = textSizePx.takeIf { it.isFinite() && it > 0f } ?: 1f
+    val lineHeight = lineHeightPx.takeIf { it.isFinite() && it > 1f } ?: textSize
+    val charactersPerLine = maxOf(1, (width / textSize).toInt())
+    // 与 lastFittingLine 同口径：页底留 2 行正文余量，所以一页真正能用的行数要减 2。
+    val linesPerPage = maxOf(1, ((height - lineHeight * 2f) / lineHeight).toInt())
+    val pageChars = charactersPerLine.toLong() * linesPerPage.toLong()
+    return (pageChars * 12L / 10L)
+        .coerceIn(MIN_PAGE_WINDOW.toLong(), MAX_PAGE_WINDOW.toLong())
+        .toInt()
+}
+
+/**
+ * 分页并行线程数：`min(3, 核数 / 2, 章节数)`。
+ *
+ * 为什么不是「核数 - 1」：分页时不是只有测量在跑——阅读器还在画「正在排版…」提示，
+ * ART 的 JIT/GC 线程也要核。AVD（4 核，软件渲染）实测：
+ *   1 线程 392–450 ms / 2 线程 334–350 ms / 4 线程 368–474 ms，
+ * 4 线程与 UI/JIT 抢核，反而比 2 线程慢。留一半核给 UI/系统在墨水屏真机（4 核 / 2GB）
+ * 上同样成立：分页是后台活，界面不能卡。单章书 / 单核机器直接串行，与旧路径一致。
+ * 纯函数，JVM 可单测。
+ */
+internal fun paginationThreadCount(availableProcessors: Int, chapters: Int): Int {
+    if (chapters <= 1) return 1
+    val cores = availableProcessors.coerceAtLeast(1)
+    return minOf(PAGINATION_MAX_THREADS, maxOf(1, cores / 2), chapters)
+}
+
+/**
+ * 把 [count] 个互不依赖的章节任务分给 [parallelism] 个工作线程，结果**按下标回填**。
+ *
+ * - 顺序：返回的顺序与串行逐章完全一致（页号、链接换算、anchor 偏移都不受并行影响）。
+ * - 取消：[isCancelled] 在每个任务开始前、以及调用方等待期间检查；一旦取消就抛
+ *   [PaginationCancelled]，剩余任务不再启动（`paginate` 会把它转成「本次不要了」）。
+ * - 异常：任一任务抛出的第一个异常原样抛给调用方（分页失败的降级由任务内部决定）。
+ * - 线程：任务里只能碰「每次调用新建」的对象（TextPaint / StaticLayout）或线程安全
+ *   的共享对象（Typeface、BookImageSource 的锁保护缓存）；不得写任何共享可变状态。
+ *
+ * 抽成顶层泛型函数是为了能在 JVM 单测里用假任务验证顺序 / 取消 / 异常语义，
+ * 不必构造 StaticLayout。
+ */
+internal fun <T> mapChapters(
+    count: Int,
+    parallelism: Int,
+    isCancelled: () -> Boolean,
+    task: (Int) -> T,
+): List<T> {
+    if (count <= 0) return emptyList()
+    val workers = parallelism.coerceIn(1, count)
+    // 单线程 / 单章：与旧路径逐字节相同（连异常类型和检查节奏都不变）。
+    if (workers <= 1) {
+        val results = ArrayList<T>(count)
+        for (index in 0 until count) {
+            if (isCancelled()) throw PaginationCancelled()
+            results.add(task(index))
+        }
+        return results
+    }
+    val results = arrayOfNulls<Any?>(count)
+    // 动态领取下一个章节下标：章节长短不一（图版章可能只有几页、正文章几十页），
+    // 固定切片会让某个线程背着最长的章一个人跑。
+    val cursor = java.util.concurrent.atomic.AtomicInteger(0)
+    val failure = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
+    val finished = java.util.concurrent.CountDownLatch(workers)
+    val pool = java.util.concurrent.Executors.newFixedThreadPool(workers) { runnable ->
+        Thread(runnable, "bookself-paginator").apply { isDaemon = true }
+    }
+    try {
+        repeat(workers) {
+            pool.execute {
+                try {
+                    while (failure.get() == null) {
+                        val index = cursor.getAndIncrement()
+                        if (index >= count) break
+                        if (isCancelled()) throw PaginationCancelled()
+                        results[index] = task(index)
+                    }
+                } catch (error: Throwable) {
+                    failure.compareAndSet(null, error)
+                } finally {
+                    finished.countDown()
+                }
+            }
+        }
+        // 等待收尾；等待期间也响应取消（StaticLayout 一页只有几十毫秒，取消响应仍在
+        // 一页之内）。不用 future.get() 是因为它会把取消信号拖到最后。
+        while (!finished.await(25, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+            if (isCancelled()) throw PaginationCancelled()
+        }
+        failure.get()?.let { throw it }
+        return List(count) { index ->
+            @Suppress("UNCHECKED_CAST")
+            (results[index] as T)
+        }
+    } finally {
+        pool.shutdownNow()
     }
 }

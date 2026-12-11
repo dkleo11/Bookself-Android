@@ -54,6 +54,7 @@ import com.leo.bookself.ui.screens.DetailScreen
 import com.leo.bookself.ui.screens.FolderBrowserScreen
 import com.leo.bookself.ui.screens.HomeScreen
 import com.leo.bookself.ui.screens.LibraryScreen
+import com.leo.bookself.ui.screens.PdfReaderScreen
 import com.leo.bookself.ui.screens.ReaderScreen
 import com.leo.bookself.ui.screens.SearchScreen
 import com.leo.bookself.ui.screens.SettingsScreen
@@ -175,11 +176,21 @@ fun BookselfRoot(
                     arguments = listOf(navArgument("bookId") { type = NavType.StringType }),
                 ) { entry ->
                     val bookId = entry.arguments?.getString("bookId").orEmpty()
-                    ReaderScreen(
-                        repo = repository,
-                        bookId = bookId,
-                        onClose = { nav.popBackStack() },
-                    )
+                    // PDF 走整页渲染阅读器（PdfRenderer）；EPUB 继续走排版阅读器。
+                    val book = repository.bookById(bookId)
+                    if (book?.format == com.leo.bookself.model.BookFormat.pdf) {
+                        PdfReaderScreen(
+                            repo = repository,
+                            bookId = bookId,
+                            onClose = { nav.popBackStack() },
+                        )
+                    } else {
+                        ReaderScreen(
+                            repo = repository,
+                            bookId = bookId,
+                            onClose = { nav.popBackStack() },
+                        )
+                    }
                 }
                 composable("folders") {
                     FolderBrowserScreen(

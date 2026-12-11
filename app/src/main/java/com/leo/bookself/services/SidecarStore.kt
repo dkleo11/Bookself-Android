@@ -908,11 +908,12 @@ object BookRecordSyncPlanner {
     private val deletionOrder: Comparator<RecordDeletion> =
         compareBy<RecordDeletion>({ it.kind.name }, { it.id }, { it.deletedAt })
 
-    /** 集合（书签 / 笔记 / 标注 + 删除墓碑）是否完全相同（顺序无关，按 id 排序后逐项比）。 */
+    /** 集合（书签 / 笔记 / 标注 / PDF 划线 + 删除墓碑）是否完全相同（顺序无关，按 id 排序后逐项比）。 */
     fun collectionsEqual(a: BookRecord, b: BookRecord): Boolean =
         a.bookmarks.sortedBy { it.id } == b.bookmarks.sortedBy { it.id } &&
             a.notes.sortedBy { it.id } == b.notes.sortedBy { it.id } &&
             a.highlights.sortedBy { it.id } == b.highlights.sortedBy { it.id } &&
+            a.pdfMarks.sortedBy { it.id } == b.pdfMarks.sortedBy { it.id } &&
             deletionsEqual(a, b)
 
     /** 记录「内容」是否不同（忽略 updatedAt / deviceName 这些元数据）。 */

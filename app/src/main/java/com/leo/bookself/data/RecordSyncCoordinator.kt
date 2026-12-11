@@ -53,6 +53,8 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 /** 书库卡片要渲染的一条同步状态。`reason` 只用于失败/冲突的说明文案。 */
 data class RecordSyncUi(
@@ -145,6 +147,21 @@ class RecordSyncCoordinator internal constructor(
 
     private val _ui = MutableStateFlow<Map<String, RecordSyncUi>>(emptyMap())
     val ui: StateFlow<Map<String, RecordSyncUi>> = _ui.asStateFlow()
+
+    /**
+     * 状态发布序号与每本书最后一次发布的序号。
+     *
+     * [seed] 是「按磁盘快照重建状态」的异步扫描：扫描期间同步流程可能刚推完并发布
+     * `UP_TO_DATE`。没有序号时 seed 会用旧快照整表覆盖，把刚同步完的书重新标回
+     * 「未同步」——这正是「同步完成后仍显示未同步」的竞态来源。seed 只允许覆盖
+     * 序号 ≤ 扫描起点的条目。
+     *
+     * 用 [ConcurrentHashMap] 而不是 `guard` 保护：seed 在 `_ui.update` 的 lambda 里
+     * 读序号，若这里也拿 `guard`，就会与 `guard → _ui.update` 的调用路径形成反向
+     * 锁序（StateFlow 内部锁 → guard），存在死锁风险。
+     */
+    private val stateSeq = AtomicLong(0L)
+    private val stateRevs = ConcurrentHashMap<String, Long>()
 
     // 队列与锁共用一把轻量锁；真正的 SMB 串行由每本书的 Mutex 负责。
     private val guard = Any()
@@ -1026,6 +1043,10 @@ class RecordSyncCoordinator internal constructor(
         val meta = metaFor(namespace)
         var pulled = 0
         var failed = 0
+        // 本轮逐本读取失败 / 写入未确认的书：对账时据此如实落 FAILED / 保留原因，
+        // 不再像旧实现那样只累加计数、状态原样不动。
+        val failedBookIds = mutableSetOf<String>()
+        val unconfirmedBookIds = mutableSetOf<String>()
         for (book in books) {
             if (namespaceOf() != namespace) break
             if (!isSyncable(book)) continue
@@ -1157,10 +1178,12 @@ class RecordSyncCoordinator internal constructor(
             when (result) {
                 is PullReadResult.Failed -> {
                     failed += 1
+                    failedBookIds += book.id
                     continue
                 }
                 is PullReadResult.Unconfirmed -> {
                     failed += 1
+                    unconfirmedBookIds += book.id
                     publish(
                         book.id,
                         RecordSyncUi(BookSyncState.NOT_SYNCED, reason = result.reason),
@@ -1183,6 +1206,10 @@ class RecordSyncCoordinator internal constructor(
                 }
             }
         }
+        // 关键：pull 结束前按磁盘证据对账本次扫描到的每本书。旧实现只给 Got 的书发布
+        // 状态，Skip（指纹未变 / 无记录 / 有 pending）与 Failed 的书原样不动 —— 已同步
+        // 的书若残留 NOT_SYNCED，图标会一直消失不掉。
+        reconcilePullStates(namespace, books, failedBookIds, unconfirmedBookIds, meta)
         return PullSummary(pulled, failed)
     }
 
@@ -1193,11 +1220,100 @@ class RecordSyncCoordinator internal constructor(
         data class Got(val record: BookRecord, val needsPush: Boolean) : PullReadResult
     }
 
+    /**
+     * pull 结束后的状态对账（防「同步完成后卡片仍显示未同步」）。
+     *
+     * 旧实现只给本轮真正读到远端记录（[PullReadResult.Got]）的书发布状态；指纹未变、
+     * 服务器无记录、本机有 pending / 在途队列的书一律 [PullReadResult.Skip]，`_ui`
+     * 原样不动。于是任何遗留的 NOT_SYNCED（冷启动 [seed] 与推送发布的竞态、上一轮
+     * 本机写入未确认等）在这本书被跳过时会永久留在卡片上 —— 这是 iOS「state 默认
+     * notSynced + pull 跳过指纹未变的书」问题的 Android 变体：同步已经完成，图标却
+     * 消失不掉。
+     *
+     * 这里按磁盘证据（镜像 / 基线 / pending / 队列）给本次扫描到的每本书重新定状态：
+     *  - 有本机改动未确认（pending 或在途队列）→ 未同步（已是 PENDING 则保留）；
+     *  - 本轮远端读取失败 → 失败（不再沿用可能过期的未同步）；
+     *  - 镜像与基线内容一致 / 本机没有镜像但基线在 → 已同步；
+     *  - 镜像比基线多出内容 → 未同步（待补推）；
+     *  - 两边都没有记录 → 移除条目（UI 不画图标）。
+     * CONFLICT（用户正在选）与 IN_PROGRESS（同步器在跑）不覆盖；Unconfirmed 已在
+     * 循环里发布带具体原因的未同步，也不覆盖。
+     *
+     * 状态本身是内存里的 [ui]（StateFlow，发布即触发 Compose 刷新）；跨进程的
+     * 「已同步」不另存：重启后由 [seed] 按 mirror / baseline 重新推导，磁盘上的
+     * baseline 与 pending 就是持久证据。
+     */
+    private suspend fun reconcilePullStates(
+        namespace: String,
+        books: List<Book>,
+        failedBookIds: Set<String>,
+        unconfirmedBookIds: Set<String>,
+        meta: FileSyncMetaStore,
+    ) {
+        val entries = withContext(Dispatchers.IO) {
+            val computed = mutableMapOf<String, RecordSyncUi?>()
+            for (book in books) {
+                if (namespaceOf() != namespace) break
+                if (!isSyncable(book)) continue
+                val key = keyFor(book) ?: continue
+                val current = _ui.value[book.id]?.state
+                if (current == BookSyncState.CONFLICT ||
+                    current == BookSyncState.IN_PROGRESS ||
+                    book.id in unconfirmedBookIds
+                ) {
+                    continue
+                }
+                // 正在跑的 worker：它自己会发布 IN_PROGRESS → 最终状态，对账此时下结论
+                // 会把刚推完的书短暂打回「未同步」。
+                if (synchronized(guard) { workers.containsKey(book.id) }) continue
+                val pending = runCatching { meta.readPending(key) }.getOrNull()
+                val queuedNow = synchronized(guard) { queued.containsKey(book.id) }
+                if (pending != null || queuedNow) {
+                    if (current == BookSyncState.PENDING) continue
+                    computed[book.id] =
+                        RecordSyncUi(BookSyncState.NOT_SYNCED, reason = "有尚未推送的本机进度")
+                    continue
+                }
+                if (book.id in failedBookIds) {
+                    computed[book.id] =
+                        RecordSyncUi(BookSyncState.FAILED, reason = "拉取服务器记录失败，稍后重试")
+                    continue
+                }
+                val mirror = readMirror(namespace, key)
+                    ?: runCatching { runtime.loadLocal(book.id) }.getOrNull()
+                val baseline = runCatching { meta.readBaseline(key) }.getOrNull()
+                // 本机元数据两份都读不到，而上一轮是硬失败（不是「未同步」的软状态）：
+                // 保留失败，别把真正的错误清成「无记录」。
+                if (current == BookSyncState.FAILED && mirror == null && baseline == null) continue
+                computed[book.id] = when {
+                    mirror == null && baseline == null -> null
+                    mirror == null -> RecordSyncUi(BookSyncState.UP_TO_DATE)
+                    !hasBody(mirror) && baseline == null -> null
+                    mirrorNeedsPush(mirror, baseline, key) ->
+                        RecordSyncUi(BookSyncState.NOT_SYNCED, reason = "有尚未推送的本机进度")
+                    else -> RecordSyncUi(BookSyncState.UP_TO_DATE)
+                }
+            }
+            computed
+        }
+        if (entries.isEmpty()) return
+        _ui.update { current ->
+            val next = current.toMutableMap()
+            for ((bookId, ui) in entries) {
+                if (ui == null) next.remove(bookId) else next[bookId] = ui
+            }
+            next
+        }
+    }
+
     /** 冷启动播种状态：有暂存 → 待重试；本机镜像与基线不同 → 未同步。 */
     fun seed(books: List<Book>) {
         val settings = runtime.currentSettings()
         if (!settings.isConfigured) return
         val namespace = namespaceOf(settings) ?: return
+        // 扫描起点序号：扫描期间同步流程新发布的状态（刚推完的 UP_TO_DATE / 进行中）
+        // 比这份磁盘快照新，不能被 seed 覆盖回去。
+        val startRev = synchronized(guard) { stateSeq.get() }
         scope.launch {
             val meta = metaFor(namespace)
             val seeded = mutableMapOf<String, RecordSyncUi>()
@@ -1218,7 +1334,18 @@ class RecordSyncCoordinator internal constructor(
                 }
             }
             // 以磁盘上的命名空间为准重建状态：切换服务器/目录后旧书不再残留图标。
-            _ui.update { seeded }
+            // 只允许覆盖比扫描起点旧的条目：扫描期间刚同步完并发布的状态优先。
+            val liveIds = books.mapTo(HashSet()) { it.id }
+            _ui.update { current ->
+                val keepNewer = current.filterKeys { id ->
+                    id in liveIds && (
+                        (stateRevs[id] ?: 0L) > startRev ||
+                            current[id]?.state == BookSyncState.IN_PROGRESS
+                        )
+                }
+                seeded + keepNewer
+            }
+            stateRevs.keys.retainAll(liveIds)
         }
     }
 
@@ -1546,6 +1673,9 @@ class RecordSyncCoordinator internal constructor(
     }
 
     private fun publish(bookId: String, ui: RecordSyncUi) {
+        // 序号先于 `_ui` 写入分配：seed 在 update lambda 里读到更大的序号时，条目必然
+        // 已在 `current` 里，不会被这份旧快照覆盖。
+        stateRevs[bookId] = stateSeq.incrementAndGet()
         _ui.update { it + (bookId to ui) }
     }
 

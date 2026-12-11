@@ -1021,7 +1021,7 @@ fun ReaderScreen(
                     eInk = eInk,
                 )
 
-                // 字体缺失（例如导入的仓耳文件被系统清理掉）必须看得见，不能悄悄换成系统字体。
+                // 字体缺失（例如导入的字体文件被系统清理掉）必须看得见，不能悄悄换成系统字体。
                 LaunchedEffect(loadedFont.plan.unavailableReason, fontVersion) {
                     loadedFont.plan.unavailableReason?.let { fontNotice = it }
                 }
@@ -1748,7 +1748,7 @@ fun ReaderScreen(
                     prefs.edit().putString(ReaderFonts.PREF_KEY, option.id).apply()
                     fontNotice = null
                     android.util.Log.i("BookselfFonts", "import ok id=${option.id} family=${result.familyName}")
-                    showToast("已导入${option.label}（${result.familyName}）")
+                    showToast("已导入字体（${result.familyName}）")
                 }
                 is ReaderTypefaces.ImportResult.WrongFont -> {
                     android.util.Log.w("BookselfFonts", "import rejected id=${option.id} family=${result.familyName}")
@@ -1782,7 +1782,7 @@ fun ReaderScreen(
                 fontFamily = customFont,
                 appliedFontLabel = "${appliedFont.faceName}（${appliedFont.sourceLabel}）",
                 // 预览必须复用正文实际用的 Typeface 与纸色/字色（P2-26）：
-                // 以前用 BookPaginator.typefaceFor 只认 songti/serif，导入字体/仓耳都显示成系统 sans。
+                // 以前用 BookPaginator.typefaceFor 只认 songti/serif，导入字体/内置字体都显示成系统 sans。
                 previewTypeface = appliedFont.typeface,
                 previewPaper = previewPaper(theme, dark),
                 fontPlans = fontPlans,
@@ -1794,7 +1794,15 @@ fun ReaderScreen(
                 onMargin = { pageMargin = it; prefs.edit().putFloat("bookself.reader.pageMargin", it).apply() },
                 onBold = { customBold = it; prefs.edit().putBoolean("bookself.reader.bold", it).apply() },
                 onFont = { customFont = it; prefs.edit().putString(ReaderFonts.PREF_KEY, it).apply() },
-                onFontUnavailable = { option -> pendingImportFont = option },
+                // 通用「导入字体」直接开系统文件选择器；其余缺字体的选项走许可说明对话框。
+                onFontUnavailable = { option ->
+                    if (option.id == ReaderFonts.ImportedId) {
+                        importingFont = option
+                        runCatching { fontImportLauncher.launch(arrayOf("*/*")) }
+                    } else {
+                        pendingImportFont = option
+                    }
+                },
                 onAlignment = { customAlignment = it; prefs.edit().putString("bookself.reader.customAlignment", it).apply() },
                 onJustify = { allowJustify = it; prefs.edit().putInt("bookself.reader.allowJustify", if (it) 1 else 0).apply() },
                 onReset = {
@@ -1815,7 +1823,7 @@ fun ReaderScreen(
         }
     }
 
-    // 未内置字体（仓耳今楷04）：说明许可、给导入入口，绝不悄悄换成系统字体。
+    // 未内置字体或通用导入入口：说明许可、给导入入口，绝不悄悄换成系统字体。
     pendingImportFont?.let { option ->
         AlertDialog(
             onDismissRequest = { pendingImportFont = null },
@@ -3366,11 +3374,13 @@ private fun FontChip(
     onFont: (String) -> Unit,
     onFontUnavailable: (ReaderFontOption) -> Unit,
 ) {
+    val importedAction = option.id == ReaderFonts.ImportedId
     val available = plan != null && !plan.isFallback && plan.effectiveId == option.id
     val selected = available && ReaderFonts.normalizeId(selectedId) == option.id
     Surface(
         color = when {
             selected -> MaterialTheme.colorScheme.primaryContainer
+            importedAction && !available -> MaterialTheme.colorScheme.surfaceVariant
             available -> MaterialTheme.colorScheme.surfaceVariant
             else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
         },
@@ -3379,8 +3389,13 @@ private fun FontChip(
     ) {
         Column(Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
             Text(option.label, fontSize = 12.sp)
-            if (!available) {
-                Text("未内置", fontSize = 10.sp, color = MaterialTheme.colorScheme.error)
+            when {
+                importedAction -> Text(
+                    if (available) "已导入" else "点此导入",
+                    fontSize = 10.sp,
+                    color = if (available) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                !available -> Text("未内置", fontSize = 10.sp, color = MaterialTheme.colorScheme.error)
             }
         }
     }
@@ -3420,7 +3435,7 @@ private fun CustomThemeSheet(
     bold: Boolean,
     fontFamily: String,
     appliedFontLabel: String,
-    /** 正文实际使用的 Typeface（含已导入字体/仓耳），预览与分页必须是同一个实例。 */
+    /** 正文实际使用的 Typeface（含已导入字体/内置字体），预览与分页必须是同一个实例。 */
     previewTypeface: Typeface,
     /** 预览纸色/字色：与正文同一份 [previewPaper] 结果。 */
     previewPaper: PreviewPaper,

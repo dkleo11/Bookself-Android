@@ -5,15 +5,15 @@ package com.leo.bookself.services
  *
  * 设计原则：**字体的来源必须说得清**。每个选项要么有内置资源文件、要么有用户导入的
  * 落盘文件、要么明确是系统字体族；缺字体时返回「回退到系统字体 + 原因」，
- * 绝不允许拿宋体渲染却显示「仓耳今楷04」。
+ * 绝不允许拿别的字体渲染却显示一个并不存在的字体名。
  *
  * 许可事实（2026-12 核对字体文件自身的 name 表）：
  *  - 楷体 → 霞鹜文楷轻便版 LXGW WenKai Lite（SIL OFL 1.1，fsType=0 允许嵌入），
  *    随构建内置；name ID 13 写明 "licensed under the SIL Open Font License, Version 1.1"。
- *  - 仓耳今楷04 → 仓耳今楷04 W02（北京仓耳文字技术有限公司）。字体 name ID 13 写明
- *    「无论以何种方式使用该字体，您必须事先获得北京仓耳文字技术有限公司的正式书面许可」，
- *    官网只授权个人非商业使用（商用授权 ¥16000），因此**不随构建内置**，只能由用户
- *    导入自己已获书面授权的文件。
+ *  - 圆体 → 寒蝉圆黑体 Chill Round Gothic Regular（SIL OFL 1.1，fsType=0 允许嵌入），
+ *    来自 github.com/Warren2060/ChillRoundGothic 的 v3.750 发布，随构建内置。
+ *  - 旧版的商业楷体固定项已移除（该字体从未随构建分发，只能由用户自行导入）。
+ *    旧偏好 id 统一解析到通用「导入字体」，不再在字体列表里显示固定项。
  */
 enum class ReaderFontSource { Bundled, Imported, SystemFamily, SystemDefault }
 
@@ -63,6 +63,11 @@ object ReaderFonts {
     const val KaitiId = "kaiti"
     const val PingfangId = "pingfang"
     const val YuantiId = "yuanti"
+
+    /** 通用「导入字体」入口：不绑定任何商业字体名，用户导入什么就用什么。 */
+    const val ImportedId = "imported"
+
+    /** 旧版偏好 id：只用于迁移解析，不再作为目录固定项。 */
     const val CangerJinkai04Id = "cangerJinkai04"
 
     const val DEFAULT_ID = SystemId
@@ -77,8 +82,12 @@ object ReaderFonts {
         "sans-serif" to SystemId,
         "kaishu" to KaitiId,
         "kai" to KaitiId,
-        "tsangerjinkai04" to CangerJinkai04Id,
-        "tsangerjinkai04-w02" to CangerJinkai04Id,
+        // 旧版固定项（用户可能已导入过自己的授权文件）：解析到通用导入字体，
+        // 文件存在就继续用，不存在则回退系统字体并给出原因，绝不崩。
+        "cangerjinkai04" to ImportedId,
+        "cangerjinkai04-w02" to ImportedId,
+        "tsangerjinkai04" to ImportedId,
+        "tsangerjinkai04-w02" to ImportedId,
     )
 
     val options: List<ReaderFontOption> = listOf(
@@ -124,25 +133,25 @@ object ReaderFonts {
         ReaderFontOption(
             id = YuantiId,
             label = "圆体",
-            faceName = "sans-serif",
-            detail = "Android 无圆体，使用系统无衬线体",
-            licenseName = "系统字体",
-            licenseNote = "iOS 专用字体，Android 上按 PARITY 约定降级为系统无衬线体。",
-            systemFamily = "sans-serif",
+            faceName = "Chill Round Gothic",
+            detail = "寒蝉圆黑体 Regular · 内置",
+            licenseName = "SIL OFL 1.1",
+            licenseNote = "寒蝉圆黑体（Chill Round Gothic）按 SIL Open Font License 1.1 发布，" +
+                "允许随应用内置分发；文件 name 表声明 OFL 1.1，fsType=0（可嵌入）。",
+            assetPath = "fonts/ChillRoundGothic-Regular.ttf",
+            bundledInBuild = true,
+            familyTokens = listOf("Chill Round Gothic", "寒蝉圆黑体", "寒蟬圓黑體"),
         ),
         ReaderFontOption(
-            id = CangerJinkai04Id,
-            label = "仓耳今楷04",
-            faceName = "TsangerJinKai04 W02",
-            detail = "仓耳今楷04 W02 · 需导入已授权文件",
-            licenseName = "仓耳字库 · 个人非商业（¥16000 商用授权）",
-            licenseNote = "仓耳今楷04 的许可写在字体文件 name 表里：" +
-                "「无论以何种方式使用该字体，您必须事先获得北京仓耳文字技术有限公司的正式书面许可」；" +
-                "官网只提供个人非商业免费使用（商业授权 ¥16000 起），因此应用不内置这款字体。" +
-                "请导入你自己已获书面授权的 仓耳今楷04 字体文件。",
-            importedFileName = "tsanger-jinkai04.ttf",
+            id = ImportedId,
+            label = "导入字体",
+            faceName = "导入的字体文件",
+            detail = "从设备文件导入 TTF / OTF / TTC",
+            licenseName = "用户自备字体",
+            licenseNote = "字体文件由用户自行提供并自行确认许可；应用只读取文件里的 name 表核对，" +
+                "不随构建分发任何第三方字体文件。",
+            importedFileName = "imported.ttf",
             bundledInBuild = false,
-            familyTokens = listOf("TsangerJinKai04", "仓耳今楷04"),
         ),
     )
 
@@ -169,8 +178,8 @@ object ReaderFonts {
     }
 
     /**
-     * 导入校验：字体文件的 family 名必须命中该选项的特征词。
-     * 命中不了就是别的字体（例如把霞鹜文楷改名成「仓耳今楷04」骗不过去）。
+     * 导入校验：字体文件的 family 名必须命中该选项的特征词（通用「导入字体」没有特征词，
+     * 因此接受任意合法字体文件）。命中不了就是别的字体（例如把霞鹜文楷改名成内置字体骗不过去）。
      */
     fun matchesTargetFamily(id: String, familyName: String): Boolean {
         val option = option(id) ?: return false

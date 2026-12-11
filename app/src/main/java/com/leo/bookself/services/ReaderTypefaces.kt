@@ -17,6 +17,14 @@ object ReaderTypefaces {
 
     private const val FONT_DIR = "fonts"
 
+    /**
+     * 旧版固定项曾把用户导入的文件存成这个文件名。升级后通用「导入字体」读不到
+     * imported.ttf 时继续认它，老用户已导入的字体不会因为目录项移除而失效。
+     */
+    private val LEGACY_IMPORTED_FILES = mapOf(
+        ReaderFonts.ImportedId to listOf("tsanger-jinkai04.ttf"),
+    )
+
     data class Loaded(
         val plan: ReaderFontPlan,
         val typeface: Typeface,
@@ -50,9 +58,17 @@ object ReaderTypefaces {
         val dir = File(context.filesDir, FONT_DIR)
         if (!dir.isDirectory) return emptySet()
         return ReaderFonts.options
-            .filter { option -> option.importedFileName?.let { File(dir, it).isFile } == true }
+            .filter { option -> importedFileFor(dir, option) != null }
             .map { it.id }
             .toSet()
+    }
+
+    private fun importedFileFor(dir: File, option: ReaderFontOption): File? {
+        val names = buildList {
+            option.importedFileName?.let(::add)
+            addAll(LEGACY_IMPORTED_FILES[option.id].orEmpty())
+        }
+        return names.map { File(dir, it) }.firstOrNull { it.isFile }
     }
 
     fun planFor(context: Context, requestedId: String?): ReaderFontPlan =
@@ -64,11 +80,8 @@ object ReaderTypefaces {
         return ReaderFonts.options.associate { it.id to planReaderFont(it.id, bundled, imported) }
     }
 
-    fun importedFile(context: Context, option: ReaderFontOption): File? {
-        val name = option.importedFileName ?: return null
-        val file = File(File(context.filesDir, FONT_DIR), name)
-        return file.takeIf { it.isFile }
-    }
+    fun importedFile(context: Context, option: ReaderFontOption): File? =
+        importedFileFor(File(context.filesDir, FONT_DIR), option)
 
     fun load(context: Context, requestedId: String?, bold: Boolean): Loaded =
         load(context, requestedId, bold, fallbackAllowed = true)
@@ -134,8 +147,8 @@ object ReaderTypefaces {
     }
 
     /**
-     * 导入用户自己已获授权的字体文件：先解析、再核对 family 名，最后才落盘。
-     * 名字对不上就拒绝——不允许用别的字体冒充「仓耳今楷04」。
+     * 导入用户自己提供的字体文件：先解析、再核对 family 名，最后才落盘。
+     * 通用「导入字体」不限定 family；固定项（如内置字体的同名补充）名字对不上就拒绝。
      */
     fun import(context: Context, uri: Uri, optionId: String): ImportResult {
         val option = ReaderFonts.option(optionId) ?: return ImportResult.Failed("未知字体选项")

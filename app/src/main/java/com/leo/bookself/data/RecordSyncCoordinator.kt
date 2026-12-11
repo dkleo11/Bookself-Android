@@ -1515,7 +1515,8 @@ class RecordSyncCoordinator internal constructor(
             record.locator != null ||
             record.bookmarks.isNotEmpty() ||
             record.notes.isNotEmpty() ||
-            record.highlights.isNotEmpty()
+            record.highlights.isNotEmpty() ||
+            record.pdfMarks.isNotEmpty()
     }
 
     /**
@@ -1567,7 +1568,8 @@ class RecordSyncCoordinator internal constructor(
 internal fun mirrorNeedsPush(mirror: BookRecord?, base: BookRecord?, key: String = ""): Boolean {
     if (mirror == null) return false
     val hasBody = mirror.progress > 0.0 || mirror.page != null || mirror.locator != null ||
-        mirror.bookmarks.isNotEmpty() || mirror.notes.isNotEmpty() || mirror.highlights.isNotEmpty()
+        mirror.bookmarks.isNotEmpty() || mirror.notes.isNotEmpty() || mirror.highlights.isNotEmpty() ||
+        mirror.pdfMarks.isNotEmpty()
     if (!hasBody) return false
     if (base == null) return true
     fun rebind(record: BookRecord): BookRecord =

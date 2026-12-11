@@ -27,6 +27,12 @@ data class BookRecord(
     var bookmarks: List<BookBookmark> = emptyList(),
     var notes: List<BookNote> = emptyList(),
     var highlights: List<BookHighlight> = emptyList(),
+    /**
+     * PDF 阅读器的划线标注。iOS 1.1 起同名字段，元素格式见 [PDFMark]。
+     * 可选 + 默认空列表：旧侧车 JSON 没有这个字段也能解码，旧客户端解码时
+     * 靠 `ignoreUnknownKeys` 忽略它。
+     */
+    var pdfMarks: List<PDFMark> = emptyList(),
     var updatedAt: String = iso8601Now(),
     var deviceName: String = "",
     /**
@@ -146,7 +152,32 @@ fun mergeRecords(local: BookRecord, remote: BookRecord): BookRecord {
         idOf = { it.id },
         stamp = { it.createdAt },
     )
+    // PDF 划线：按 id 并集。schema 里没有墓碑，删除只在写入方生效；
+    // 同 id 两端都有时取 createdAt 较新的一份（划线不可编辑，通常只有一份）。
+    // 排序在 tieBreak 里做确定性裁决，避免同秒两端各留一份互相覆盖。
+    merged.pdfMarks = mergeByID(
+        local.pdfMarks, remote.pdfMarks,
+        idOf = { it.id },
+        newer = { a, b -> stampOf(a.createdAt) > stampOf(b.createdAt) },
+        tieBreak = { mark -> markStableKey(mark) },
+    )
     return merged
+}
+
+/** 同 id 的 PDF 划线在 createdAt 相同时的确定性裁决串（与参数顺序无关）。 */
+private fun markStableKey(mark: PDFMark): String = buildString {
+    append(mark.page).append('|')
+    append(mark.type.name).append('|')
+    append(mark.color).append('|')
+    append(mark.text.orEmpty())
+    for (rect in mark.rects) {
+        append('|').append(rect.x).append(',').append(rect.y)
+            .append(',').append(rect.w).append(',').append(rect.h)
+    }
+    append('#')
+    for (point in mark.points) {
+        append(point.x).append(',').append(point.y).append(';')
+    }
 }
 
 /**
@@ -253,6 +284,7 @@ fun cleanRecord(record: BookRecord): BookRecord {
         bookmarks = record.bookmarks.filter { it.locator.isNotBlank() },
         notes = record.notes.filter { it.locator.isNotBlank() && it.text.isNotBlank() },
         highlights = record.highlights.filter { it.locator.isNotBlank() },
+        pdfMarks = cleanPdfMarks(record.pdfMarks),
         // 墓碑必须原样保留（否则下一次保存就把删除证据洗掉了）；只丢掉空 id。
         deletions = record.deletions?.filter { it.id.isNotBlank() }?.ifEmpty { null },
     )

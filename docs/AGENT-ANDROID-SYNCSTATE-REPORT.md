@@ -47,7 +47,7 @@ Android 的状态表 `_ui` 是 `Map<bookId, RecordSyncUi>`，**没有条目 = �
 - `data/RecordSyncCoordinator.kt:1020` `pullRecords`：循环内只有 `Got` 分支会 `publish`
   （`needsPush` → `NOT_SYNCED`，否则 `UP_TO_DATE`）；`Skip`（pending/队列、指纹未变、远端无记录、
   基线更新）与 `Failed` 分支都不动 `_ui`。
-- `data/RecordSyncCoordinator.kt:1307` `seed`：`_ui.update { seeded }` 整表替换；没有「发布序号」概念，
+- `data/RecordSyncCoordinator.kt:1310` `seed`：`_ui.update { seeded }` 整表替换；没有「发布序号」概念，
   无法判断当前条目是否比快照新。
 - 触发链路（真实场景）：`LibraryRepository.performFullSync` 第 1 步 `refreshRemoteLibrary()` 内
   `syncQueue.seed(...)`（`LibraryRepository.kt:880`）→ 随后 `pushAllPending`（`:1044`）→
@@ -82,7 +82,7 @@ Android 的状态表 `_ui` 是 `Map<bookId, RecordSyncUi>`，**没有条目 = �
 - 上一轮是 `FAILED` 且本机镜像、基线都读不到（元数据损坏）时保留 `FAILED`，不清成「无记录」。
 - 命名空间在循环中切换（`namespaceOf() != namespace`）时立即停止，避免把状态写到新服务器名下。
 
-### 3.2 `seed()` 不再覆盖更新的状态发布（`RecordSyncCoordinator.kt:151-164`、`:1307`、`:1672`）
+### 3.2 `seed()` 不再覆盖更新的状态发布（`RecordSyncCoordinator.kt:151-164`、`:1310`、`:1675`）
 
 - 新增 `stateSeq: AtomicLong` + `stateRevs: ConcurrentHashMap<String, Long>`；每次 `publish(bookId, ui)`
   先分配序号再写 `_ui`。

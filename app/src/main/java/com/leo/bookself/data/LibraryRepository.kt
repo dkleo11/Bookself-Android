@@ -1503,8 +1503,10 @@ class LibraryRepository(val context: Context) {
     /**
      * 打开服务器书前：读一次服务器记录并决定本次阅读的起点。
      *
-     * 服务器有记录 → 以服务器进度为准（本机集合并集，不写远端）；服务器没有记录 →
-     * 本机是唯一副本，沿用原同步路径把它推上去；连不上 → 本机记录兜底。
+     * 服务器有记录 → 以服务器进度为准（本机集合并集，**不写远端 `records/<key>.json`**；
+     * 但书架进度变化仍可能经 `scheduleHomeSync` 在 3 秒后写远端 `home.json`）；
+     * 服务器没有记录 → 本机是唯一副本，沿用原同步路径把它推上去；
+     * 连不上 → 本机记录兜底。服务器记录是墓碑空文件时不首推复活。
      */
     suspend fun prepareRecordOnOpen(book: Book): SyncOutcome? = syncQueue.prepareOnOpen(book)
 

@@ -384,6 +384,20 @@ class SidecarStore(
         return runCatching { json.decodeFromString<BookRecord>(data.decodeToString()) }.getOrNull()
     }
 
+    /**
+     * 空文件 = 删除墓碑（见 [deleteRecord]）。缺失文件返回 false：那是「从未同步过」，
+     * 不是删除，开书仍应把本机进度首推上去。
+     */
+    override suspend fun isTombstone(bookKey: String): Boolean {
+        val data = try {
+            smb.readFile(settings, password, recordPath(bookKey))
+        } catch (e: Exception) {
+            if (isNotFound(e)) return false
+            throw e
+        }
+        return data.isEmpty()
+    }
+
     override suspend fun saveRecord(input: BookRecord) {
         var record = input
         if (record.bookKey.isEmpty()) record.bookKey = bookKeyForRelativePath(record.relativePath)
@@ -683,6 +697,15 @@ data class PendingEdit(
 /** 远端（sidecar）读写端口。SidecarStore 已实现本接口的签名，测试用内存假实现。 */
 interface SidecarRemote {
     suspend fun loadRecord(bookKey: String): BookRecord?
+    /**
+     * 记录文件存在但内容为空（[SidecarStore.deleteRecord] 写下的删除墓碑）。
+     *
+     * 只用于「服务器无记录」时的首推判定：墓碑按「已删除」处理，不能把本机进度
+     * 推回去复活。默认 false（内存 fake / 不支持墓碑语义的远端无需实现）。
+     * 缺失文件不是墓碑（那是「从未同步过」，应该首推）。
+     */
+    suspend fun isTombstone(bookKey: String): Boolean = false
+
     suspend fun saveRecord(input: BookRecord)
 
     /**

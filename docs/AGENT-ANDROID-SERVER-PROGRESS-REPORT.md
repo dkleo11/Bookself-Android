@@ -10,8 +10,11 @@
 1. **打开服务器书时，只要服务器可达且该书记录存在，progress / page / locator 一律取服务器值**，
    不再受本机镜像 / pending 的 `updatedAt`、镜像 mtime 影响；本机的书签 / 笔记 / 标注以服务器为底
    按 id 并集合并（只加不减，删除墓碑照常生效）。
-2. **打开书不写远端**：旧实现只要本机有「未同步改动」就在开书瞬间 `syncNow`，会把本机旧进度推回
+2. **打开书不写远端记录侧车（`records/<key>.json`）**：旧实现只要本机有「未同步改动」就在开书瞬间 `syncNow`，会把本机旧进度推回
    服务器（与本需求正好相反）。现在补推只发生在手动同步 / 书库刷新 / 后台重试。
+   **限定**：书架进度/页码真的变化时，`onApplied → scheduleHomeSync` 仍会在 3 秒后写远端
+   `home.json`（写的是服务器值），`syncReadingPlan()` 也可能写 `reading-plan.json`；因此
+   「不写远端」只对记录侧车成立（P2-1 更正）。
 3. **手动同步链路修复**：显式推送不再让服务端按 `updatedAt` 二次裁决标量，手动同步成功后服务器
    上确实是用户刚读到的进度；再次打开书按服务器记录恢复，链路闭合。
 4. 服务器无记录 → 用本机并沿用首次同步路径把本机进度推上去；离线 → 本机兜底（不回归）；
@@ -22,7 +25,7 @@
 | 场景 | 旧行为 | 新行为 |
 |---|---|---|
 | 服务器有记录，本机镜像 `updatedAt` 更新 | `prepareOnOpen` 返回 `Synchronized(本机那份)`，阅读器直接采用 → 停在本机旧进度 | 先读服务器，返回「服务器标量 + 本机集合」，即使本机时间戳更新也不退回旧页 |
-| 服务器有记录，本机镜像 mtime 比 baseline 新 | 旧 `prepareOnOpen` 触发 `syncNow`，planner 认为本机改动可信 → **Push 本机进度到服务器** | 开书只读不写；`wroteRemote=false`，`remote.saves==0` |
+| 服务器有记录，本机镜像 mtime 比 baseline 新 | 旧 `prepareOnOpen` 触发 `syncNow`，planner 认为本机改动可信 → **Push 本机进度到服务器** | 开书只读**记录侧车**不写；`wroteRemote=false`，`remote.saves==0`（`home.json` 可能 3s 后另行写入） |
 | 服务器有记录，本机 pending 的 `updatedAt` 更新 | `recordFromSyncOutcome(Pending)` 直接采用 pending；后续重试再把旧进度推回服务器 | 开书取服务器值，并把 pending 改写成「服务器标量 + 本机集合」，断掉复活路径 |
 | 服务器无该书记录 | `prepareOnOpen` → `syncNow` → Push 本机 | 不变（本机是唯一副本，首次同步把它推上去） |
 | 连不上服务器 | `prepareOnOpen` → `syncNow` 失败 → `Pending(本机)`；或 `null` + 阅读器再读一次（二次超时） | 读远端失败即返回 `Pending(本机记录)`，一次超时，阅读器不再重复打网络 |
@@ -43,7 +46,9 @@
 - **书属于另一台服务器 / 已删除的 profile**：`prepareOnOpen` 因 `!isSyncable` 返回 `null`，
   阅读器走 `RecordRouter.load`（按书自己的 profile 读）后同样用 `chooseRecordOnOpen`；只有
   `usedLocalFallback`（真正退回本机副本）时才保留「取较新一份」的旧逻辑。
-- **服务器记录被墓碑清空**（空文件 = 无记录）：按「服务器无记录」处理。
+- **服务器记录被墓碑清空**（记录文件存在但为空 = 删除墓碑）：`loadRecord` 返回 null 后，
+  `prepareOnOpen` 再用 `isTombstone` 判一次；是墓碑就**不首推**本机进度（返回 null，阅读器
+  按本机镜像打开，远端保持删除）。判不了的远端异常仍退回旧行为（见修复节 P2-5 风险）。
 - **切换服务器 / 目录期间**：采纳服务器记录后若 `namespaceOf()` 已变化，只把服务器记录交还阅读器，
   不再写任何本机状态（与既有 `ServerScopedRemote` 闸门一致）。
 
@@ -150,6 +155,7 @@ JUnit XML：`suites=89 tests=691 failures=0 errors=0 skipped=1`
    `RecordRouter`）。网络差时开书首屏会多等一次往返；离线时有「一次超时」的固定成本（旧实现同样有）。
 2. **「一律服务器优先」会丢弃本机更新的位置**：按要求实现，跨设备时钟偏差下本机刚读的几页可能在开书时
    被服务器旧值覆盖；本机集合不丢，位置以服务器为准。若日后想恢复「本机更新时提示保留本机」，需要产品决策。
+   修复节 P1-1 已补「覆盖前独立备份」：有真实本机进度被覆盖时可在 `open-backup/` 找回，但恢复仍需手工操作。
 3. **手动同步仍按 planner 判定**：本机相对 baseline 确有改动时才推送；两端都改时弹冲突让用户选。
    `saveRecordPreferScalars` 只保证「planner 决定要写的标量一定落地」，不改变「该不该写」的判定。
    特例：**没有 baseline 的首次同步**（本机从未同步过这本书、服务器上却有另一台设备写的记录）走
@@ -162,3 +168,81 @@ JUnit XML：`suites=89 tests=691 failures=0 errors=0 skipped=1`
    函数与其单测仍在 `ReaderSession.kt` / `ReaderSessionTest.kt`（不在本次白名单内，未改）。
 6. **未做实机验证**：本报告的全部结论来自 JVM 单测与静态推导，未在真实 NAS + 真机上复现用户场景；
    建议发布前用两台设备（其中一台故意调快/调慢系统时间）走一遍「读第 5 章 → 退出 → 手动同步 → 重开」。
+
+## 修复节（2026-12-11 09:40–10:05 CST）：审查 P1/P2 修复
+
+依据 `docs/REVIEW-ANDROID-SERVER-PROGRESS.md`（P1-1、P2-1/2/3/5/8/10）。只改白名单文件 +
+本报告；`services/LocalRecordStore.kt`（`FileSyncMetaStore` 类实际所在文件）未动。
+
+### P1-1 开书覆盖前写独立本地备份
+
+- 新增 `services/FileSyncMetaStore.kt`：独立小存储 `OpenRecordBackupStore`（不实现
+  `SyncMetaStore`，与 base/pending/mirror 平级但完全隔离）。
+- `adoptRemoteRecord` 在写镜像/基线**之前**判断：本机记录 `progress>0` 或 `page!=null`，
+  且与服务器标量（progress/page/locator）不同 → 原子写
+  `filesDir/Records/SyncMeta/<namespace>/open-backup/<key>.open-backup.json`
+  （内容 = 被覆盖的本机记录，含 bookKey/relativePath/书签/笔记/标注）。
+- 该目录不会被 `readBaseline/readPending/pendingBookKeys` 枚举，`pushAllPending` /
+  `retryPending` / `pullRecords` 都看不到它 → **不参与任何自动/手动同步、不会被推回服务器**，
+  也不是 pending（不会被重试通道清掉）。
+- 备份成功/失败都会写 logcat：`开书采纳服务器进度，被覆盖的本机进度已备份：<绝对路径>` /
+  `...备份写入失败（覆盖后不可恢复）：<绝对路径>`。
+- **恢复路径**：把 `<key>.open-backup.json` 复制为同 namespace 下的
+  `mirror/<key>.json`（或 `filesDir/Records/<book.id>.json` 本机回退记录），再打开书 /
+  手动同步；备份不参与同步，可反复使用。namespace 是服务器身份哈希，可在
+  `Records/SyncMeta/` 下按目录修改时间定位。
+- 单测 `prepareOnOpen_overwrittenLocalProgressIsBackedUpIndependently`：本机 0.55/第 5 章、
+  服务器 0.3/第 3 章 → 开书 0.3、备份 0.55/page5、补推 0 次、远端仍 0.3、备份保留。
+
+### P2-3 pending 改写时间戳用本机 now
+
+- 改写 pending 时 `record.updatedAt = iso8601Now()`（与 `stagedAt` 同一时刻），内容仍是
+  「服务器标量 + 本机集合」。服务器时间戳领先本机（如 2099）时，开书后第一次保存
+  （`updatedAt` = 保存时刻）不会再被 `mergePendingIntoLocal` 判成旧值，服务器旧页不会覆盖
+  刚读到的页。
+- 单测 `prepareOnOpen_rewrittenPendingUsesLocalNow_firstSaveWins`：服务器 2099/0.3/第 3 页、
+  有 pending → 开书后 pending 时间戳不是未来；模拟第一次保存到第 6 页 → 镜像与远端都第 6 页、
+  只写 1 次远端（旧实现此处会退回第 3 页且 0 次推送）。
+
+### P2-2 采纳后清理 UI 冲突/待重试状态
+
+- 采纳成功且本机写入发生后 `publishAdoptedState`：
+  - 镜像（服务器标量 + 本机集合）与基线仍有差异 → `NOT_SYNCED`（本机新增标注待合并）；
+  - 完全一致 → `UP_TO_DATE`；
+  - 两者 `conflict=null`。卡片不再显示 CONFLICT/PENDING，点「同步阅读记录」也不会用 `_ui`
+    里的旧 conflict 快照弹窗（`LibraryScreen` 读 `recordSync[id].conflict`）。
+- 测试：原 `syncNow_sameSecondBothDevicesEdit_raisesConflictAndOpenDoesNotReviveLocal` 增加
+  「开书后 UP_TO_DATE、conflict=null」断言；新增 `prepareOnOpen_clearsPendingUiState`
+  （先 seed 出 PENDING，开书后收敛为 UP_TO_DATE）。
+
+### P2-5 墓碑空文件：能判则判，风险如实记录
+
+- `SidecarRemote` 新增默认方法 `isTombstone(bookKey) = false`；`SidecarStore` 实现为
+  「`readFile` 成功且字节为空」；`ServerScopedRemote` 转发并保留服务器切换闸门。
+- `prepareOnOpen` 在 `loadRecord == null` 后判墓碑：是墓碑 → 返回 null（阅读器按本机镜像打开），
+  不写 pending、不首推，远端保持删除。
+- **仍存风险**：记录删除语义只有「空文件」，没有独立删除标记/时间戳；本次只拦开书首推。
+  开书后用户继续翻页保存，`perform/syncNow` 看到远端 null 仍会按「服务器无记录」创建记录
+  （即复活）。彻底阻止需要产品定义「墓碑是否永久压制该书同步」并持久化墓碑标记（本次未做，
+  避免改变既有同步语义）。
+- 测试 `prepareOnOpen_tombstonedRecord_doesNotPushLocalBack`；`RecordSyncCoordinatorTest`
+  补 `ServerScopedRemote.isTombstone` 的闸门/转发断言。
+
+### P2-1 / P2-10 报告与注释更正
+
+- `prepareOnOpen` / `LibraryRepository.prepareRecordOnOpen` / `ReaderScreen` 开书段注释：
+  「不写远端」限定为不写 `records/<key>.json`；`onApplied → scheduleHomeSync` 可能 3 秒后写
+  `home.json`，`syncReadingPlan()` 可能写 `reading-plan.json`。
+- `RecordSyncCoordinator.kt` 旧注释「切回那台后 seed/prepareOnOpen 会把这份进度同步上去」
+  改为「由 pushAllPending / retryPending 补推（开书不再推送）」。
+- 本报告结论 #2 / 旧行为表 / 边界行为已同步更正。
+
+### 测试与构建（修复后重跑）
+
+- `./gradlew :app:testDebugUnitTest :app:assembleDebug --console=plain --rerun-tasks`
+  → `BUILD SUCCESSFUL in 53s`，`41 actionable tasks: 41 executed`。
+- JUnit：`suites=89 tests=697 failures=0 errors=0 skipped=1`（691 → 697，净增 6；
+  唯一 skip 仍是需真实 NAS 的 `NasInteropTest.readIosRecordAndWriteBackOverSmb`）。
+- 重点套件：`RecordSyncCoordinatorChainTest 33/0/0`、`RecordSyncCoordinatorTest 10/0/0`、
+  `BookRecordMergeTest 13/0/0`。
+- APK：`app/build/outputs/apk/debug/app-debug.apk`，35,730,994 bytes（09:58 生成）。

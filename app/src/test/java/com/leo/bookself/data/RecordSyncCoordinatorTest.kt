@@ -68,6 +68,13 @@ class RecordSyncCoordinatorTest {
             // expected
         }
         assertEquals(0, fake.loads)
+        try {
+            remote.isTombstone("key")
+            fail("切换服务器后不应读取墓碑状态")
+        } catch (_: IllegalStateException) {
+            // expected
+        }
+        assertEquals(0, fake.tombstoneReads)
     }
 
     @Test
@@ -79,6 +86,9 @@ class RecordSyncCoordinatorTest {
         assertEquals(1, fake.loads)
         assertEquals(1, fake.saves)
         assertEquals(0.5, fake.current!!.progress, 0.0)
+        fake.tombstone = true
+        assertTrue("墓碑判定必须转发到底层", remote.isTombstone("key"))
+        assertEquals(1, fake.tombstoneReads)
     }
 
     /**
@@ -121,6 +131,14 @@ class RecordSyncCoordinatorTest {
         override suspend fun saveRecordPreferScalars(input: BookRecord) {
             preferSaves++
             current = input
+        }
+
+        var tombstone = false
+        var tombstoneReads = 0
+
+        override suspend fun isTombstone(bookKey: String): Boolean {
+            tombstoneReads++
+            return tombstone
         }
     }
 

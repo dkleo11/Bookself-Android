@@ -6,6 +6,7 @@ import com.leo.bookself.model.BookOrigin
 import com.leo.bookself.model.BookRecord
 import com.leo.bookself.model.RecordDeletion
 import com.leo.bookself.model.ServerSettings
+import com.leo.bookself.model.iso8601Now
 import com.leo.bookself.model.mergeRecords
 import com.leo.bookself.services.BookSyncState
 import com.leo.bookself.services.mergeSidecarRecordForSave
@@ -16,6 +17,7 @@ import com.leo.bookself.services.RemoteEntry
 import com.leo.bookself.services.SidecarRemote
 import com.leo.bookself.services.SidecarStore
 import com.leo.bookself.services.SyncOutcome
+import com.leo.bookself.services.isRecordNewer
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -107,6 +109,8 @@ class RecordSyncCoordinatorChainTest {
     private class MemoryRemote(var current: BookRecord? = null) : SidecarRemote {
         var loads = 0
         var saves = 0
+        /** 记录文件存在但为空（墓碑）：loadRecord 返回 null，isTombstone 返回 true。 */
+        var tombstoned = false
         var gate: CompletableDeferred<Unit>? = null
         val saveStarted = CompletableDeferred<Unit>()
         /** 让远端读挂住：验证其它写路径（退出 flush）是否被 bookLock 串行化。 */
@@ -120,11 +124,14 @@ class RecordSyncCoordinatorChainTest {
             return current
         }
 
+        override suspend fun isTombstone(bookKey: String): Boolean = tombstoned
+
         override suspend fun saveRecord(input: BookRecord) {
             saveStarted.complete(Unit)
             gate?.await()
             saves += 1
             current = input
+            tombstoned = false
         }
     }
 
@@ -227,6 +234,26 @@ class RecordSyncCoordinatorChainTest {
 
     private fun readMirror(root: File): BookRecord? {
         val file = mirrorFile(root)
+        if (!file.isFile) return null
+        return json.decodeFromString(BookRecord.serializer(), file.readText())
+    }
+
+    /** 模拟阅读器「刚翻到新页」的保存：直接写镜像文件（mtime = now，晚于 baseline）。 */
+    private fun writeMirrorAsReaderSave(root: File, record: BookRecord) {
+        val file = mirrorFile(root)
+        file.parentFile?.mkdirs()
+        file.writeText(json.encodeToString(BookRecord.serializer(), record))
+        file.setLastModified(System.currentTimeMillis())
+    }
+
+    /** P1-1 的独立备份：`Records/SyncMeta/<namespace>/open-backup/<key>.open-backup.json`。 */
+    private fun openBackupFile(root: File): File = File(
+        File(root, "Records/SyncMeta/$namespace/open-backup"),
+        FileSyncMetaStore.fileName(bookKey) + ".open-backup.json",
+    )
+
+    private fun readOpenBackup(root: File): BookRecord? {
+        val file = openBackupFile(root)
         if (!file.isFile) return null
         return json.decodeFromString(BookRecord.serializer(), file.readText())
     }
@@ -416,6 +443,9 @@ class RecordSyncCoordinatorChainTest {
         assertTrue(open is SyncOutcome.Synchronized)
         assertEquals(0.9, (open as SyncOutcome.Synchronized).record.progress, 0.0)
         assertEquals("pending 必须改写成服务器进度", 0.9, meta(root).readPending(bookKey)!!.record.progress, 0.0)
+        // P2-2：采纳后卡片不能再显示冲突、也不能留着旧冲突快照（否则点同步还弹旧面板）。
+        assertEquals(BookSyncState.UP_TO_DATE, coordinator.stateOf("book-1")?.state)
+        assertNull("采纳服务器记录后必须清掉冲突快照", coordinator.stateOf("book-1")?.conflict)
 
         val push = coordinator.pushAllPending(listOf(book()))
         assertEquals(0, push.pushed)
@@ -536,6 +566,166 @@ class RecordSyncCoordinatorChainTest {
         assertEquals(0, remote.saves)
         assertEquals(0.55, remote.current!!.progress, 0.0)
         assertNull(meta(root).readPending(bookKey))
+    }
+
+    /**
+     * P1-1：本机读到第五章（无 pending，只有镜像）、服务器停在第 3 章 —— 开书采纳服务器
+     * 记录前，本机第五章必须先落到独立的 open-backup；镜像被覆盖后仍可找回，且这份备份
+     * 不参与任何自动/手动同步（不会被补推复活）。
+     */
+    @Test
+    fun prepareOnOpen_overwrittenLocalProgressIsBackedUpIndependently() = runBlocking {
+        val root = tempRoot()
+        val base = rec(0.3, 3, "2026-01-01T00:00:00Z")
+        val onlyLocalCopy = rec(0.55, 5, "2026-02-01T00:00:00Z")
+        seed(root, base, onlyLocalCopy, mirrorNewerThanBaseline = true)
+        val remote = MemoryRemote(rec(0.3, 3, "2026-01-01T00:00:00Z"))
+        val coordinator = coordinator(root, remote)
+
+        val outcome = coordinator.prepareOnOpen(book())
+
+        assertTrue(outcome is SyncOutcome.Synchronized)
+        assertEquals(0.3, (outcome as SyncOutcome.Synchronized).record.progress, 0.0)
+        assertEquals(0, remote.saves)
+        // 镜像被服务器值覆盖，但备份保存的是当时唯一的本机副本。
+        assertEquals(0.3, readMirror(root)!!.progress, 0.0)
+        val backup = readOpenBackup(root)
+        assertNotNull("有真实本机进度被覆盖时必须留独立备份", backup)
+        assertEquals(0.55, backup!!.progress, 0.0)
+        assertEquals(5, backup.page)
+        assertEquals("page:5", backup.locator)
+
+        // 备份不参与同步：补推扫描看不到它，不会把 0.55 推回服务器，也不会被清理。
+        val push = coordinator.pushAllPending(listOf(book()))
+        assertEquals(0, push.pushed)
+        assertEquals(0, remote.saves)
+        assertEquals(0.3, remote.current!!.progress, 0.0)
+        assertEquals(0.55, readOpenBackup(root)!!.progress, 0.0)
+    }
+
+    /**
+     * P2-3：服务器 `updatedAt` 领先本机（2099）时，开书改写的 pending 不能沿用服务器的
+     * 未来时间戳，否则开书后第一次保存会被 `mergePendingIntoLocal` 判成「旧值」，用服务器
+     * 旧页盖掉刚读到的页。
+     */
+    @Test
+    fun prepareOnOpen_rewrittenPendingUsesLocalNow_firstSaveWins() = runBlocking {
+        val root = tempRoot()
+        val base = rec(0.3, 3, "2026-01-01T00:00:00Z")
+        val mirror = rec(0.3, 3, "2026-01-01T00:00:00Z")
+        seed(root, base, mirror, mirrorNewerThanBaseline = true)
+        val serverRecord = rec(0.3, 3, "2099-01-01T00:00:00Z")
+        meta(root).writePending(
+            bookKey,
+            PendingEdit(
+                record = rec(0.3, 3, "2026-01-01T00:00:00Z"),
+                reason = "断网暂存",
+                stagedAt = "2026-01-01T00:00:00Z",
+            ),
+        )
+        val remote = MemoryRemote(serverRecord)
+        val coordinator = coordinator(root, remote)
+
+        val open = coordinator.prepareOnOpen(book())
+        assertTrue(open is SyncOutcome.Synchronized)
+        assertEquals(0.3, (open as SyncOutcome.Synchronized).record.progress, 0.0)
+
+        val rewritten = meta(root).readPending(bookKey)!!.record
+        assertFalse(
+            "pending 不得沿用服务器的未来 updatedAt",
+            isRecordNewer(rewritten.updatedAt, iso8601Now()),
+        )
+        assertTrue(
+            "pending 时间戳应改成本机 now",
+            isRecordNewer(rewritten.updatedAt, "2026-01-01T00:00:00Z"),
+        )
+
+        // 开书后用户读到第 6 页：第一次保存必须是「更新的一份」，不能被 pending 旧页盖掉。
+        writeMirrorAsReaderSave(root, rec(0.32, 6, iso8601Now()))
+        val save = coordinator.syncNow(book())
+
+        assertTrue(save is SyncOutcome.Synchronized)
+        assertEquals("刚读到的页不能被服务器旧页覆盖", 6, readMirror(root)!!.page)
+        assertEquals(6, remote.current!!.page)
+        assertEquals(1, remote.saves)
+    }
+
+    /** P2-8：服务器无记录、本机有进度 → 首推（并创建远端记录）。 */
+    @Test
+    fun prepareOnOpen_serverMissingRecord_pushesLocalProgress() = runBlocking {
+        val root = tempRoot()
+        seed(root, base = null, mirror = rec(0.3, 3, "2026-01-01T00:00:00Z"))
+        val remote = MemoryRemote(null)
+        val coordinator = coordinator(root, remote)
+
+        val outcome = coordinator.prepareOnOpen(book())
+
+        assertTrue(outcome is SyncOutcome.Synchronized)
+        assertTrue("首次同步必须真的写远端", (outcome as SyncOutcome.Synchronized).wroteRemote)
+        assertEquals(1, remote.saves)
+        assertEquals(0.3, remote.current!!.progress, 0.0)
+        assertEquals(3, remote.current!!.page)
+    }
+
+    /** P2-8：服务器与本机都没有记录 → 返回 null（阅读器按空记录打开），不产生远端写。 */
+    @Test
+    fun prepareOnOpen_bothSidesEmpty_returnsNull() = runBlocking {
+        val root = tempRoot()
+        val remote = MemoryRemote(null)
+        val coordinator = coordinator(root, remote)
+
+        assertNull(coordinator.prepareOnOpen(book()))
+        assertEquals(0, remote.saves)
+        assertNull(readMirror(root))
+    }
+
+    /**
+     * P2-5：远端记录文件是墓碑空文件（loadRecord → null 且 isTombstone → true）时，
+     * 本机进度不能被首推复活；镜像保持不动，远端保持删除状态。
+     */
+    @Test
+    fun prepareOnOpen_tombstonedRecord_doesNotPushLocalBack() = runBlocking {
+        val root = tempRoot()
+        val local = rec(0.5, 5, "2026-01-01T00:00:00Z")
+        seed(root, base = null, mirror = local)
+        val remote = MemoryRemote(null).apply { tombstoned = true }
+        val coordinator = coordinator(root, remote)
+
+        assertNull("墓碑记录不能按『无记录』首推", coordinator.prepareOnOpen(book()))
+        assertEquals(0, remote.saves)
+        assertEquals(0.5, readMirror(root)!!.progress, 0.0)
+        assertTrue("墓碑状态保持（不复活）", remote.tombstoned)
+    }
+
+    /**
+     * P2-2：`_ui` 里残留 PENDING（断网暂存）时，开书采纳服务器记录后必须收敛成实际状态，
+     * 卡片不再显示「待重试」，也没有旧冲突快照。
+     */
+    @Test
+    fun prepareOnOpen_clearsPendingUiState() = runBlocking {
+        val root = tempRoot()
+        val base = rec(0.3, 3, "2026-01-01T00:00:00Z")
+        val mirror = rec(0.5, 5, "2026-02-01T00:00:00Z")
+        seed(root, base, mirror, mirrorNewerThanBaseline = true)
+        meta(root).writePending(
+            bookKey,
+            PendingEdit(rec(0.5, 5, "2026-02-01T00:00:00Z"), "断网暂存", "2026-02-01T00:00:00Z"),
+        )
+        val remote = MemoryRemote(rec(0.55, 5, "2026-01-15T00:00:00Z"))
+        // Unconfined：seed 的 launch 立即执行完，测试不需要轮询等待状态。
+        val coordinator = coordinator(
+            root,
+            remote,
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+        )
+        coordinator.seed(listOf(book()))
+        assertEquals(BookSyncState.PENDING, coordinator.stateOf("book-1")?.state)
+
+        val outcome = coordinator.prepareOnOpen(book())
+
+        assertTrue(outcome is SyncOutcome.Synchronized)
+        assertEquals(BookSyncState.UP_TO_DATE, coordinator.stateOf("book-1")?.state)
+        assertNull(coordinator.stateOf("book-1")?.conflict)
     }
 
     /** 连不上服务器：打开书回退本机记录（离线不回归），且不会写任何远端。 */

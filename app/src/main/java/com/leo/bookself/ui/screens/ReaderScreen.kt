@@ -723,7 +723,8 @@ fun ReaderScreen(
         if (repo.consumeSyncFailedFlag(book.id)) {
             showToast("上次的阅读进度未能同步到服务器，已保存在本机")
         }
-        // 服务器书：有未同步改动/暂存记录时先同步一次；无改动不打网络。
+        // 服务器书：先读服务器记录决定开书起点。服务器有记录 → 服务器标量 + 本机集合；
+        // 无记录才首推本机；连不上 → 本机兜底。这里不再「有未同步改动就先同步一次」。
         val syncOutcome = if (serverBook) {
             try {
                 repo.prepareRecordOnOpen(book)

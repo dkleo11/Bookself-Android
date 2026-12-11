@@ -19,6 +19,7 @@ import com.leo.bookself.services.ConflictChoice
 import com.leo.bookself.services.FileSyncMetaStore
 import com.leo.bookself.services.Hashing
 import com.leo.bookself.services.LocalRecordStore
+import com.leo.bookself.services.OpenRecordBackupStore
 import com.leo.bookself.services.PendingEdit
 import com.leo.bookself.services.ReadingPlanRecord
 import com.leo.bookself.services.ReadingTimeSync
@@ -513,7 +514,8 @@ class RecordSyncCoordinator internal constructor(
         }
         if (key == null) return
         // 书属于另一套 profile：远端不可用（密码/配置都在那台名下），但本机镜像已经落在
-        // 它自己的命名空间；切回那台后 seed/prepareOnOpen 会把这份进度同步上去。
+        // 它自己的命名空间；切回那台后由 pushAllPending / retryPending 补推（开书不再推送，
+        // P2-10：旧注释说「seed/prepareOnOpen 会同步上去」已过期）。
         if (identity != null && identity != activeIdentity) {
             publish(
                 book.id,
@@ -621,9 +623,19 @@ class RecordSyncCoordinator internal constructor(
      * 服务器没有该书记录 → 本机是唯一副本，沿用原路径（首次同步会把本机进度推上去）；
      * 连不上服务器 → 返回本机记录兜底（离线不回归）。
      *
-     * 打开书**不写远端**：这里刻意不再调用 [syncNow]。旧实现只要本机有未同步改动就同步一次，
-     * 于是「本机旧进度 + 本机镜像 mtime 较新」会在开书时把旧进度推回服务器，正好和
-     * 「服务器优先」相反。补推交给手动同步 / 书库刷新（[pushAllPending] / [retryPending]）。
+     * 打开书**不写远端书籍记录**：这里刻意不再调用 [syncNow]。旧实现只要本机有未同步改动
+     * 就同步一次，于是「本机旧进度 + 本机镜像 mtime 较新」会在开书时把旧进度推回服务器，
+     * 正好和「服务器优先」相反。补推交给手动同步 / 书库刷新（[pushAllPending] / [retryPending]）。
+     *
+     * 注意：「不写远端」只对 `records/<key>.json`（记录侧车）成立。采纳成功后 [onApplied]
+     * 回写书架，进度/页码真的变化时会经 `scheduleHomeSync`（3 秒防抖）写远端 `home.json`
+     * （写的是服务器值）；[syncReadingPlan] 也可能写 `reading-plan.json`。报告/注释不应把
+     * 它说成「完全不写远端」（P2-1）。
+     *
+     * 采纳前若本机有真实进度（progress>0 或 page!=null）且与服务器标量不同，会先写一份独立
+     * 备份 `open-backup/<key>.open-backup.json`（P1-1）。该目录不参与任何自动/手动同步
+     * （[FileSyncMetaStore.readPending] / `pendingBookKeys()` / [pullRecords] 都不枚举它），
+     * 只供用户手工恢复被覆盖的本机位置。
      */
     suspend fun prepareOnOpen(book: Book): SyncOutcome? {
         // 开书是用户回到 app 后最稳定的触发点：顺带把阅读计划（目标 + 时长）并进侧车，
@@ -637,11 +649,10 @@ class RecordSyncCoordinator internal constructor(
         val meta = metaFor(namespace)
 
         // 先读服务器：能读到时它就是进度的权威，本机时间戳再新也不采用。
+        val remoteClient = runtime.remoteFor(settings, runtime.passwordFor(settings))
         val remote = try {
             withContext(Dispatchers.IO) {
-                bookLock(book.id).withLock {
-                    runtime.remoteFor(settings, runtime.passwordFor(settings)).loadRecord(key)
-                }
+                bookLock(book.id).withLock { remoteClient.loadRecord(key) }
             }
         } catch (e: CancellationException) {
             throw e
@@ -655,10 +666,32 @@ class RecordSyncCoordinator internal constructor(
                 bookLock(book.id).withLock { adoptRemoteRecord(book, namespace, key, meta, remote) }
             }
             // 书架卡片同步采用服务器进度，否则列表还停在本机旧页，看起来像「没生效」。
-            onApplied(book.id, adopted)
+            onApplied(book.id, adopted.record)
+            // P2-2：采纳后清掉卡片上残留的冲突/待重试状态，否则点「同步阅读记录」
+            // 仍会拿内存里的旧冲突快照弹窗，和刚采纳的服务器进度不一致。
+            if (adopted.wroteLocal) publishAdoptedState(book.id, adopted)
             // 服务器记录原样（+本机集合）作为本次阅读的起点；`wroteRemote=false` 明确
-            // 表示这次没有、也不该有远端写入。
-            return SyncOutcome.Synchronized(adopted, wroteRemote = false)
+            // 表示这次没有、也不该有记录侧车的远端写入。
+            return SyncOutcome.Synchronized(adopted.record, wroteRemote = false)
+        }
+
+        // 服务器上没有这本书的记录。先判墓碑：记录文件存在但内容为空（deleteRecord 的
+        // 删除语义）。按「无记录」首推会把本机进度写回去，等于复活一条被删除的记录。
+        // 判不了（远端异常/旧 fake）才退回旧行为，并在报告里注明风险。
+        val tombstoned = try {
+            withContext(Dispatchers.IO) {
+                bookLock(book.id).withLock { remoteClient.isTombstone(key) }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            runtime.logW("打开书判定服务器记录墓碑失败：${e.message}", e)
+            false
+        }
+        if (tombstoned) {
+            runtime.logW("服务器上这本书的记录已删除（墓碑空文件），本次不首推本机进度：$key", null)
+            // null → 阅读器退回本机副本展示；不写 pending、不推送，墓碑保持删除状态。
+            return null
         }
 
         // 服务器上没有这本书的记录：本机是唯一副本，有内容就沿用原同步路径把它推上去。
@@ -697,16 +730,52 @@ class RecordSyncCoordinator internal constructor(
     }
 
     /**
+     * 采纳服务器记录后收敛卡片状态（P2-2）。
+     *
+     * 采纳前 `_ui` 里可能残留 CONFLICT/PENDING（自动冲突暂存、断网失败等）。开书既然已经
+     * 以服务器记录为起点，就要把状态改成「实际剩余工作量」：
+     *  - 镜像（服务器标量 + 本机集合）与基线仍有差异 → NOT_SYNCED，等补推本机标注；
+     *  - 完全一致 → UP_TO_DATE。
+     * 两者都不携带 `conflict` 快照，书库再点「同步阅读记录」不会弹旧冲突面板。
+     */
+    private fun publishAdoptedState(bookId: String, adopted: OpenAdoption) {
+        publish(
+            bookId,
+            if (adopted.hasUnsyncedLocal) {
+                RecordSyncUi(
+                    BookSyncState.NOT_SYNCED,
+                    reason = "已采用服务器进度，本机新增的标注待合并",
+                )
+            } else {
+                RecordSyncUi(BookSyncState.UP_TO_DATE)
+            },
+        )
+    }
+
+    /** 开书采纳服务器记录的结果：展示记录 + 本机写入是否发生 + 是否仍有本机改动待补推。 */
+    private data class OpenAdoption(
+        val record: BookRecord,
+        val wroteLocal: Boolean,
+        val hasUnsyncedLocal: Boolean,
+    )
+
+    /**
      * 把服务器记录采纳为本机起点，返回给阅读器展示的记录。
      *
      * 三份本机写入各自的作用：
      *  - **镜像 = 展示记录**：离线兜底与「服务器权威」一致；否则下一次 [pullRecords]
      *    会看到「mtime 较新的本机镜像」，把旧进度当成待推送改动保留下来并回推。
-     *  - **基线 = 服务器原样**：本机独有的集合才算「待合并改动」，下一轮
-     *    [pushAllPending] 只补推集合并集（planner 以基线标量为底，不会带旧进度）。
-     *  - **pending = 展示记录**（仅原本有 pending 时）：旧 pending 的 updatedAt 可能比
-     *    服务器新，留着它会在下一次重试的 `mergePendingIntoLocal` 里赢过服务器进度，
-     *    把旧进度又推回服务器。改写成服务器标量即断掉这条复活路径。
+     *  - **pending = 展示记录 + 本机 now**（仅原本有 pending 时）：旧 pending 的 updatedAt
+     *    可能比服务器新，留着它会在下一次重试的 `mergePendingIntoLocal` 里赢过服务器进度，
+     *    把旧进度又推回服务器。改写成服务器标量即断掉这条复活路径；时间戳必须用本机 now
+     *    （P2-3）——沿用服务器的未来时间戳会让开书后第一次保存被判成「旧值」，用服务器
+     *    旧页覆盖刚读到的页。
+     *  - **基线 = 服务器原样**：本机独有的集合才算「待合并改动」，下一轮 [pushAllPending]
+     *    只补推集合并集（planner 以基线标量为底，不会带旧进度）。
+     *
+     * P1-1：覆盖本机镜像/基线前，若本机记录有真实标量且与服务器不同，先写一份
+     * [OpenRecordBackupStore] 独立备份（不参与同步），避免「离线读完 → 进程被杀 →
+     * 联网先开书」时第 5 章唯一副本被服务器第 3 章直接覆盖且无处找回。
      */
     private suspend fun adoptRemoteRecord(
         book: Book,
@@ -714,40 +783,70 @@ class RecordSyncCoordinator internal constructor(
         key: String,
         meta: FileSyncMetaStore,
         remote: BookRecord,
-    ): BookRecord {
+    ): OpenAdoption {
         val pending = runCatching { meta.readPending(key) }.getOrNull()
         val mirror = readMirror(namespace, key)
             ?: runCatching { runtime.loadLocal(book.id) }.getOrNull()
-        val chosen = chooseRecordOnOpen(remote, localRecordsForOpen(pending?.record, mirror)).record
-            ?: remote
+        val local = localRecordsForOpen(pending?.record, mirror)
+        val chosen = chooseRecordOnOpen(remote, local).record ?: remote
         // 期间切了服务器/目录：本次采纳作废，只把服务器记录交还阅读器，不写任何本机状态。
-        if (namespaceOf() != namespace) return chosen
+        if (namespaceOf() != namespace) {
+            return OpenAdoption(chosen, wroteLocal = false, hasUnsyncedLocal = false)
+        }
+        // P1-1：本机有真实进度且与服务器标量不同 → 覆盖前落独立备份。
+        // 目录是 `open-backup/`，不会被 readPending/readBaseline/pendingBookKeys 枚举，
+        // 也不会被 pushAllPending / retryPending / pullRecords 自动推回服务器。
+        if (local != null && needsOpenBackup(local, remote)) {
+            val store = openBackupFor(namespace)
+            val path = store.fileFor(key).absolutePath
+            if (runCatching { store.write(key, local) }.getOrDefault(false)) {
+                runtime.logW("开书采纳服务器进度，被覆盖的本机进度已备份：$path", null)
+            } else {
+                runtime.logW("开书采纳服务器进度，本机进度备份写入失败（覆盖后不可恢复）：$path", null)
+            }
+        }
         // 写序与 pullRecords 的 P0-2 一致：镜像 → pending → 基线。任何一步失败都不推进
         // 基线，下一轮 pull/planner 会按旧的「两端都改」收敛，而不会把旧进度推上去。
         if (!writeMirror(namespace, key, chosen)) {
             runtime.logW("打开书写入本机镜像失败，本次仅显示服务器记录：$key", null)
-            return chosen
+            return OpenAdoption(chosen, wroteLocal = false, hasUnsyncedLocal = false)
         }
+        val now = iso8601Now()
         var staged = true
         if (pending != null) {
             staged = runCatching {
                 meta.writePending(
                     key,
                     PendingEdit(
-                        record = chosen,
+                        // 内容 = 服务器标量 + 本机集合；时间戳 = 本机 now（P2-3），
+                        // 让开书后的第一次保存一定是「更新的一份」。
+                        record = chosen.copy(updatedAt = now),
                         reason = "打开书时以服务器进度为准，本机标注待合并",
-                        stagedAt = iso8601Now(),
+                        stagedAt = now,
                     ),
                 )
             }.onFailure { runtime.logW("打开书改写暂存记录失败：${it.message}", it) }
                 .getOrDefault(false)
         }
-        if (!staged) return chosen
+        if (!staged) {
+            return OpenAdoption(chosen, wroteLocal = true, hasUnsyncedLocal = true)
+        }
         runCatching { meta.writeBaseline(key, remote) }.onFailure {
             runtime.logW("打开书写入同步基线失败：${it.message}", it)
         }
-        return chosen
+        // 剩余本机改动：镜像（服务器标量 + 本机集合）与基线（服务器原样）是否仍有差异。
+        // 只差集合 → 等补推；完全一致 → 已同步。基线写失败时这里同样会返回 true。
+        val residual = mirrorDiffersFromBaseline(namespace, book, key, meta)
+        return OpenAdoption(chosen, wroteLocal = true, hasUnsyncedLocal = residual)
     }
+
+    /** P1-1 的备份判据：本机有真实阅读位置且与服务器标量不同，覆盖才会造成损失。 */
+    private fun needsOpenBackup(local: BookRecord, remote: BookRecord): Boolean =
+        (local.progress > 0.0 || local.page != null) &&
+            BookRecordSyncPlanner.scalarDiffers(local, remote)
+
+    private fun openBackupFor(namespace: String): OpenRecordBackupStore =
+        OpenRecordBackupStore.forMetaRoot(File(runtime.filesDir, "$META_ROOT/$namespace"))
 
     /** 服务器刷新成功（网络恢复）后重放暂存记录。 */
     fun retryPending(books: List<Book>) {
@@ -1486,5 +1585,11 @@ internal class ServerScopedRemote(
     override suspend fun saveRecordPreferScalars(input: BookRecord) {
         if (!isSameServer()) throw IllegalStateException(changedMessage)
         store.saveRecordPreferScalars(input)
+    }
+
+    /** 墓碑判定也要过同一道闸门：切了服务器就不该读旧服务器目录的存在性。 */
+    override suspend fun isTombstone(bookKey: String): Boolean {
+        if (!isSameServer()) throw IllegalStateException(changedMessage)
+        return store.isTombstone(bookKey)
     }
 }

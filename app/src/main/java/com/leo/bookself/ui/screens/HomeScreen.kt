@@ -64,6 +64,7 @@ import com.leo.bookself.data.RemoteState
 import com.leo.bookself.design.BooksTheme
 import com.leo.bookself.model.Book
 import com.leo.bookself.model.BookOrigin
+import com.leo.bookself.model.authorLine
 import com.leo.bookself.model.homeShelfSections
 import com.leo.bookself.ui.components.BookCover
 import com.leo.bookself.ui.components.BookOverflowMenu
@@ -122,6 +123,10 @@ fun HomeScreen(
         homeShelfSections(serverBooks, uiState.homeIndex, localBooks)
     }
     val books = sections.allBooks
+    // 作者栏统一「作者-来源」：来源名按书的服务器身份匹配 profile，本机为「本机」。
+    val authorTextOf: (Book) -> String = { book ->
+        authorLine(book.author, library.settingsStore.sourceNameFor(book))
+    }
     val loaded = uiState.ready
     val loadingServer = settings.isConfigured && uiState.remote is RemoteState.Loading
     // 启动停在上次选中的服务器、但本机还没有该服务器的书时，首页自己拉一次：
@@ -234,6 +239,7 @@ fun HomeScreen(
                             items(sections.continueReading, key = { it.id }) { book ->
                                 ContinueReadingCard(
                                     book = book,
+                                    authorText = authorTextOf(book),
                                     isWide = isWide,
                                     onOpen = { onOpenBook(book) },
                                     onToggleFinished = { library.toggleFinished(it) },
@@ -248,6 +254,7 @@ fun HomeScreen(
                         HomeCoverShelf(
                             books = sections.wantToRead,
                             padding = padding,
+                            authorTextOf = authorTextOf,
                             onOpenBook = onOpenBook,
                         )
                     }
@@ -258,6 +265,7 @@ fun HomeScreen(
                         HomeCoverShelf(
                             books = sections.finished,
                             padding = padding,
+                            authorTextOf = authorTextOf,
                             onOpenBook = onOpenBook,
                         )
                     }
@@ -269,6 +277,7 @@ fun HomeScreen(
                         HomeCoverShelf(
                             books = sections.local,
                             padding = padding,
+                            authorTextOf = authorTextOf,
                             onOpenBook = onOpenBook,
                         )
                     }
@@ -307,6 +316,7 @@ private fun HomeSection(
 private fun HomeCoverShelf(
     books: List<Book>,
     padding: Dp,
+    authorTextOf: (Book) -> String,
     onOpenBook: (Book) -> Unit,
 ) {
     LazyRow(
@@ -315,7 +325,11 @@ private fun HomeCoverShelf(
         horizontalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         items(books, key = { it.id }) { book ->
-            HomeShelfTile(book = book, onOpen = { onOpenBook(book) })
+            HomeShelfTile(
+                book = book,
+                authorText = authorTextOf(book),
+                onOpen = { onOpenBook(book) },
+            )
         }
     }
 }
@@ -353,6 +367,7 @@ internal fun continueReadingCardHeightDp(isWide: Boolean, fontScale: Float): Flo
 @Composable
 private fun ContinueReadingCard(
     book: Book,
+    authorText: String,
     isWide: Boolean,
     onOpen: () -> Unit,
     onToggleFinished: (Book) -> Unit,
@@ -415,7 +430,7 @@ private fun ContinueReadingCard(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = book.authorText,
+                    text = authorText,
                     fontSize = 13.sp,
                     lineHeight = 15.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -451,6 +466,7 @@ private fun ContinueReadingCard(
 @Composable
 private fun HomeShelfTile(
     book: Book,
+    authorText: String,
     onOpen: () -> Unit,
 ) {
     Column(
@@ -476,7 +492,7 @@ private fun HomeShelfTile(
                 overflow = TextOverflow.Ellipsis,
             )
             Text(
-                text = book.authorText,
+                text = authorText,
                 fontSize = 11.sp,
                 lineHeight = 13.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,

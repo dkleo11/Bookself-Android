@@ -10,6 +10,7 @@ import com.leo.bookself.model.BookRecord
 import com.leo.bookself.model.ReadingPlan
 import com.leo.bookself.model.ServerSettings
 import com.leo.bookself.model.ServerSettingsStore
+import com.leo.bookself.model.needsRealAuthor
 import com.leo.bookself.services.BookCache
 import com.leo.bookself.services.BookFileParser
 import com.leo.bookself.services.ConflictChoice
@@ -74,6 +75,13 @@ enum class LibraryFilter(val label: String) {
     SERVER("服务器"),
     PDF("PDF"),
 }
+
+/**
+ * 刷新服务器书时沿用的作者：旧版写死的占位「家庭服务器」视为空，等后台
+ * OPF 补全替换；新书也一律先空——绝不把来源名当作者写进数据。
+ */
+internal fun serverBookAuthorForRefresh(old: Book?): String =
+    old?.author?.takeUnless { needsRealAuthor(it) } ?: ""
 
 /**
  * 书库来源：用户上一次在「书库」标题旁选的「本机 / 某台服务器」。
@@ -152,6 +160,8 @@ class LibraryRepository(val context: Context) {
     private var homeSyncJob: Job? = null
     /** 正在拉封面 / 已经拉过的书：避免列表每帧重复触发同一本的 SMB 往返。 */
     private val coverRequestsInFlight = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+    /** 作者补全一次只跑一条：启动、刷新、详情页可能同时触发，别打多份 SMB 流量。 */
+    private val authorFillRunning = java.util.concurrent.atomic.AtomicBoolean(false)
 
     /**
      * 阅读记录同步接线：服务器书的日常保存走长期队列（先落本机镜像，再串行/防抖
@@ -223,6 +233,7 @@ class LibraryRepository(val context: Context) {
         )
         applyOfflineHomeIndex()
         scope.launch { ensureCovers() }
+        scope.launch { ensureRemoteAuthors() }
         syncQueue.seed(_state.value.books)
     }
 
@@ -820,7 +831,7 @@ class LibraryRepository(val context: Context) {
                 Book(
                     id = id,
                     title = old?.title ?: entry.name.substringBeforeLast('.'),
-                    author = old?.author ?: "家庭服务器",
+                    author = serverBookAuthorForRefresh(old),
                     format = if (entry.fileExtension == "pdf") BookFormat.pdf else BookFormat.epub,
                     fileName = old?.fileName,
                     remotePath = entry.path,
@@ -855,6 +866,7 @@ class LibraryRepository(val context: Context) {
             }
             save(immediate = true)
             scope.launch { ensureCovers() }
+            scope.launch { ensureRemoteAuthors() }
             // 刷新成功说明网络已恢复：播种状态并重放断网时暂存的记录。
             syncQueue.seed(_state.value.books)
             syncQueue.retryPending(_state.value.books)
@@ -1403,6 +1415,75 @@ class LibraryRepository(val context: Context) {
                 }
             }
         }
+    }
+
+    /**
+     * 服务器书作者补全：旧版从 SMB 目录建书时把作者写死成「家庭服务器」，这里只
+     * range 读远端 EPUB 的 OPF（不下载整本）解析 dc:creator。断网 / 坏文件 / 未配置
+     * 一律静默跳过，下次刷新或启动再试；成功结果凑成一批，只保存一次。
+     * PDF 不补（需要整本，和封面同一条规则）。
+     */
+    private suspend fun ensureRemoteAuthors() {
+        if (!authorFillRunning.compareAndSet(false, true)) return
+        try {
+            val candidates = _state.value.books.filter { book ->
+                book.originResolved == BookOrigin.server &&
+                    book.format == BookFormat.epub &&
+                    !book.remotePath.isNullOrBlank() &&
+                    needsRealAuthor(book.author)
+            }
+            if (candidates.isEmpty()) return
+            val found = LinkedHashMap<String, String>()
+            var consecutiveErrors = 0
+            for (book in candidates) {
+                val author = try {
+                    fetchRemoteAuthor(book)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w("Bookself", "补全服务器书作者失败：${book.title}", e)
+                    consecutiveErrors += 1
+                    // 连续失败多半是断网 / 服务器没开机：立刻收手，别逐本等超时。
+                    if (consecutiveErrors >= 3) break
+                    continue
+                }
+                consecutiveErrors = 0
+                // OPF 里写的是「家庭服务器」也只当占位，不写回。
+                if (author != null && !needsRealAuthor(author)) found[book.id] = author
+            }
+            if (found.isEmpty()) return
+            var changed = false
+            _state.update { current ->
+                val next = current.books.map { book ->
+                    val author = found[book.id] ?: return@map book
+                    if (book.author == author) return@map book
+                    changed = true
+                    book.copy(author = author)
+                }
+                if (!changed) current else current.copy(books = sorted(next, current.sortOrder))
+            }
+            if (changed) save(immediate = true)
+        } finally {
+            authorFillRunning.set(false)
+        }
+    }
+
+    /** 书所属服务器的配置：身份匹配 profile；旧数据没有身份才回退当前配置。 */
+    private fun settingsForShelfAuthor(book: Book): ServerSettings? {
+        val identity = book.remoteShelfIdentity
+        if (identity.isNullOrBlank()) {
+            return settingsStore.settings.takeIf { it.isConfigured }
+        }
+        return settingsStore.profiles.firstOrNull { serverIdentityFor(it) == identity }
+    }
+
+    /** 单本服务器 EPUB 的作者：只 range 读 OPF；未配置 / 身份失配时返回 null。 */
+    private suspend fun fetchRemoteAuthor(book: Book): String? {
+        val path = book.remotePath ?: return null
+        val settings = settingsForShelfAuthor(book) ?: return null
+        if (!settings.isConfigured) return null
+        val password = settingsStore.passwordFor(settings)
+        return RemoteCoverExtractor.authorOf(SmbByteRangeSource(smb, settings, password, path))
     }
 
     /**

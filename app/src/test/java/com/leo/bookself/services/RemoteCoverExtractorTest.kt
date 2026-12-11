@@ -141,4 +141,87 @@ class RemoteCoverExtractorTest {
         assertEquals(-1, findEocdOffset(ByteArray(0)))
         assertEquals(-1, findEocdOffset(ByteArray(21)))
     }
+
+    // MARK: - 远端作者（OPF dc:creator）
+
+    @Test
+    fun authorIsReadFromOpfCreator() = runBlocking {
+        val epub = makeEpub(
+            opf = """<?xml version="1.0" encoding="UTF-8"?>
+                <package xmlns="http://www.idpf.org/2007/opf">
+                  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:title>围城</dc:title>
+                    <dc:creator>钱钟书</dc:creator>
+                  </metadata>
+                  <manifest>
+                    <item id="c1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
+                  </manifest>
+                  <spine><itemref idref="c1"/></spine>
+                </package>""",
+            extra = listOf(
+                "OEBPS/text/ch1.xhtml" to "<html><body><p>正文</p></body></html>".toByteArray(),
+            ),
+        )
+        try {
+            assertEquals("钱钟书", RemoteCoverExtractor.authorOf(FileByteRangeSource(epub)))
+        } finally {
+            epub.delete()
+        }
+    }
+
+    @Test
+    fun authorWithAttributesAndEntitiesIsDecoded() = runBlocking {
+        val epub = makeEpub(
+            opf = """<?xml version="1.0" encoding="UTF-8"?>
+                <package xmlns="http://www.idpf.org/2007/opf">
+                  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+                    <dc:creator opf:role="aut">&#38065;钟书 &amp; 杨绛</dc:creator>
+                  </metadata>
+                  <manifest/>
+                  <spine/>
+                </package>""",
+            extra = emptyList(),
+        )
+        try {
+            assertEquals("钱钟书 & 杨绛", RemoteCoverExtractor.authorOf(FileByteRangeSource(epub)))
+        } finally {
+            epub.delete()
+        }
+    }
+
+    @Test
+    fun missingCreatorReturnsNull() = runBlocking {
+        val epub = makeEpub(
+            opf = """<?xml version="1.0" encoding="UTF-8"?>
+                <package xmlns="http://www.idpf.org/2007/opf">
+                  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:title>没有作者</dc:title>
+                  </metadata>
+                  <manifest/>
+                  <spine/>
+                </package>""",
+            extra = emptyList(),
+        )
+        try {
+            assertEquals(null, RemoteCoverExtractor.authorOf(FileByteRangeSource(epub)))
+        } finally {
+            epub.delete()
+        }
+    }
+
+    @Test
+    fun creatorParsingSkipsEmptyFirstAndTakesFirstRealOne() {
+        val opf = """<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+            <dc:creator>   </dc:creator>
+            <dc:creator opf:role="aut"><b>钱钟书</b></dc:creator>
+            <dc:creator>杨绛</dc:creator>
+        </metadata>"""
+        assertEquals("钱钟书", RemoteCoverExtractor.creatorOf(opf))
+    }
+
+    @Test
+    fun creatorParsingReturnsNullForMalformedOrMissingXml() {
+        assertEquals(null, RemoteCoverExtractor.creatorOf("<package><metadata></package>"))
+        assertEquals(null, RemoteCoverExtractor.creatorOf("not xml at all"))
+    }
 }

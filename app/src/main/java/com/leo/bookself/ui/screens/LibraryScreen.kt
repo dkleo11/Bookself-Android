@@ -79,6 +79,7 @@ import com.leo.bookself.data.LibraryRepository
 import com.leo.bookself.data.RemoteState
 import com.leo.bookself.design.BooksTheme
 import com.leo.bookself.model.Book
+import com.leo.bookself.model.authorLine
 import com.leo.bookself.services.BookSyncState
 import com.leo.bookself.services.ConflictChoice
 import com.leo.bookself.services.ShelfCollection
@@ -619,6 +620,7 @@ fun LibraryScreen(
                         Column {
                             LibraryListRow(
                                 book = book,
+                                authorText = authorLine(book.author, library.settingsStore.sourceNameFor(book)),
                                 onOpen = { onOpenBook(book) },
                                 onToggleFinished = { library.toggleFinished(it) },
                                 needsDownload = needsDownload,
@@ -1006,6 +1008,7 @@ private fun LibraryGridCell(
 @Composable
 private fun LibraryListRow(
     book: Book,
+    authorText: String,
     onOpen: () -> Unit,
     onToggleFinished: (Book) -> Unit,
     needsDownload: Boolean,
@@ -1042,7 +1045,7 @@ private fun LibraryListRow(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = book.authorText,
+                    text = authorText,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Medium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,

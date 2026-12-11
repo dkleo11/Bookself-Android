@@ -64,6 +64,7 @@ import com.leo.bookself.data.LibrarySource
 import com.leo.bookself.design.BooksTheme
 import com.leo.bookself.model.Book
 import com.leo.bookself.model.BookOrigin
+import com.leo.bookself.model.authorLine
 import com.leo.bookself.services.EInkMode
 import com.leo.bookself.services.SearchText
 import com.leo.bookself.ui.components.BookCover
@@ -277,6 +278,7 @@ fun SearchScreen(
                 itemsIndexed(shownResults, key = { _, book -> book.id }) { index, book ->
                     SearchResultRow(
                         book = book,
+                        authorText = authorLine(book.author, library.settingsStore.sourceNameFor(book)),
                         onClick = {
                             fieldFocused = false
                             dismissIme()
@@ -473,6 +475,7 @@ private fun RecentSearches(
 @Composable
 private fun SearchResultRow(
     book: Book,
+    authorText: String,
     onClick: () -> Unit,
 ) {
     Row(
@@ -497,7 +500,7 @@ private fun SearchResultRow(
                 overflow = TextOverflow.Ellipsis,
             )
             Text(
-                text = book.authorText,
+                text = authorText,
                 fontSize = 13.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,

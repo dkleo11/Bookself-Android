@@ -532,17 +532,26 @@ class LibraryRepository(val context: Context) {
         if (changed) save(immediate = true)
     }
 
-    fun markOpened(book: Book, progress: Double? = null) {
+    /**
+     * 打开书 / 阅读页写进度。
+     *
+     * [resumeIfFinished] = true 表示这次写入来自用户真实阅读（翻页 / 拖进度条）。
+     * 已读完的书一旦写入 <1 的进度，自动回到未读完：`isFinished=false`、
+     * `progressBeforeFinish=null`，书库 / 详情立即显示新百分比，home.json 也按
+     * 未读完写回服务器（[clearedFinished] 时立即同步，不等 3 秒翻页防抖）。
+     * 程序化落页（恢复位置 / 重排）不应传进度，打开书本身不算重新阅读。
+     */
+    fun markOpened(book: Book, progress: Double? = null, resumeIfFinished: Boolean = true) {
         val existing = bookById(book.id) ?: book
-        var updated = existing.copy(lastOpened = RefDate.now())
-        if (progress != null && progress.isFinite()) {
-            updated = updated.copy(progress = progress.coerceIn(0.0, 1.0))
-        }
+        val opened = openedBookState(existing, progress, RefDate.now(), resumeIfFinished)
+        val updated = opened.book
         update(updated)
         if (updated.originResolved == BookOrigin.server) {
             // 首页分区由 home.json 派生：先本地合并一次并发布，不等 SMB 往返。
             publishLocalHomeIndexChange()
-            scheduleHomeSync()
+            // 取消已读完要尽快写回 home.json（isFinished=false），和标记完成一样
+            // 不走 3 秒翻页防抖；普通翻页仍合并成一次写入。
+            scheduleHomeSync(if (opened.clearedFinished) 0 else 3_000)
         }
     }
 
@@ -2034,6 +2043,47 @@ internal fun finishedBookState(book: Book, stamp: Double): Book {
         progress = 1.0,
         finishedUpdatedAt = stamp,
     )
+}
+
+/**
+ * 「打开书 / 写进度」的纯状态迁移，[LibraryRepository.markOpened] 使用：
+ *
+ *  - [Book.lastOpened] 总是刷新；
+ *  - [progress] 合法（有限）时按 0…1 写入；
+ *  - 已读完的书写入 <1 的进度且 [resumeIfFinished] 为真 → 自动取消已读完：
+ *    `isFinished=false`、`progressBeforeFinish=null`，并刷新 [Book.finishedUpdatedAt]。
+ *    状态时间必须刷新：home.json 合并按 `updatedAt` 决胜，沿用旧时间会让另一份
+ *    `isFinished=true` 的记录把这次取消盖回去。
+ *  - 打开书（progress=null）不算重新阅读，不会动已读完状态。
+ *
+ * 返回迁移后的书与「本次是否取消了已读完」，调用方据此决定是否立即写 home.json。
+ */
+internal data class OpenedBookState(val book: Book, val clearedFinished: Boolean)
+
+internal fun openedBookState(
+    book: Book,
+    progress: Double?,
+    stamp: Double,
+    resumeIfFinished: Boolean = true,
+): OpenedBookState {
+    var updated = book.copy(lastOpened = stamp)
+    var clearedFinished = false
+    if (progress != null && progress.isFinite()) {
+        val clamped = progress.coerceIn(0.0, 1.0)
+        updated = updated.copy(progress = clamped)
+        if (resumeIfFinished && updated.isFinished && clamped < 1.0) {
+            // 重新阅读已读完的书：翻页即取消已读完。完成前快照只服务于
+            // 「取消已读完」按钮，这里已经用新进度接续阅读，必须清掉，
+            // 否则下一次取消会跳回标记完成前的旧位置。
+            updated = updated.copy(
+                isFinished = false,
+                progressBeforeFinish = null,
+                finishedUpdatedAt = stamp,
+            )
+            clearedFinished = true
+        }
+    }
+    return OpenedBookState(updated, clearedFinished)
 }
 
 /**

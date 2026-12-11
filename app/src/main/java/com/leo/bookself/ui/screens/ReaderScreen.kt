@@ -615,11 +615,13 @@ fun ReaderScreen(
     fun persistProgress(index: Int) {
         if (!userMovedPage || unavailable != null || pages.isEmpty()) return
         val progress = (index + 1).toDouble() / pages.size
+        // 已读完的书翻页即取消已读完（progress < 1），书库 / 详情立即回到未读完。
         repo.markOpened(book, progress)
-        // 最后一页保存即 100%：自动标记已读完（markFinished 幂等，已读完直接返回）。
-        // 本函数只在 userMovedPage 为真时执行，恢复落页 / 重排不会触发；写入后
-        // 不再改页码，不会反向调用保存形成循环。
-        if (shouldAutoFinish(progress, book.isFinished)) repo.markFinished(book)
+        // 最后一页保存即 100%：自动标记已读完。必须读仓库里的实时状态，不能再用
+        // 组合期捕获的 [book] 快照：重读时 markOpened 刚把 isFinished 清成 false，
+        // 快照仍是 true 的话，读到 100% 就不会再次自动完成。
+        val liveFinished = repo.bookById(book.id)?.isFinished ?: book.isFinished
+        if (shouldAutoFinish(progress, liveFinished)) repo.markFinished(book)
         val current = record ?: BookRecord(
             bookKey = if (serverBook) SidecarStore.bookKeyForRelativePath(book.remotePath.orEmpty()) else book.id,
             relativePath = book.remotePath.orEmpty(),
@@ -793,9 +795,17 @@ fun ReaderScreen(
             relativePath = book.remotePath.orEmpty(),
             title = book.title,
         )
-        initialPageNumber = record?.page
-        initialProgress = record?.progress ?: 0.0
-        initialLocator = record?.locator
+        val currentBook = repo.bookById(book.id) ?: book
+        val start = readingStartForOpen(
+            isFinished = currentBook.isFinished,
+            progressBeforeFinish = currentBook.progressBeforeFinish,
+            recordPage = record?.page,
+            recordProgress = record?.progress ?: 0.0,
+            recordLocator = record?.locator,
+        )
+        initialPageNumber = start.page
+        initialProgress = start.progress
+        initialLocator = start.locator
         val file = repo.parser.fileFor(book)
         if (file == null) {
             if (serverBook) {

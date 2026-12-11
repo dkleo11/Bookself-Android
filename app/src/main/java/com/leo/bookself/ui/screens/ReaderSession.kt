@@ -144,6 +144,39 @@ internal fun resolveReadingPage(
 }
 
 /**
+ * 打开一本书时的落页起点（纯数据，JVM 单测）。
+ *
+ * 已读完的书重开时优先回到 [progressBeforeFinish]（标记完成前的位置），而不是
+ * 记录里的 100% / 末页：这样「重新阅读」从上次读到的地方继续，不会一开书就
+ * 停在最后一页。已读完但没有快照（旧数据）时退回记录本身。
+ *
+ * 取消已读完不在这里做：打开书本身不算重新阅读，只有用户真的翻页 / 写进度
+ * （`progress < 1`）才由 `LibraryRepository.markOpened` 自动取消。
+ */
+internal data class ReaderStartPosition(
+    val page: Int?,
+    val progress: Double,
+    val locator: String?,
+)
+
+internal fun readingStartForOpen(
+    isFinished: Boolean,
+    progressBeforeFinish: Double?,
+    recordPage: Int?,
+    recordProgress: Double,
+    recordLocator: String?,
+): ReaderStartPosition {
+    val resume = progressBeforeFinish
+        ?.takeIf { isFinished && it.isFinite() && it >= 0.0 && it <= 1.0 }
+    return if (resume != null) {
+        // 旧记录里的 page / locator 指向「读完」的位置（末页），重读时一并弃用。
+        ReaderStartPosition(page = null, progress = resume, locator = null)
+    } else {
+        ReaderStartPosition(page = recordPage, progress = recordProgress, locator = recordLocator)
+    }
+}
+
+/**
  * 阅读页里不依赖 Compose / Android 的状态规则，单独抽出来给 JVM 单测。
  *
  * 这些函数刻意只吃纯数据（页号、记录、同步结果），阅读器只负责把 UI 状态传进来、

@@ -406,16 +406,27 @@ fun LibraryScreen(
         val result = importResult ?: return@LaunchedEffect
         val title = when {
             result.failures.isEmpty() -> "导入完成"
+            result.importedCount > 0 &&
+                (result.serverLabel != null || result.uploadedCount > 0) ->
+                "已导入 ${result.importedCount} 本，部分未完成"
             result.importedCount > 0 -> "已导入 ${result.importedCount} 本，部分文件失败"
             else -> "导入失败"
         }
         importNotice = ImportNotice(
             title = title,
             message = buildString {
-                if (result.importedCount > 0) append("成功导入 ${result.importedCount} 本。")
+                if (result.uploadedCount > 0) {
+                    append("已上传 ${result.uploadedCount} 本到「${result.serverLabel ?: "服务器"}」。")
+                }
+                if (result.importedCount > 0) {
+                    if (isNotEmpty()) append("\n")
+                    append("成功导入 ${result.importedCount} 本。")
+                }
                 if (result.failures.isNotEmpty()) {
                     if (isNotEmpty()) append("\n\n")
-                    append("失败 ${result.failures.size} 本：\n")
+                    val serverPath = result.serverLabel != null || result.uploadedCount > 0
+                    append(if (serverPath) "失败 ${result.failures.size} 项：\n"
+                    else "失败 ${result.failures.size} 本：\n")
                     append(result.failures.joinToString("\n"))
                 }
             },

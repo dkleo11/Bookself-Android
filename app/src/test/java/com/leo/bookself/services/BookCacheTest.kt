@@ -8,6 +8,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.io.IOException
 
 /**
  * 缓存布局 / 命中 / 淘汰契约。用真实临时目录跑，不依赖 Android Context。
@@ -179,5 +180,34 @@ class BookCacheTest {
         assertTrue(serverCacheIdentityFromRaw(base) != serverCacheIdentityFromRaw(otherShare))
         assertEquals("", serverCacheIdentityFromRaw(null))
         assertEquals("", serverCacheIdentityFromRaw("""{"host":"","share":"books"}"""))
+    }
+
+    /**
+     * 导入上传成功后从本机文件流式写缓存：内容、命中与 LRU 口径必须与 [BookCache.store] 一致。
+     */
+    @Test
+    fun storeFileStreamsContentIntoSameCacheLayout() {
+        val root = newRoot()
+        val cache = cache(root, identity = { "smb://nas:445/books/Books" })
+        val source = File(root, "source.epub")
+        source.writeText("epub-bytes")
+
+        val stored = cache.storeFile(source, "/Books/a.epub", "EPUB")
+
+        assertEquals("epub-bytes", stored.readText())
+        assertTrue(stored.parentFile!!.name == "Books")
+        assertNotNull(cache.cachedFile("/Books/a.epub", "epub"))
+        assertEquals(1, cache.usage().fileCount)
+        // 源文件由调用方决定是否删除，缓存层本身不动它。
+        assertTrue(source.isFile)
+    }
+
+    @Test(expected = IOException::class)
+    fun storeFileRejectsEmptySource() {
+        val root = newRoot()
+        val cache = cache(root)
+        val empty = File(root, "empty.epub")
+        empty.createNewFile()
+        cache.storeFile(empty, "/Books/empty.epub", "epub")
     }
 }

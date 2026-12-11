@@ -12,6 +12,7 @@ import com.leo.bookself.model.ReadingPlan
 import com.leo.bookself.model.ServerSettings
 import com.leo.bookself.model.ServerSettingsStore
 import com.leo.bookself.model.needsRealAuthor
+import com.leo.bookself.model.iso8601Now
 import com.leo.bookself.services.BookCache
 import com.leo.bookself.services.BookFileParser
 import com.leo.bookself.services.ConflictChoice
@@ -29,7 +30,13 @@ import com.leo.bookself.services.ShelfCollectionStore
 import com.leo.bookself.services.SidecarStore
 import com.leo.bookself.services.SmbByteRangeSource
 import com.leo.bookself.services.SmbClient
+import com.leo.bookself.services.SmbFileExistsError
 import com.leo.bookself.services.SyncOutcome
+import com.leo.bookself.services.bookAfterServerUpload
+import com.leo.bookself.services.initialServerRecord
+import com.leo.bookself.services.mergeImportedServerBook
+import com.leo.bookself.services.serverPathForImportedBook
+import com.leo.bookself.services.shouldUploadImportToServer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -628,7 +635,14 @@ class LibraryRepository(val context: Context) {
 
     // MARK: - 导入（跨页面存活）
 
-    data class ImportBatchResult(val importedCount: Int, val failures: List<String>)
+    data class ImportBatchResult(
+        val importedCount: Int,
+        val failures: List<String>,
+        /** 成功上传到服务器的本机书数量（本机/全部位置导入时为 0）。 */
+        val uploadedCount: Int = 0,
+        /** 导入时选中的服务器名（未选服务器 / 未配置为 null），供结果提示使用。 */
+        val serverLabel: String? = null,
+    )
 
     private val _importRunning = MutableStateFlow(false)
     val importRunning: StateFlow<Boolean> = _importRunning.asStateFlow()
@@ -641,22 +655,177 @@ class LibraryRepository(val context: Context) {
      * 页面级 `rememberCoroutineScope` 会在切页 / 旋转时取消：最坏情况是文件已经
      * `Files.move` 到 `filesDir/Books`、`upsertImported` 却没执行——用户看到
      * 「导入失败 / 书丢了」，磁盘上却留着一条不在 library.json 里的孤儿书。
+     *
+     * 书库位置选中某台服务器（且配置完整）时，导入完成后自动把每本新书上传到
+     * 该服务器的图书目录，并写一条初始阅读记录（`.bookself/records/<bookKey>.json`），
+     * 随后刷新服务器书库让卡片以服务器书身份出现。任何一本上传失败/同名冲突都只
+     * 保留对应本机书并汇总到 [ImportBatchResult.failures]，不会静默丢弃、也不会
+     * 影响同一批其它书。本机位置（含未配置服务器）保持原行为。
      */
     fun startImport(uris: List<android.net.Uri>) {
         if (_importRunning.value) return
         _importRunning.value = true
         _importResult.value = null
         scope.launch {
-            val outcome = runCatching { importer.importUris(uris) }.getOrElse { error ->
-                ImportService.ImportResult(
-                    imported = emptyList(),
-                    failures = listOf("导入失败：${error.message ?: error.javaClass.simpleName}"),
+            var result: ImportBatchResult? = null
+            var importedCount = 0
+            val failures = mutableListOf<String>()
+            try {
+                val outcome = runCatching { importer.importUris(uris) }.getOrElse { error ->
+                    ImportService.ImportResult(
+                        imported = emptyList(),
+                        failures = listOf("导入失败：${error.message ?: error.javaClass.simpleName}"),
+                    )
+                }
+                importedCount = outcome.imported.size
+                failures += outcome.failures
+                val settings = settingsStore.settings
+                val source = _state.value.source
+                val wantsServer = source == LibrarySource.SERVER
+                var converted: Map<String, Book> = emptyMap()
+                // 只要用户选的是服务器位置就带上名字（即使配置在中途被删），结果提示里
+                // 才能把「未配置/上传失败」与本地导入区分开。
+                val serverLabel = if (wantsServer) settings.displayName else null
+
+                if (outcome.imported.isNotEmpty()) {
+                    if (shouldUploadImportToServer(source, settings)) {
+                        // 先把本机书落库：即使上传途中进程被杀 / 页面被销毁，导入的文件
+                        // 也已经是书架里的一条书，不会变成不在 library.json 的孤儿。
+                        upsertImported(outcome.imported)
+                        converted = uploadImportedToServer(outcome.imported, settings, failures)
+                        if (converted.isNotEmpty()) {
+                            // 上传成功后再把本机条目替换成服务器书（稳定 id / fileName=nil）。
+                            upsertImported(outcome.imported, converted)
+                            // 刷新服务器书库：把刚上传的文件合并成服务器书，并同步
+                            // home.json 本机镜像；即使这次列表失败，上一步的本地状态
+                            // 已经能让卡片出现。
+                            try {
+                                refreshRemoteLibrary()
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                // 上传本身已成功，不能因刷新失败把整次导入判成失败。
+                                failures += "已上传，但刷新服务器书库失败：${e.message ?: e.javaClass.simpleName}"
+                            }
+                        }
+                    } else {
+                        upsertImported(outcome.imported)
+                        if (wantsServer) failures += "服务器未配置，新书已保留在本机书库"
+                    }
+                }
+
+                result = ImportBatchResult(
+                    importedCount = importedCount,
+                    failures = failures,
+                    uploadedCount = converted.size,
+                    serverLabel = serverLabel,
                 )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // 导入/上传已经完成的部分（importedCount、failures）如实保留，
+                // 只把这次未预期异常追加到失败清单，不能谎报「0 本导入」。
+                failures += "导入未完成：${e.message ?: e.javaClass.simpleName}"
+                result = ImportBatchResult(
+                    importedCount = importedCount,
+                    failures = failures,
+                )
+            } finally {
+                // 任何异常都不能让「正在导入…」永久卡住：下一次导入要能重新开始。
+                _importResult.value = result
+                _importRunning.value = false
             }
-            if (outcome.imported.isNotEmpty()) upsertImported(outcome.imported)
-            _importResult.value = ImportBatchResult(outcome.imported.size, outcome.failures)
-            _importRunning.value = false
         }
+    }
+
+    /**
+     * 逐本上传本次导入的新书，并写服务器初始阅读记录。
+     *
+     * @return 上传成功并改写为服务器书的记录（id → Book）；失败的书不在 map 里，
+     * 调用方会用本机版 upsert，因此不会丢书。失败原因追加到 [failures]。
+     */
+    private suspend fun uploadImportedToServer(
+        imported: List<Book>,
+        settings: ServerSettings,
+        failures: MutableList<String>,
+    ): Map<String, Book> {
+        val password = settingsStore.passwordFor(settings)
+        val identity = syncQueue.serverIdentity(settings)
+        val deviceName = SidecarStore.deviceName()
+        val converted = LinkedHashMap<String, Book>()
+
+        for (book in imported) {
+            // 上传途中用户切了服务器/目录：只传到开始时选中的那台，剩余留本机，绝不串库。
+            val current = settingsStore.settings
+            if (!current.isConfigured || syncQueue.serverIdentity(current) != identity) {
+                failures += "服务器配置已变更，剩余新书已保留在本机书库"
+                break
+            }
+
+            val fileName = book.fileName
+            if (fileName.isNullOrBlank()) {
+                failures += "「${book.title}」缺少本机文件，未上传（已保留在本机书库）"
+                continue
+            }
+            val localFile = File(context.filesDir, "Books/$fileName")
+            if (!localFile.isFile) {
+                failures += "「${book.title}」本机文件已不存在，未上传（已保留在本机书库）"
+                continue
+            }
+
+            val remotePath = serverPathForImportedBook(settings, book)
+            // 重新导入一本本机已有进度时沿用书架上的进度：服务器记录是开书权威，
+            // 写成 0 会把用户读到一半的位置重置。
+            val existingLocal = _state.value.books.firstOrNull { it.id == book.id }
+            val existingServer = _state.value.books.firstOrNull { candidate ->
+                candidate.originResolved == BookOrigin.server &&
+                    candidate.remoteShelfIdentity == identity &&
+                    candidate.remotePath == remotePath
+            }
+            try {
+                // FILE_CREATE：服务器上已有同名文件时抛出 SmbFileExistsError，绝不覆盖。
+                val remoteSize = smb.uploadNewFile(settings, password, remotePath, localFile)
+                // 记录创建失败不回收已上传的书：文件已在服务器上，另一台设备能看到；
+                // 打开书时正常同步会补写记录。这里只把原因告知用户。
+                try {
+                    SidecarStore(smb, settings, password).saveRecord(
+                        initialServerRecord(
+                            book = book,
+                            remotePath = remotePath,
+                            deviceName = deviceName,
+                            updatedAt = iso8601Now(),
+                            progress = existingServer?.progress ?: existingLocal?.progress ?: 0.0,
+                            page = existingServer?.currentPage ?: existingLocal?.currentPage ?: 0,
+                        )
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    failures += "「${book.title}」已上传，但阅读记录创建失败：" +
+                        "${e.message ?: e.javaClass.simpleName}（打开书时会自动重试）"
+                }
+                // 上传内容立即进 BookCache：服务器书的 fileName 置空，卡片/详情页
+                // 不用先下载就能打开（与 iOS ServerImportService 同口径）。
+                runCatching { cache.storeFile(localFile, remotePath, book.format.name) }
+                    .onFailure {
+                        Log.w("Bookself", "导入上传后写缓存失败，打开时会重新下载：${it.message}", it)
+                    }
+                // 内容已在服务器与缓存，本机导入副本不再需要；删除失败只是多占空间。
+                val deleted = runCatching { localFile.delete() }.getOrDefault(false)
+                if (!deleted) {
+                    Log.w("Bookself", "上传成功后删除本机导入副本失败：${localFile.absolutePath}", null)
+                }
+                converted[book.id] = bookAfterServerUpload(book, remotePath, remoteSize, identity)
+            } catch (e: SmbFileExistsError) {
+                failures += "「${book.title}」服务器上已有同名文件，已保留在本机书库：${e.path}"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failures += "「${book.title}」上传失败，已保留在本机书库：" +
+                    (e.message ?: e.javaClass.simpleName)
+            }
+        }
+        return converted
     }
 
     /** 提示弹过一次就清掉，避免重组时重复弹窗。 */
@@ -664,30 +833,75 @@ class LibraryRepository(val context: Context) {
         _importResult.value = null
     }
 
-    fun upsertImported(imported: List<Book>) {
+    /**
+     * 把本次导入的书并入书架。
+     *
+     * [converted] 是「已上传到服务器」的那部分（上传前 id → 改写后的服务器书）。
+     * 服务器书的 id 由「服务器身份 + remotePath」稳定派生（与刷新书库一致），
+     * 所以会移除对应的本机导入条目，并把它的阅读状态/封面带到服务器书；
+     * 若并发刷新已经建过同路径服务器书，则并到那一条。
+     */
+    fun upsertImported(imported: List<Book>, converted: Map<String, Book> = emptyMap()) {
         val current = _state.value.books.toMutableList()
-        for (book in imported) {
-            val index = current.indexOfFirst { it.id == book.id }
-            if (index >= 0) {
-                val old = current[index]
-                current[index] = book.copy(
-                    progress = old.progress,
-                    pageCount = old.pageCount,
-                    currentPage = old.currentPage,
-                    lastOpened = old.lastOpened,
-                    isFinished = old.isFinished,
-                    progressBeforeFinish = old.progressBeforeFinish,
-                    finishedUpdatedAt = old.finishedUpdatedAt,
-                    collection = old.collection,
-                    coverName = old.coverName ?: book.coverName,
-                    blurb = old.blurb.ifEmpty { book.blurb },
-                )
+        for (source in imported) {
+            val server = converted[source.id]
+            if (server == null) {
+                upsertLocalImported(current, source)
             } else {
-                current.add(book)
+                upsertConvertedImported(current, source, server)
             }
         }
         _state.value = _state.value.copy(books = sorted(current))
         save(immediate = true)
+    }
+
+    /** 原行为：纯本机导入并入书架，保留已在书上的阅读状态与封面。 */
+    private fun upsertLocalImported(current: MutableList<Book>, incoming: Book) {
+        val index = current.indexOfFirst { it.id == incoming.id }
+        if (index < 0) {
+            current.add(incoming)
+            return
+        }
+        val old = current[index]
+        current[index] = incoming.copy(
+            fileName = old.fileName ?: incoming.fileName,
+            progress = old.progress,
+            pageCount = old.pageCount,
+            currentPage = old.currentPage,
+            lastOpened = old.lastOpened,
+            isFinished = old.isFinished,
+            progressBeforeFinish = old.progressBeforeFinish,
+            finishedUpdatedAt = old.finishedUpdatedAt,
+            collection = old.collection,
+            coverName = old.coverName ?: incoming.coverName,
+            blurb = old.blurb.ifEmpty { incoming.blurb },
+        )
+    }
+
+    /**
+     * 上传成功后的落地：服务器书使用 stableRemoteID（身份 + 路径），与本机导入 id
+     * 通常不同，因此先摘掉本机条目；同路径已有服务器书时合并，避免两张卡。
+     */
+    private fun upsertConvertedImported(
+        current: MutableList<Book>,
+        localImported: Book,
+        server: Book,
+    ) {
+        val localOld = current.firstOrNull { it.id == localImported.id }
+        if (localOld != null && localOld.id != server.id) {
+            current.removeAll { it.id == localImported.id }
+        }
+        var index = current.indexOfFirst { it.id == server.id }
+        if (index < 0) {
+            index = current.indexOfFirst { candidate ->
+                candidate.originResolved == BookOrigin.server &&
+                    candidate.remoteShelfIdentity == server.remoteShelfIdentity &&
+                    candidate.remotePath == server.remotePath
+            }
+        }
+        val existing = if (index >= 0) current[index] else null
+        val merged = mergeImportedServerBook(server, existing, localOld)
+        if (index >= 0) current[index] = merged else current.add(merged)
     }
 
     fun booksForCurrentServer(books: List<Book>): List<Book> {

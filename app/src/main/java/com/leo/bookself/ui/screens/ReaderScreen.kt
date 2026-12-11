@@ -642,6 +642,9 @@ fun ReaderScreen(
         // 本机书每页直写；服务器书进长期同步队列（先落本机镜像，再防抖合并成一次
         // SMB 写），退出/后台再 flush，避免每翻一页一次网络往返。
         repo.saveRecordAsync(book, updated)
+        // 本机进度刚进同步队列：立即插一轮被动同步，把这次更新推上去并顺带拉回
+        // 对方设备的进度。本机书不参与同步，不发唤醒；节流在仓库里（15 秒窗口）。
+        if (serverBook) repo.requestImmediatePassiveSync()
     }
 
     /** 页 → 跨排版锚点：小回跳、进度条回退都按「章节 key + 章内偏移」记，不按页号。 */
@@ -678,6 +681,9 @@ fun ReaderScreen(
 
     fun persistRecordNow() {
         record?.let { repo.saveRecordAsync(book, it, flush = true) }
+        // 退出阅读器 / 退后台的最后一笔已经落盘：立刻插一轮被动同步，别等下一轮 30 秒。
+        // 若此刻 App 已转入后台，仓库会直接忽略（前台才跑被动循环）。
+        if (serverBook) repo.requestImmediatePassiveSync()
     }
 
     /**

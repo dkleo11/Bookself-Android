@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import com.leo.bookself.data.serverIdentityFor
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
@@ -54,6 +55,19 @@ data class ServerSettings(
     companion object {
         const val LEGACY_PROFILE_ID = "legacy"
     }
+}
+
+/**
+ * 作者栏的来源名：本机书 → 「本机」；服务器书按 [Book.remoteShelfIdentity]
+ * 匹配 profile 的显示名（如「家庭服务器」「书房 NAS」）；匹配不到（旧数据没有
+ * 身份、或这台服务器已被删除）→ 「服务器」。
+ *
+ * 纯函数，便于单测；UI 走 [ServerSettingsStore.sourceNameFor]。
+ */
+fun bookSourceName(book: Book, profiles: List<ServerSettings>): String {
+    if (book.originResolved != BookOrigin.server) return "本机"
+    val identity = book.remoteShelfIdentity?.takeIf { it.isNotBlank() } ?: return "服务器"
+    return profiles.firstOrNull { serverIdentityFor(it) == identity }?.displayName ?: "服务器"
 }
 
 object CacheLimitOption {
@@ -192,6 +206,9 @@ class ServerSettingsStore(context: Context) {
             securePrefs.edit().remove(KEY_LEGACY_PASSWORD).apply()
         }
     }
+
+    /** 作者栏的来源名（「本机」/ profile 显示名 / 「服务器」），按书的服务器身份匹配。 */
+    fun sourceNameFor(book: Book): String = bookSourceName(book, profiles)
 
     // ---------------------------------------------------------------- password
 

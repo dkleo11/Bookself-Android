@@ -1,6 +1,7 @@
 package com.leo.bookself.data
 
 import android.content.Context
+import android.os.SystemClock
 import android.util.Log
 import com.leo.bookself.design.RefDate
 import com.leo.bookself.model.Book
@@ -10,6 +11,7 @@ import com.leo.bookself.model.BookRecord
 import com.leo.bookself.model.ReadingPlan
 import com.leo.bookself.model.ServerSettings
 import com.leo.bookself.model.ServerSettingsStore
+import com.leo.bookself.model.needsRealAuthor
 import com.leo.bookself.services.BookCache
 import com.leo.bookself.services.BookFileParser
 import com.leo.bookself.services.ConflictChoice
@@ -45,6 +47,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import java.io.File
@@ -74,6 +77,13 @@ enum class LibraryFilter(val label: String) {
     SERVER("服务器"),
     PDF("PDF"),
 }
+
+/**
+ * 刷新服务器书时沿用的作者：旧版写死的占位「家庭服务器」视为空，等后台
+ * OPF 补全替换；新书也一律先空——绝不把来源名当作者写进数据。
+ */
+internal fun serverBookAuthorForRefresh(old: Book?): String =
+    old?.author?.takeUnless { needsRealAuthor(it) } ?: ""
 
 /**
  * 书库来源：用户上一次在「书库」标题旁选的「本机 / 某台服务器」。
@@ -152,6 +162,8 @@ class LibraryRepository(val context: Context) {
     private var homeSyncJob: Job? = null
     /** 正在拉封面 / 已经拉过的书：避免列表每帧重复触发同一本的 SMB 往返。 */
     private val coverRequestsInFlight = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+    /** 作者补全一次只跑一条：启动、刷新、详情页可能同时触发，别打多份 SMB 流量。 */
+    private val authorFillRunning = java.util.concurrent.atomic.AtomicBoolean(false)
 
     /**
      * 阅读记录同步接线：服务器书的日常保存走长期队列（先落本机镜像，再串行/防抖
@@ -181,6 +193,13 @@ class LibraryRepository(val context: Context) {
     private val passiveRunning = java.util.concurrent.atomic.AtomicBoolean(false)
     private var passiveLoop: Job? = null
     @Volatile private var foregroundActive = false
+    /**
+     * 「本机保存后立即拉一次」的唤醒信号：CONFLATED，同一节流窗口内的多次保存
+     * 只留一个待跑标记，循环醒来后一次性消费，不会排队跑多轮。
+     */
+    private val passiveWake = Channel<Unit>(Channel.CONFLATED)
+    /** 保存唤醒与 30 秒定时轮共用：窗口内最多一次提前唤醒。 */
+    private val passiveWakeThrottle = PassiveWakeThrottle(PASSIVE_WAKE_THROTTLE_MS)
     private var planSyncJob: Job? = null
 
     private var loaded = false
@@ -223,6 +242,7 @@ class LibraryRepository(val context: Context) {
         )
         applyOfflineHomeIndex()
         scope.launch { ensureCovers() }
+        scope.launch { ensureRemoteAuthors() }
         syncQueue.seed(_state.value.books)
     }
 
@@ -567,18 +587,31 @@ class LibraryRepository(val context: Context) {
                 finishedUpdatedAt = stamp,
             )
         } else {
-            existing.copy(
-                isFinished = true,
-                progressBeforeFinish = existing.progress,
-                progress = 1.0,
-                finishedUpdatedAt = stamp,
-            )
+            finishedBookState(existing, stamp)
         }
         update(updated, immediate = true)
         // 服务器书：用户按下按钮后立刻写 home.json（不走 3 秒翻页防抖），
         // 让另一台设备尽快看到完成状态；本机书状态仍只留本机。
         if (updated.originResolved == BookOrigin.server) {
             // 首页「已读完/继续阅读」由 home.json 派生：先本地合并一次，点击即生效。
+            publishLocalHomeIndexChange()
+            scheduleHomeSync(0)
+        }
+    }
+
+    /**
+     * 幂等的「标记为已读完」：阅读页读到 100% 自动调用，详情页按钮也可以直接调。
+     *
+     * 已读完直接返回，不重复写状态、不重复触发 home.json 同步；否则复用
+     * [toggleFinished] 的已读完分支（进度置 1.0、记录 progressBeforeFinish、
+     * 写完成时间并立即落盘）。与手动勾选共用 [finishedBookState]，两端行为一致。
+     */
+    fun markFinished(book: Book) {
+        val existing = bookById(book.id) ?: book
+        if (existing.isFinished) return
+        val updated = finishedBookState(existing, RefDate.now())
+        update(updated, immediate = true)
+        if (updated.originResolved == BookOrigin.server) {
             publishLocalHomeIndexChange()
             scheduleHomeSync(0)
         }
@@ -807,7 +840,7 @@ class LibraryRepository(val context: Context) {
                 Book(
                     id = id,
                     title = old?.title ?: entry.name.substringBeforeLast('.'),
-                    author = old?.author ?: "家庭服务器",
+                    author = serverBookAuthorForRefresh(old),
                     format = if (entry.fileExtension == "pdf") BookFormat.pdf else BookFormat.epub,
                     fileName = old?.fileName,
                     remotePath = entry.path,
@@ -842,6 +875,7 @@ class LibraryRepository(val context: Context) {
             }
             save(immediate = true)
             scope.launch { ensureCovers() }
+            scope.launch { ensureRemoteAuthors() }
             // 刷新成功说明网络已恢复：播种状态并重放断网时暂存的记录。
             syncQueue.seed(_state.value.books)
             syncQueue.retryPending(_state.value.books)
@@ -851,7 +885,8 @@ class LibraryRepository(val context: Context) {
     }
 
     /**
-     * 前台被动同步：启动即跑一次，之后每 ~3 分钟一次（[PASSIVE_INTERVAL_MS]）。
+     * 前台被动同步：启动即跑一次，之后每 [PASSIVE_INTERVAL_MS]（30 秒）一轮；
+     * 本机在阅读器里保存进度后可用 [requestImmediatePassiveSync] 提前插入一轮。
      *
      * 顺序是硬要求：先推本机未同步改动（含断网 pending），再拉阅读计划 / home.json /
      * 服务器记录。自动路径不弹冲突面板：失败落 pending + 卡片图标，下一轮再试。
@@ -869,13 +904,31 @@ class LibraryRepository(val context: Context) {
             // 同步拿到完整书单（启动即一次，不因空书架跳过记录拉取）。
             while (!_state.value.ready) delay(200)
             if (!foregroundActive) return@launch
-            runPassiveSync()
+            // 启动前的保存唤醒由下面第一轮一并覆盖；清掉待跑标记，避免紧接着重复跑一轮。
+            passiveWake.tryReceive()
             while (foregroundActive) {
-                delay(PASSIVE_INTERVAL_MS)
-                if (!foregroundActive) break
                 runPassiveSync()
+                // 下一轮由「30 秒定时」或「本机保存后的唤醒」先到者触发。
+                // CONFLATED 通道保证同一节流窗口内多次保存只合并成一次待跑；
+                // 超时后回到循环顶部再跑一轮，等价于原来的固定间隔。
+                withTimeoutOrNull(PASSIVE_INTERVAL_MS) { passiveWake.receive() }
             }
         }
+    }
+
+    /**
+     * 本机保存阅读进度（翻页 / 退出阅读器）后调用：立即插一轮被动同步，
+     * 把本机改动推上去并顺带拉回对方设备的新进度。
+     *
+     * 只在 App 前台生效（后台没有被动循环，唤醒无人消费）；[PASSIVE_WAKE_THROTTLE_MS]
+     * 节流：同一窗口内连续翻页只跑一轮，刚跑过一轮也不会为一页再开一次 SMB。
+     * 手动「立即同步」/刷新书库不走这里，不受节流影响。
+     */
+    fun requestImmediatePassiveSync() {
+        if (!foregroundActive) return
+        if (!settingsStore.settings.isConfigured) return
+        if (!passiveWakeThrottle.tryTrigger(SystemClock.elapsedRealtime())) return
+        passiveWake.trySend(Unit)
     }
 
     private fun stopPassiveLoop() {
@@ -888,6 +941,8 @@ class LibraryRepository(val context: Context) {
         // 手动全量正在跑：让出一条路，避免两条 home.json「读→合并→写」交错。
         if (_syncStatus.value.running) return
         if (!passiveRunning.compareAndSet(false, true)) return
+        // 本轮开跑即算节流窗口起点：刚同步完的保存不必立即再来一轮。
+        passiveWakeThrottle.markRan(SystemClock.elapsedRealtime())
         _syncStatus.update { it.copy(passiveRunning = true) }
         try {
             // 候选必须用「home 应用之前」的书快照比较，否则 lastOpened 已被服务器值覆盖。
@@ -1393,6 +1448,75 @@ class LibraryRepository(val context: Context) {
     }
 
     /**
+     * 服务器书作者补全：旧版从 SMB 目录建书时把作者写死成「家庭服务器」，这里只
+     * range 读远端 EPUB 的 OPF（不下载整本）解析 dc:creator。断网 / 坏文件 / 未配置
+     * 一律静默跳过，下次刷新或启动再试；成功结果凑成一批，只保存一次。
+     * PDF 不补（需要整本，和封面同一条规则）。
+     */
+    private suspend fun ensureRemoteAuthors() {
+        if (!authorFillRunning.compareAndSet(false, true)) return
+        try {
+            val candidates = _state.value.books.filter { book ->
+                book.originResolved == BookOrigin.server &&
+                    book.format == BookFormat.epub &&
+                    !book.remotePath.isNullOrBlank() &&
+                    needsRealAuthor(book.author)
+            }
+            if (candidates.isEmpty()) return
+            val found = LinkedHashMap<String, String>()
+            var consecutiveErrors = 0
+            for (book in candidates) {
+                val author = try {
+                    fetchRemoteAuthor(book)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w("Bookself", "补全服务器书作者失败：${book.title}", e)
+                    consecutiveErrors += 1
+                    // 连续失败多半是断网 / 服务器没开机：立刻收手，别逐本等超时。
+                    if (consecutiveErrors >= 3) break
+                    continue
+                }
+                consecutiveErrors = 0
+                // OPF 里写的是「家庭服务器」也只当占位，不写回。
+                if (author != null && !needsRealAuthor(author)) found[book.id] = author
+            }
+            if (found.isEmpty()) return
+            var changed = false
+            _state.update { current ->
+                val next = current.books.map { book ->
+                    val author = found[book.id] ?: return@map book
+                    if (book.author == author) return@map book
+                    changed = true
+                    book.copy(author = author)
+                }
+                if (!changed) current else current.copy(books = sorted(next, current.sortOrder))
+            }
+            if (changed) save(immediate = true)
+        } finally {
+            authorFillRunning.set(false)
+        }
+    }
+
+    /** 书所属服务器的配置：身份匹配 profile；旧数据没有身份才回退当前配置。 */
+    private fun settingsForShelfAuthor(book: Book): ServerSettings? {
+        val identity = book.remoteShelfIdentity
+        if (identity.isNullOrBlank()) {
+            return settingsStore.settings.takeIf { it.isConfigured }
+        }
+        return settingsStore.profiles.firstOrNull { serverIdentityFor(it) == identity }
+    }
+
+    /** 单本服务器 EPUB 的作者：只 range 读 OPF；未配置 / 身份失配时返回 null。 */
+    private suspend fun fetchRemoteAuthor(book: Book): String? {
+        val path = book.remotePath ?: return null
+        val settings = settingsForShelfAuthor(book) ?: return null
+        if (!settings.isConfigured) return null
+        val password = settingsStore.passwordFor(settings)
+        return RemoteCoverExtractor.authorOf(SmbByteRangeSource(smb, settings, password, path))
+    }
+
+    /**
      * 远端封面：
      * 1. 先看 `BookCache/Covers`（key = 相对路径、由 BookCache 自动带上服务端身份
      *    `smb://host:port/share/folder`，与书体缓存同一套 LRU）；
@@ -1500,7 +1624,14 @@ class LibraryRepository(val context: Context) {
     suspend fun resolveRecordConflict(book: Book, choice: ConflictChoice): SyncOutcome =
         syncQueue.syncNow(book, choice)
 
-    /** 打开服务器书前：仅当有未同步改动或暂存记录时才打一次同步。 */
+    /**
+     * 打开服务器书前：读一次服务器记录并决定本次阅读的起点。
+     *
+     * 服务器有记录 → 以服务器进度为准（本机集合并集，**不写远端 `records/<key>.json`**；
+     * 但书架进度变化仍可能经 `scheduleHomeSync` 在 3 秒后写远端 `home.json`）；
+     * 服务器没有记录 → 本机是唯一副本，沿用原同步路径把它推上去；
+     * 连不上 → 本机记录兜底。服务器记录是墓碑空文件时不首推复活。
+     */
     suspend fun prepareRecordOnOpen(book: Book): SyncOutcome? = syncQueue.prepareOnOpen(book)
 
     fun localRecordMirror(book: Book): BookRecord? = syncQueue.localMirror(book)
@@ -1546,10 +1677,39 @@ class LibraryRepository(val context: Context) {
         private const val KEY_LIBRARY_SOURCE = "bookself.library.source"
         private const val KEY_LAST_SYNC_AT = "bookself.sync.lastFullSyncAt"
         private const val KEY_LAST_SYNC_SUMMARY = "bookself.sync.lastFullSyncSummary"
-        /** 前台被动同步间隔：用户口径「每 ~3 分钟」。 */
-        private const val PASSIVE_INTERVAL_MS = 180_000L
+        /** 前台被动同步间隔：30 秒（需求：原 180 秒被动刷新太慢）。 */
+        internal const val PASSIVE_INTERVAL_MS = 30_000L
+        /** 保存后立即唤醒的最小间隔：同一窗口内多次翻页只插一轮。 */
+        internal const val PASSIVE_WAKE_THROTTLE_MS = 15_000L
         /** 被动拉取一轮最多读多少本记录，避免后台 SMB 一直忙。 */
         private const val PASSIVE_PULL_LIMIT = 10
+    }
+}
+
+/**
+ * 「本机保存阅读进度后立即插一轮被动同步」的节流闸门（纯逻辑，时间由调用方传入）。
+ *
+ * 翻页会连续保存：同一窗口内只放行一次唤醒，避免每一页都跑一轮 SMB 往返。
+ * 被动循环自己的定时轮也用 [markRan] 记窗口起点——刚同步过就不必为一页再来一轮。
+ */
+internal class PassiveWakeThrottle(private val windowMs: Long) {
+    private var lastAtMs: Long? = null
+
+    /** 请求一次唤醒；窗口内（含连续多次保存）返回 false，调用方丢弃即可。 */
+    @Synchronized
+    fun tryTrigger(nowMs: Long): Boolean {
+        val last = lastAtMs
+        // 时钟回拨（nowMs < last；elapsedRealtime 正常不会发生）视为窗口外并重新起算，
+        // 避免一次时间异常后永久不再唤醒。
+        if (last != null && nowMs >= last && nowMs - last < windowMs) return false
+        lastAtMs = nowMs
+        return true
+    }
+
+    /** 被动循环每轮实际开跑时记一次，作为节流窗口起点。 */
+    @Synchronized
+    fun markRan(nowMs: Long) {
+        lastAtMs = nowMs
     }
 }
 
@@ -1699,6 +1859,30 @@ internal fun dedupeServerBooks(books: List<Book>, fallbackIdentity: String?): Li
     }
     return out.values.toList()
 }
+
+/**
+ * 「标记已读完」的纯状态迁移，[LibraryRepository.markFinished] 与
+ * [LibraryRepository.toggleFinished] 共用：
+ *  - 已读完：原样返回（同一对象），保证重复调用幂等、不覆盖完成时间与旧进度；
+ *  - 未读完：记住当前进度（progressBeforeFinish）、进度置 1.0、写完成时间。
+ */
+internal fun finishedBookState(book: Book, stamp: Double): Book {
+    if (book.isFinished) return book
+    return book.copy(
+        isFinished = true,
+        progressBeforeFinish = book.progress,
+        progress = 1.0,
+        finishedUpdatedAt = stamp,
+    )
+}
+
+/**
+ * 阅读页保存进度时是否要自动完成：只有读到 100%（`(index + 1) / pages.size`
+ * 的最后一页）且尚未标记已读完才触发。调用点仍受 `userMovedPage` 闸门保护，
+ * 恢复落页 / 重排不会误触发。
+ */
+internal fun shouldAutoFinish(progress: Double, isFinished: Boolean): Boolean =
+    !isFinished && progress.isFinite() && progress >= 1.0
 
 /** 同一本书的两条旧记录合并：元数据取较新一条，缺口用另一条补齐。 */
 internal fun richerOf(a: Book, b: Book): Book {

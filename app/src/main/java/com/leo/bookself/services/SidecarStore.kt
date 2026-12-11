@@ -384,6 +384,33 @@ class SidecarStore(
         return runCatching { json.decodeFromString<BookRecord>(data.decodeToString()) }.getOrNull()
     }
 
+    /**
+     * 空文件 = 删除墓碑（见 [deleteRecord]）。缺失文件返回 false：那是「从未同步过」，
+     * 不是删除，开书仍应把本机进度首推上去。
+     */
+    override suspend fun isTombstone(bookKey: String): Boolean {
+        val data = try {
+            smb.readFile(settings, password, recordPath(bookKey))
+        } catch (e: Exception) {
+            if (isNotFound(e)) return false
+            throw e
+        }
+        return data.isEmpty()
+    }
+
+    /**
+     * 墓碑文件的最后修改时间：列 records 父目录，按文件名匹配本 key。
+     *
+     * 返回 null：文件已不存在（和 [isTombstone] 之间有竞态）或服务器没提供时间。
+     * 目录读取本身的 IO 异常照常抛出，由调用方捕获后按「拿不到证据」回退到压制
+     * （保守，不复活删除）。
+     */
+    override suspend fun tombstoneModifiedAt(bookKey: String): Long? {
+        val name = fileNameFor(bookKey)
+        val entries = smb.list(settings, password, recordsPath)
+        return entries.firstOrNull { !it.isDirectory && it.name == name }?.modified
+    }
+
     override suspend fun saveRecord(input: BookRecord) {
         var record = input
         if (record.bookKey.isEmpty()) record.bookKey = bookKeyForRelativePath(record.relativePath)
@@ -404,12 +431,40 @@ class SidecarStore(
         smb.writeFile(settings, password, recordPath(record.bookKey), json.encodeToString(record).toByteArray())
     }
 
-    /** Tombstone: an empty file reads back as "no record". Best effort. */
-    suspend fun deleteRecord(bookKey: String) {
-        runCatching {
-            smb.writeFile(settings, password, recordPath(bookKey), ByteArray(0))
+    /**
+     * 显式推送：标量保留调用方已经决定的值，服务端只做集合并集（含删除墓碑）。
+     *
+     * `mergeRecords(remote, record)` 以 [input] 为底 → progress / page / locator / updatedAt
+     * 都是调用方这份；另一台设备新加的书签、笔记、标注照样并进来，删除墓碑照样生效。
+     * 与 [saveRecord] 的区别只有一处：**不再用 updatedAt 决定标量由谁获胜**。
+     */
+    override suspend fun saveRecordPreferScalars(input: BookRecord) {
+        var record = input
+        if (record.bookKey.isEmpty()) record.bookKey = bookKeyForRelativePath(record.relativePath)
+        if (record.deviceName.isEmpty()) record.deviceName = deviceName()
+        record = cleanRecordForWrite(record)
+
+        ensureContainer()
+
+        val remote = runCatching { loadRecord(record.bookKey) }.getOrNull()
+        if (remote != null) {
+            // 只并集合：标量是 sync planner 已经裁决过的结果，服务端不得再改。
+            record = mergeRecords(remote, record)
         }
+
+        record = cleanRecordForWrite(record).copy(updatedAt = iso8601Now(), deviceName = deviceName())
+        smb.writeFile(settings, password, recordPath(record.bookKey), json.encodeToString(record).toByteArray())
     }
+
+    /**
+     * Tombstone: an empty file reads back as "no record".
+     *
+     * @return true 仅当远端确认写入；false 时调用方不得清掉本机唯一副本（否则既没墓碑、
+     * 也没本机记录）。保留 best-effort 语义：异常不抛给 UI，只回报没写成功。
+     */
+    override suspend fun deleteRecord(bookKey: String): Boolean = runCatching {
+        smb.writeFile(settings, password, recordPath(bookKey), ByteArray(0))
+    }.isSuccess
 
     /**
      * 原样写一条记录（不改 `updatedAt` / `deviceName`）。
@@ -658,7 +713,45 @@ data class PendingEdit(
 /** 远端（sidecar）读写端口。SidecarStore 已实现本接口的签名，测试用内存假实现。 */
 interface SidecarRemote {
     suspend fun loadRecord(bookKey: String): BookRecord?
+    /**
+     * 记录文件存在但内容为空（[SidecarStore.deleteRecord] 写下的删除墓碑）。
+     *
+     * 只用于「服务器无记录」时的首推判定：墓碑按「已删除」处理，不能把本机进度
+     * 推回去复活。默认 false（内存 fake / 不支持墓碑语义的远端无需实现）。
+     * 缺失文件不是墓碑（那是「从未同步过」，应该首推）。
+     */
+    suspend fun isTombstone(bookKey: String): Boolean = false
+
+    /**
+     * 墓碑文件的最后修改时间（epoch ms）。只用于「一次性压制」：本机待推送记录的
+     * updatedAt 若晚于墓碑 mtime + 容忍窗口，说明是删除之后用户又读出的新进度，允许
+     * 覆盖墓碑重建记录；否则继续压制。
+     *
+     * 返回 null（fake / 服务器没提供时间）或抛出 IO 异常（调用方捕获）= 拿不到证据，
+     * 必须回退到「永久压制」：删除即删除，不能因为时间未知就复活。
+     */
+    suspend fun tombstoneModifiedAt(bookKey: String): Long? = null
+
+    /** 写删除墓碑（空文件）。@return true 仅当远端确认写入；默认 false（fake / 只读远端）。 */
+    suspend fun deleteRecord(bookKey: String): Boolean = false
+
     suspend fun saveRecord(input: BookRecord)
+
+    /**
+     * 显式推送（退出确认 / 手动同步 / 冲突裁决）：调用方已经决定采用这份标量
+     * （progress / page / locator），服务端只允许按 id 并集补充其它设备新增的集合，
+     * 不得再用 `updatedAt` 把标量换回服务端的旧值。
+     *
+     * 为什么必须分开：`SidecarStore.saveRecord` 为了不覆盖另一台设备刚写的书签/笔记，
+     * 会先按 `updatedAt` 选标量再合并。跨设备时钟偏差（或服务端那份时间戳更晚）时，
+     * 这次本该落地的进度会被静默换回旧值 —— 调用方拿到「成功」、基线也推进到新进度，
+     * 但服务器上仍是旧进度，下一次打开书又跳回旧页。
+     *
+     * 默认实现回落到 [saveRecord]，内存 fake 无需重写。
+     */
+    suspend fun saveRecordPreferScalars(input: BookRecord) {
+        saveRecord(input)
+    }
 }
 
 /**
@@ -700,7 +793,15 @@ sealed interface SyncOutcome {
         override val state: BookSyncState get() = BookSyncState.CONFLICT
     }
 
-    data class Pending(val record: BookRecord, val reason: String) : SyncOutcome {
+    /**
+     * @param suppressed true = 本机内容保留但**不推送**（当前唯一来源是远端墓碑）。
+     * 这类结果不该当成「网络失败待重试」，协调器据此避免打失败标记、不弹重试提示。
+     */
+    data class Pending(
+        val record: BookRecord,
+        val reason: String,
+        val suppressed: Boolean = false,
+    ) : SyncOutcome {
         override val state: BookSyncState get() = BookSyncState.PENDING
     }
 
@@ -824,6 +925,19 @@ object BookRecordSyncPlanner {
         isRecordNewer(candidate.updatedAt, reference.updatedAt)
 }
 
+/** P2-5 残遗：墓碑抑制的固定原因（UI 据此把它与普通网络失败区分开）。 */
+const val TOMBSTONE_SUPPRESSED_REASON: String =
+    "服务器上这本书的记录已删除（墓碑），本机内容保留但不再推送"
+
+/**
+ * 墓碑重建容忍窗口（毫秒）。
+ *
+ * 本机 pending 的 `updatedAt` 与本机时钟同源，墓碑 mtime 来自服务器时钟；2 秒用于吸收
+ * 正常 NTP 抖动，不覆盖真实时钟偏差。超出窗口仍判错的风险见
+ * `docs/AGENT-ANDROID-SERVER-PROGRESS-REPORT.md`「时钟偏差限制」。
+ */
+const val TOMBSTONE_REBUILD_TOLERANCE_MS: Long = 2_000L
+
 /**
  * 可接线的同步执行器。典型接线（阅读器 / 书库）：
  * ```
@@ -843,6 +957,8 @@ class BookRecordSyncer(
     private val now: () -> String = { iso8601Now() },
     private val deviceName: () -> String = { SidecarStore.deviceName() },
     private val onState: ((String, BookSyncState) -> Unit)? = null,
+    /** 墓碑 mtime 拿不到 / 判定失败时的诊断出口；默认静默（单测 / 纯 JVM 不需要 Log）。 */
+    private val logW: (String, Throwable?) -> Unit = { _, _ -> },
 ) {
     private val states = mutableMapOf<String, BookSyncState>()
     private val conflicts = mutableMapOf<String, SyncConflict>()
@@ -913,7 +1029,89 @@ class BookRecordSyncer(
             BookRecordSyncPlanner.plan(local, remoteNow, meta.readBaseline(bookKey), localTrusted)
         }
 
+        // P2-5（残遗）：远端记录文件存在但内容为空 = deleteRecord 写下的墓碑。planner 对
+        // `remote == null` 一律 Push，guardedSave 的 compare-before-write 也因为读不到记录
+        // 而放行 → 后台补推（pushAllPending / retryPending）、开书后保存都会把已删除的记录
+        // 复活。所有推送路径都汇到 runSync，这里在唯一的 Push 决策点统一拦：
+        //  - 只认「墓碑空文件」；缺失文件 isTombstone=false，新书仍按首推（不能一律当墓碑）。
+        //  - **一次性压制**：本机待推送记录的 updatedAt 晚于墓碑 mtime + 容忍窗口 →
+        //    用户是删除之后又读出了新进度，允许覆盖墓碑重建；旧副本继续压制。
+        //  - mtime 拿不到 / 解析失败 → 回退永久压制（没有证据就不复活删除）。
+        //  - 压制时本机内容保留（镜像 + pending），但不写远端、不推进 baseline。
+        if (plan is SyncPlan.Push && remoteNow == null && isRemoteTombstone(bookKey)) {
+            if (allowsTombstoneRebuild(bookKey, local)) {
+                logW("墓碑早于本机待推送进度，允许覆盖重建：$bookKey", null)
+            } else {
+                return suppressTombstoned(bookKey, local)
+            }
+        }
+
         return execute(bookKey, plan, remoteNow)
+    }
+
+    /**
+     * 墓碑「一次性压制」判据：本机待推送记录是否晚于墓碑 mtime + [TOMBSTONE_REBUILD_TOLERANCE_MS]。
+     *
+     * 时间跨度两端时钟不同源（本机 pending updatedAt 是本机时钟，墓碑 mtime 是服务器时钟），
+     * 2 秒容忍只吸收正常 NTP 抖动；超出后仍可能有偏差（见报告「时钟偏差限制」）：
+     *  - 本机时钟慢 → 删除后真实的新进度可能被判成旧副本，继续压制（不复活，不丢本机内容）；
+     *  - 本机时钟快 → 删除前的旧副本可能被判成新进度，覆盖重建（墓碑丢失）。
+     * 拿不到 mtime / updatedAt 一律返回 false（保守压制）。
+     */
+    private suspend fun allowsTombstoneRebuild(bookKey: String, local: BookRecord): Boolean {
+        val mtime = try {
+            remote.tombstoneModifiedAt(bookKey)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logW("读取墓碑 mtime 失败，回退永久压制：$bookKey（${e.message}）", e)
+            return false
+        }
+        if (mtime == null) {
+            logW("墓碑 mtime 不可用（服务器未提供或文件已消失），回退永久压制：$bookKey", null)
+            return false
+        }
+        val localMillis = iso8601Parse(local.updatedAt)?.toEpochMilli()
+        if (localMillis == null) {
+            logW("本机记录 updatedAt 无法解析，回退永久压制：$bookKey（${local.updatedAt}）", null)
+            return false
+        }
+        return localMillis > mtime + TOMBSTONE_REBUILD_TOLERANCE_MS
+    }
+
+    /**
+     * 远端记录是否是墓碑（空文件）。判不了（网络异常 / 服务器已切换）按「不是墓碑」处理：
+     * 随后 guardedSave 的 loadRecord 会同样失败并走暂存本机，不会写远端。缺失文件不是
+     * 墓碑（[SidecarRemote.isTombstone] 的 not-found 返回 false），新书仍按首推。
+     */
+    private suspend fun isRemoteTombstone(bookKey: String): Boolean = try {
+        remote.isTombstone(bookKey)
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        false
+    }
+
+    /**
+     * 墓碑压制：远端记录已被删除，本机这一份**保留**但本次不推送。
+     *
+     * 不推进 baseline、不清 pending：pending 让进程被杀后本机内容仍在；返回
+     * `Pending(suppressed = true)` 而不是 `Synchronized`，否则 commitSynced 会清掉
+     * pending、把这次「没写」记成已同步。pending 保留内容自身的 updatedAt：下一次
+     * 用户真的读到更晚的进度时，`allowsTombstoneRebuild` 会按墓碑 mtime 放行重建；
+     * 旧副本始终被压制。
+     */
+    private fun suppressTombstoned(bookKey: String, record: BookRecord): SyncOutcome {
+        val kept = cleanRecordForWrite(record).copy(
+            deviceName = record.deviceName.ifBlank { deviceName() },
+        )
+        val existing = meta.readPending(bookKey)
+        // 已有 pending 且内容没变就不重写：墓碑是永久抑制，避免每轮同步都写一次盘。
+        if (existing == null || BookRecordSyncPlanner.bodyDiffers(existing.record, kept)) {
+            meta.writePending(bookKey, PendingEdit(kept, TOMBSTONE_SUPPRESSED_REASON, now()))
+        }
+        remember(bookKey, BookSyncState.PENDING)
+        return SyncOutcome.Pending(kept, TOMBSTONE_SUPPRESSED_REASON, suppressed = true)
     }
 
     private suspend fun execute(
@@ -991,7 +1189,9 @@ class BookRecordSyncer(
             return SaveResult.Stale(current)
         }
         return try {
-            remote.saveRecord(record)
+            // 显式推送：标量已由 planner 裁决，只让服务端并集合；否则跨设备时钟偏差
+            // 会让服务端按 updatedAt 把这份刚决定的进度换回旧值（保存"成功"但进度没变）。
+            remote.saveRecordPreferScalars(record)
             SaveResult.Ok
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e

@@ -9,6 +9,8 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
+import java.time.Instant
 
 /**
  * 双端阅读记录同步核心契约（与 iOS `BookRecordSyncPlanner` / `BookRecordSyncer` 同源）：
@@ -31,6 +33,10 @@ class RecordSyncCoreTest {
         var loadCount = 0
         var mutateOnLoadCall: Int? = null
         var mutation: (() -> Unit)? = null
+        /** 记录文件存在但内容为空（墓碑）；loadRecord 由 current=null 表达。 */
+        var tombstoned = false
+        var tombstoneMtime: Long? = null
+        var failOnTombstoneMtime: Exception? = null
 
         override suspend fun loadRecord(bookKey: String): BookRecord? {
             failOnLoad?.let { throw it }
@@ -39,10 +45,18 @@ class RecordSyncCoreTest {
             return current
         }
 
+        override suspend fun isTombstone(bookKey: String): Boolean = tombstoned
+
+        override suspend fun tombstoneModifiedAt(bookKey: String): Long? {
+            failOnTombstoneMtime?.let { throw it }
+            return tombstoneMtime
+        }
+
         override suspend fun saveRecord(input: BookRecord) {
             failOnSave?.let { throw it }
             saveCount++
             current = input
+            tombstoned = false
         }
     }
 
@@ -129,6 +143,96 @@ class RecordSyncCoreTest {
         assertEquals("key", remote.current?.bookKey)
         assertEquals(0.3, remote.current!!.progress, 0.0)
         assertEquals(0.3, meta.bases["key"]!!.progress, 0.0)
+    }
+
+    /**
+     * 一次性压制：墓碑 mtime 晚于本机记录 updatedAt（删除前的旧副本）→ 不写远端、
+     * 不推进基线，返回 suppressed（本机内容保留在 pending）。
+     */
+    @Test
+    fun tombstoneOlderLocal_isSuppressedWithoutRemoteWrite() = runBlocking {
+        val mtime = Instant.parse("2026-01-10T00:00:00Z").toEpochMilli()
+        val remote = FakeRemote(current = null).apply {
+            tombstoned = true
+            tombstoneMtime = mtime
+        }
+        val meta = MemMeta()
+        val syncer = newSyncer(remote, meta)
+        val local = rec(progress = 0.5, page = 5, locator = "page:5", updatedAt = "2026-01-02T00:00:00Z")
+
+        val outcome = syncer.sync("key", local)
+
+        assertTrue(outcome is SyncOutcome.Pending)
+        assertTrue("墓碑旧副本必须标记 suppressed", (outcome as SyncOutcome.Pending).suppressed)
+        assertEquals(0, remote.saveCount)
+        assertNull(meta.bases["key"])
+        assertEquals(0.5, meta.pendings["key"]!!.record.progress, 0.0)
+    }
+
+    /** 边界：恰好等于 mtime + 2 秒容忍不算「更新」（必须严格晚于容忍窗口）。 */
+    @Test
+    fun tombstoneLocalAtToleranceBoundary_isStillSuppressed() = runBlocking {
+        val mtime = Instant.parse("2026-01-10T00:00:00Z").toEpochMilli()
+        val remote = FakeRemote(current = null).apply {
+            tombstoned = true
+            tombstoneMtime = mtime
+        }
+        val syncer = newSyncer(remote, MemMeta())
+        val local = rec(progress = 0.5, page = 5, updatedAt = "2026-01-10T00:00:02Z")
+
+        val outcome = syncer.sync("key", local)
+
+        assertTrue(outcome is SyncOutcome.Pending)
+        assertTrue((outcome as SyncOutcome.Pending).suppressed)
+        assertEquals(0, remote.saveCount)
+    }
+
+    /** 一次性压制：本机 updatedAt 晚于墓碑 mtime + 2 秒 → 覆盖墓碑重建，远端非空。 */
+    @Test
+    fun tombstoneNewerLocal_rebuildsRemoteRecord() = runBlocking {
+        val remote = FakeRemote(current = null).apply {
+            tombstoned = true
+            tombstoneMtime = Instant.parse("2026-01-10T00:00:00Z").toEpochMilli()
+        }
+        val meta = MemMeta()
+        val syncer = newSyncer(remote, meta)
+        val local = rec(progress = 0.55, page = 5, locator = "page:5", updatedAt = "2026-01-20T00:00:00Z")
+
+        val outcome = syncer.sync("key", local)
+
+        assertTrue(outcome is SyncOutcome.Synchronized)
+        assertTrue((outcome as SyncOutcome.Synchronized).wroteRemote)
+        assertEquals(1, remote.saveCount)
+        assertFalse("墓碑已被覆盖重建", remote.tombstoned)
+        assertEquals(0.55, remote.current!!.progress, 0.0)
+        assertEquals(0.55, meta.bases["key"]!!.progress, 0.0)
+    }
+
+    /** mtime 拿不到（服务器异常）→ 没有证据，回退永久压制并写日志。 */
+    @Test
+    fun tombstoneMtimeUnavailable_fallsBackToSuppressionAndLogs() = runBlocking {
+        val remote = FakeRemote(current = null).apply {
+            tombstoned = true
+            failOnTombstoneMtime = IOException("stat failed")
+        }
+        val meta = MemMeta()
+        var logged: String? = null
+        val syncer = BookRecordSyncer(
+            remote = remote,
+            meta = meta,
+            now = { "2026-02-01T00:00:00Z" },
+            deviceName = { "test-device" },
+            logW = { message, _ -> logged = message },
+        )
+        val local = rec(progress = 0.9, page = 9, updatedAt = "2026-01-20T00:00:00Z")
+
+        val outcome = syncer.sync("key", local)
+
+        assertTrue(outcome is SyncOutcome.Pending)
+        assertTrue((outcome as SyncOutcome.Pending).suppressed)
+        assertEquals(0, remote.saveCount)
+        assertNull(meta.bases["key"])
+        assertTrue("拿不到 mtime 必须留日志", logged.orEmpty().contains("永久压制"))
     }
 
     /** 只有本机相对基线变了 → 快进推送（服务器不动点，不会丢本机进度）。 */

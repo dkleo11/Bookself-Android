@@ -45,6 +45,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -55,6 +57,7 @@ import com.leo.bookself.design.RefDate
 import com.leo.bookself.model.Book
 import com.leo.bookself.model.BookFormat
 import com.leo.bookself.model.BookOrigin
+import com.leo.bookself.model.authorLine
 import com.leo.bookself.services.CoverStore
 import com.leo.bookself.ui.components.BookCover
 import com.leo.bookself.ui.components.HeaderCircleButton
@@ -201,7 +204,7 @@ fun DetailScreen(
                         textAlign = TextAlign.Center,
                     )
                     Text(
-                        text = current.authorText,
+                        text = authorLine(current.author, library.settingsStore.sourceNameFor(current)),
                         fontSize = 15.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center,
@@ -250,6 +253,43 @@ fun DetailScreen(
                         fontSize = 17.sp,
                         fontWeight = FontWeight.SemiBold,
                     )
+                }
+                // 读到 >85% 还没标记时给一个收尾入口：点击走与头部勾选相同的
+                // toggleFinished，进度记为 100%，首页/详情随之显示「已读完」。
+                if (!current.isFinished && current.progress > 0.85) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = { library.toggleFinished(current) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(46.dp)
+                                .semantics {
+                                    contentDescription = "标记《${current.title}》为已读完"
+                                },
+                            shape = CircleShape,
+                            border = BorderStroke(1.dp, BooksTheme.accent.copy(alpha = 0.7f)),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                contentColor = BooksTheme.accent,
+                            ),
+                            contentPadding = PaddingValues(horizontal = 24.dp),
+                        ) {
+                            Text(
+                                text = "标记为已读完",
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                        Text(
+                            text = "已读到 ${current.progressText}，标记后显示「已读完」",
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
                 }
                 if (needsDownload) {
                     OutlinedButton(

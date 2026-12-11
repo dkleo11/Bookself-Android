@@ -189,6 +189,39 @@ class BookRecordMergeTest {
         assertEquals("/书.epub", merged.relativePath)
     }
 
+    // ---- 打开书：服务器标量为底（server-authoritative open） --------------
+
+    /**
+     * 「打开书默认采用服务器进度」的底层契约：`mergeRecords(local, remote)` 以 remote 为底，
+     * 所以即使本机那份 `updatedAt` 更新、进度更靠后，标量仍取服务器；本机集合照常并集。
+     * 这条契约一旦被改成「按 updatedAt 选标量」，开书就又会退回本机旧进度。
+     */
+    @Test
+    fun mergeWithRemoteAsBaseKeepsServerScalarsEvenWhenLocalIsNewer() {
+        val local = record(
+            progress = 0.3,
+            page = 3,
+            locator = "page:3",
+            updatedAt = "2026-02-01T00:00:00Z",
+            bookmarks = listOf(bookmark("bm-local", "2026-01-01T00:00:00Z")),
+        )
+        val remote = record(
+            progress = 0.55,
+            page = 5,
+            locator = "page:5",
+            updatedAt = "2026-01-15T00:00:00Z",
+            bookmarks = listOf(bookmark("bm-remote", "2026-01-10T00:00:00Z")),
+        )
+
+        val merged = mergeRecords(local, remote)
+
+        assertEquals("进度必须取服务器", 0.55, merged.progress, 0.0)
+        assertEquals(5, merged.page)
+        assertEquals("page:5", merged.locator)
+        assertEquals("2026-01-15T00:00:00Z", merged.updatedAt)
+        assertEquals(setOf("bm-local", "bm-remote"), merged.bookmarks.map { it.id }.toSet())
+    }
+
     // ---- cleanRecord ------------------------------------------------------
 
     @Test

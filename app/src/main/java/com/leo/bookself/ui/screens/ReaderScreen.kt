@@ -134,6 +134,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.LifecycleEventObserver
 import com.leo.bookself.data.LibraryRepository
+import com.leo.bookself.data.chooseRecordOnOpen
+import com.leo.bookself.data.shouldAutoFinish
 import com.leo.bookself.design.BooksTheme
 import com.leo.bookself.model.BookRecord
 import com.leo.bookself.model.BookHighlight
@@ -614,6 +616,10 @@ fun ReaderScreen(
         if (!userMovedPage || unavailable != null || pages.isEmpty()) return
         val progress = (index + 1).toDouble() / pages.size
         repo.markOpened(book, progress)
+        // 最后一页保存即 100%：自动标记已读完（markFinished 幂等，已读完直接返回）。
+        // 本函数只在 userMovedPage 为真时执行，恢复落页 / 重排不会触发；写入后
+        // 不再改页码，不会反向调用保存形成循环。
+        if (shouldAutoFinish(progress, book.isFinished)) repo.markFinished(book)
         val current = record ?: BookRecord(
             bookKey = if (serverBook) SidecarStore.bookKeyForRelativePath(book.remotePath.orEmpty()) else book.id,
             relativePath = book.remotePath.orEmpty(),
@@ -636,6 +642,9 @@ fun ReaderScreen(
         // 本机书每页直写；服务器书进长期同步队列（先落本机镜像，再防抖合并成一次
         // SMB 写），退出/后台再 flush，避免每翻一页一次网络往返。
         repo.saveRecordAsync(book, updated)
+        // 本机进度刚进同步队列：立即插一轮被动同步，把这次更新推上去并顺带拉回
+        // 对方设备的进度。本机书不参与同步，不发唤醒；节流在仓库里（15 秒窗口）。
+        if (serverBook) repo.requestImmediatePassiveSync()
     }
 
     /** 页 → 跨排版锚点：小回跳、进度条回退都按「章节 key + 章内偏移」记，不按页号。 */
@@ -672,6 +681,9 @@ fun ReaderScreen(
 
     fun persistRecordNow() {
         record?.let { repo.saveRecordAsync(book, it, flush = true) }
+        // 退出阅读器 / 退后台的最后一笔已经落盘：立刻插一轮被动同步，别等下一轮 30 秒。
+        // 若此刻 App 已转入后台，仓库会直接忽略（前台才跑被动循环）。
+        if (serverBook) repo.requestImmediatePassiveSync()
     }
 
     /**
@@ -722,7 +734,8 @@ fun ReaderScreen(
         if (repo.consumeSyncFailedFlag(book.id)) {
             showToast("上次的阅读进度未能同步到服务器，已保存在本机")
         }
-        // 服务器书：有未同步改动/暂存记录时先同步一次；无改动不打网络。
+        // 服务器书：先读服务器记录决定开书起点。服务器有记录 → 服务器标量 + 本机集合；
+        // 无记录才首推本机；连不上 → 本机兜底。这里不再「有未同步改动就先同步一次」。
         val syncOutcome = if (serverBook) {
             try {
                 repo.prepareRecordOnOpen(book)
@@ -737,9 +750,13 @@ fun ReaderScreen(
         if (syncOutcome is SyncOutcome.Conflict) {
             showToast("发现阅读进度冲突，请到书库卡片「更多」里选择保留哪一份")
         }
-        // 同步结果里带着「本机最新那一份」（Synchronized / Pending / Conflict.local）时
-        // 直接用它；否则才读服务器/本机记录，并在两份里取较新的那份。
-        val syncedRecord = recordFromSyncOutcome(syncOutcome)
+        // 服务器可达且该书记录存在时，`prepareRecordOnOpen` 已经把「服务器标量 + 本机集合」
+        // 作为同步结果交回来（Synchronized / Pending），这里直接用，不再比较本机时间戳。
+        // 万一开书时撞上并发冲突（服务器刚被另一台设备写），同样以服务器那份为进度起点。
+        val syncedRecord = when (syncOutcome) {
+            is SyncOutcome.Conflict -> chooseRecordOnOpen(syncOutcome.remote, syncOutcome.local).record
+            else -> recordFromSyncOutcome(syncOutcome)
+        }
         val loadAttempt = if (syncedRecord != null) {
             null
         } else {
@@ -751,11 +768,20 @@ fun ReaderScreen(
                 null
             }
         }
+        // 兜底分支（服务器没配置 / 不归这台服务器 / 记录读失败）：真正读到服务器时同样以
+        // 服务器记录为进度权威（`chooseRecordOnOpen`）；退回本机副本时（usedLocalFallback）
+        // 两份都是本机数据，仍按「较新一份」取，保证离线不降级。
         val loadedRecord = syncedRecord
-            ?: preferFreshestRecord(loadAttempt?.record, repo.localRecordMirror(book))
+            ?: if (loadAttempt?.usedLocalFallback == true) {
+                preferFreshestRecord(loadAttempt.record, repo.localRecordMirror(book))
+            } else {
+                chooseRecordOnOpen(loadAttempt?.record, repo.localRecordMirror(book)).record
+            }
+        // 连不上服务器时同步结果是 Pending（本机副本），也要给一次明确提示。
+        val offlineOpen = syncOutcome is SyncOutcome.Pending
         val usedFallback = syncedRecord == null &&
             (loadAttempt?.usedLocalFallback == true || loadAttempt == null)
-        if (usedFallback && serverBook && !fallbackNotified) {
+        if ((usedFallback || offlineOpen) && serverBook && !fallbackNotified) {
             fallbackNotified = true
             showToast(
                 if (!repo.settingsStore.settings.isConfigured) "服务器未配置，阅读记录暂存在本机"

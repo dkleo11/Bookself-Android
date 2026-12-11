@@ -1610,6 +1610,8 @@ class RecordSyncCoordinatorChainTest {
 
         assertEquals(BookSyncState.CONFLICT, coordinator.stateOf("book-1")?.state)
         assertNotNull("冲突弹窗的两份记录不能被对账清掉", coordinator.stateOf("book-1")?.conflict)
+    }
+
     // --------------------------------------- 跨端进度一致（服务器进度应用回书架）
 
     /**

@@ -123,6 +123,31 @@ class BookCache private constructor(
         return target
     }
 
+    /**
+     * 流式下载用临时文件：与缓存同盘（Tmp 目录在 root 下），写完后 [storeFromFile]
+     * 可以直接原子移动，避免整本进内存。
+     */
+    fun newTempFile(hint: String): File {
+        ensureDirs()
+        val safe = hint.replace(Regex("[^A-Za-z0-9._-]"), "_").take(24).ifEmpty { "book" }
+        return File(tmpDir, "dl-$safe-${System.nanoTime()}.tmp")
+    }
+
+    /** 把已写好的临时文件移入缓存（[store] 的流式版本）。 */
+    @Throws(IOException::class)
+    fun storeFromFile(source: File, key: String, fileExtension: String): File {
+        if (!source.isFile || source.length() <= 0) throw IOException("空文件不能写入缓存")
+        ensureDirs()
+        val target = fileFor(key, fileExtension)
+        try {
+            Files.move(source.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        } catch (e: IOException) {
+            throw IOException("缓存写入失败", e)
+        }
+        evict(preserving = setOf(target))
+        return target
+    }
+
     /** Cache hit refreshes lastModified (LRU touch) and returns the file. */
     fun cachedFile(key: String, fileExtension: String, touch: Boolean = true): File? {
         val file = fileFor(key, fileExtension)

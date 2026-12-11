@@ -71,7 +71,7 @@ data class PDFPoint(
 fun cleanPdfMarks(input: List<PDFMark>): List<PDFMark> {
     if (input.isEmpty()) return emptyList()
     return input.mapNotNull { mark ->
-        val id = mark.id.trim()
+        val id = mark.id.trim().lowercase()
         if (id.isEmpty()) return@mapNotNull null
         val page = mark.page.coerceAtLeast(0)
         val color = normalizedMarkColor(mark.color, mark.type)

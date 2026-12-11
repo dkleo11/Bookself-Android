@@ -115,6 +115,28 @@ class PdfMarkRecordTest {
     }
 
     @Test
+    fun mergeTreatsUppercaseIosIdsAsSameMark() {
+        // iOS 用 UUID 写回（大写），Android 默认 UUID 字符串是小写；同一条划线
+        // 不能因大小写被并集成两条，否则界面重复、删除后还会复活。
+        val local = highlight(id = "89d79fa9-1111-2222-3333-444444444444", text = "同一划线")
+        val remote = highlight(id = "89D79FA9-1111-2222-3333-444444444444", text = "同一划线")
+        val merged = mergeRecords(
+            BookRecord(bookKey = "k", pdfMarks = listOf(local)),
+            BookRecord(bookKey = "k", pdfMarks = listOf(remote)),
+        )
+        assertEquals(1, merged.pdfMarks.size)
+        assertEquals("同一划线", merged.pdfMarks.single().text)
+    }
+
+    @Test
+    fun cleanRecordNormalizesMarkIdsToLowercase() {
+        val cleaned = cleanRecord(
+            BookRecord(bookKey = "k", pdfMarks = listOf(highlight(id = "89D79FA9-ABCD"))),
+        )
+        assertEquals("89d79fa9-abcd", cleaned.pdfMarks.single().id)
+    }
+
+    @Test
     fun mergeTieBreakIsOrderIndependent() {
         val a = highlight(id = "same", text = "甲", createdAt = "2026-01-01T00:00:00Z")
         val b = highlight(id = "same", text = "乙", createdAt = "2026-01-01T00:00:00Z")

@@ -322,15 +322,20 @@ private fun PdfReaderBody(
         "bookself.pdf.deletedMarks.${initialRecord.bookKey.ifBlank { book.id }}"
     }
     val deletedMarkIds = remember(markTombsKey) {
-        prefs.getStringSet(markTombsKey, emptySet()).orEmpty().toMutableSet()
+        // iOS `UUID` 写回时是大写，Android 侧统一按小写比较，避免同一条划线
+        // 因大小写不同被当成两条（并集重复 / 删除后复活）。
+        prefs.getStringSet(markTombsKey, emptySet()).orEmpty().map { it.lowercase() }.toMutableSet()
     }
     var marks by remember {
-        mutableStateOf(initialRecord.pdfMarks.filterNot { it.id in deletedMarkIds })
+        mutableStateOf(initialRecord.pdfMarks.filterNot { it.id.lowercase() in deletedMarkIds })
     }
     /** 只有用户真的翻页/划线/跳页后才置位：打开书和退出不得把旧记录改写成末页。 */
     var dirty by remember { mutableStateOf(false) }
     /** 程序化滚动（切模式、进度条跳页）期间不把中间页写成「用户读到」的进度。 */
     var suppressPageTracking by remember { mutableStateOf(false) }
+    /** 切模式后等新容器先落到当前页，再恢复页码跟踪：否则它会先吐出旧容器
+     *  的初始页（如 Pager 上次停留的 page），把 currentPage 打回切换前的值。 */
+    var modeReady by remember { mutableStateOf(true) }
     var pendingDelete by remember { mutableStateOf<PDFMark?>(null) }
     var hint by remember { mutableStateOf<String?>(null) }
     var textLoader by remember { mutableStateOf<PdfTextLayerLoader?>(null) }
@@ -402,9 +407,10 @@ private fun PdfReaderBody(
     }
 
     fun deleteMark(mark: PDFMark) {
-        val next = marks.filterNot { it.id == mark.id }
+        val markId = mark.id.lowercase()
+        val next = marks.filterNot { it.id.lowercase() == markId }
         marks = next
-        deletedMarkIds.add(mark.id)
+        deletedMarkIds.add(markId)
         // StringSet 必须在副本上改：直接改 getStringSet 返回的实例不会落盘。
         runCatching {
             prefs.edit()
@@ -454,8 +460,8 @@ private fun PdfReaderBody(
     }
 
     // 单页模式：settledPage 变化 = 用户翻到新的一页（拖动中不写记录）。
-    LaunchedEffect(pagerState, mode) {
-        if (mode != PdfReaderMode.pager) return@LaunchedEffect
+    LaunchedEffect(pagerState, mode, modeReady) {
+        if (mode != PdfReaderMode.pager || !modeReady) return@LaunchedEffect
         snapshotFlow { pagerState.settledPage }.collect { page ->
             if (suppressPageTracking) return@collect
             if (page != currentPage) {
@@ -466,8 +472,8 @@ private fun PdfReaderBody(
     }
 
     // 竖向模式：首个可见页变化即当前页。
-    LaunchedEffect(listState, mode) {
-        if (mode != PdfReaderMode.vertical) return@LaunchedEffect
+    LaunchedEffect(listState, mode, modeReady) {
+        if (mode != PdfReaderMode.vertical || !modeReady) return@LaunchedEffect
         snapshotFlow { listState.firstVisibleItemIndex }.collect { page ->
             if (suppressPageTracking) return@collect
             if (page != currentPage) {
@@ -489,6 +495,7 @@ private fun PdfReaderBody(
             }
         } finally {
             suppressPageTracking = false
+            modeReady = true
         }
     }
 
@@ -631,7 +638,10 @@ private fun PdfReaderBody(
                                 } },
                                 onClick = {
                                     showMenu = false
-                                    mode = PdfReaderMode.pager
+                                    if (mode != PdfReaderMode.pager) {
+                                        modeReady = false
+                                        mode = PdfReaderMode.pager
+                                    }
                                     prefs.edit().putString(PREF_MODE, "pager").apply()
                                 },
                             )
@@ -642,7 +652,10 @@ private fun PdfReaderBody(
                                 } },
                                 onClick = {
                                     showMenu = false
-                                    mode = PdfReaderMode.vertical
+                                    if (mode != PdfReaderMode.vertical) {
+                                        modeReady = false
+                                        mode = PdfReaderMode.vertical
+                                    }
                                     prefs.edit().putString(PREF_MODE, "vertical").apply()
                                 },
                             )

@@ -15,6 +15,7 @@ import com.hierynomus.smbj.share.DiskShare
 import com.leo.bookself.model.ServerSettings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -183,6 +184,8 @@ class SmbClient : SidecarFileSystem {
     private fun smbPath(path: String): String = path.trim('/').replace('/', '\\')
 
     companion object {
+        private const val DOWNLOAD_BUFFER_BYTES = 256 * 1024
+
         /** Mirrors iOS SMBClient.normalizedPath: backslashes → slashes, one
          *  leading slash, collapse . / .. / duplicates, no trailing slash. */
         fun normalizePath(raw: String): String {
@@ -338,6 +341,44 @@ class SmbClient : SidecarFileSystem {
             )
             file.use { f -> f.inputStream.readBytes() }
         }
+
+    /**
+     * 流式下载到本机文件：整本读成 ByteArray 会让大 PDF（100MB+）直接 OOM，
+     * 这里按 256KB 缓冲边读边写，返回写入字节数。
+     */
+    suspend fun downloadToFile(
+        settings: ServerSettings,
+        password: String,
+        path: String,
+        destination: File,
+        onProgress: ((written: Long, total: Long) -> Unit)? = null,
+    ): Long = withShare(settings, password) { share ->
+        val file = share.openFile(
+            smbPath(path),
+            setOf(AccessMask.GENERIC_READ),
+            null,
+            SMB2ShareAccess.ALL,
+            SMB2CreateDisposition.FILE_OPEN,
+            null,
+        )
+        file.use { f ->
+            val total = runCatching { f.fileInformation.standardInformation.endOfFile }.getOrDefault(0L)
+            f.inputStream.use { input ->
+                destination.outputStream().buffered().use { out ->
+                    val buffer = ByteArray(DOWNLOAD_BUFFER_BYTES)
+                    var written = 0L
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        out.write(buffer, 0, read)
+                        written += read
+                        onProgress?.invoke(written, total)
+                    }
+                    written
+                }
+            }
+        }
+    }
 
     /** 服务器文件大小（字节）；文件不存在 / 无权限时抛出 SmbError。 */
     suspend fun fileSize(settings: ServerSettings, password: String, path: String): Long =

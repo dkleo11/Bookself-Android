@@ -157,7 +157,9 @@ fun mergeRecords(local: BookRecord, remote: BookRecord): BookRecord {
     // 排序在 tieBreak 里做确定性裁决，避免同秒两端各留一份互相覆盖。
     merged.pdfMarks = mergeByID(
         local.pdfMarks, remote.pdfMarks,
-        idOf = { it.id },
+        // iOS UUID 写回是大写、Android 默认小写：按小写 id 归并，避免同一条
+        // 划线被当成两条（或删除墓碑匹配不上）。
+        idOf = { it.id.lowercase() },
         newer = { a, b -> stampOf(a.createdAt) > stampOf(b.createdAt) },
         tieBreak = { mark -> markStableKey(mark) },
     )

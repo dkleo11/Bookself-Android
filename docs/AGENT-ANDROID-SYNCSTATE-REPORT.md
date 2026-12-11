@@ -53,7 +53,7 @@ Android 的状态表 `_ui` 是 `Map<bookId, RecordSyncUi>`，**没有条目 = �
   `syncQueue.seed(...)`（`LibraryRepository.kt:880`）→ 随后 `pushAllPending`（`:1044`）→
   `pullRecords`（`:1058`）。seed 的磁盘扫描（每本 `readPending` + `readMirror` + `readBaseline`）
   与推送的状态发布并发；seed 后到时把刚推完的 `UP_TO_DATE` 覆盖回 `NOT_SYNCED`，pull 又因
-  指纹未变跳过该书（`RecordSyncCoordinator.kt:1041-1046`），状态无法自愈。
+  指纹未变跳过该书（`RecordSyncCoordinator.kt:1065-1067`），状态无法自愈。
 
 ## 3. 修复内容
 
@@ -73,7 +73,7 @@ Android 的状态表 `_ui` 是 `Map<bookId, RecordSyncUi>`，**没有条目 = �
 「内容一致」用的就是同步器同一口径：`BookRecordSyncPlanner.bodyDiffers`（progress/page/locator +
 书签/笔记/标注集合，**忽略 updatedAt / deviceName** 这类元数据）。对指纹未变的书不重新读远端是
 刻意的：指纹未变意味着**基线就是服务器那份**，拿 `mirror` 对 `baseline` 即可判定
-「本地 vs 服务器一致 / 本地新」，不需要再付 274 本逐读的 SMB 成本。
+「本地 vs 服务器一致 / 本地新」，不需要再逐本付 SMB 读成本。
 
 安全边界：
 
@@ -120,10 +120,10 @@ Android 的「已同步」不单独落盘：重启后 `_ui` 为空（本来就�
 
 红→绿证据：
 
-- 修复前跑该测试类：`44 tests completed, 4 failed`——失败的正好是前 4 个新增用例
+- 修复前跑该测试类：`44 tests completed, 4 failed`。当时新增的 5 个用例里失败的正好是 4 个
   （`unchangedFingerprintPublishesUpToDate…`、`clearsStaleNotSynced…`、
   `unchangedFingerprintKeepsNotSynced…`、`remoteReadFailurePublishesFailedState`）；
-  「无记录」用例修复前后都通过（现状已正确）。
+  「无记录」用例修复前后都通过（现状已正确）。冲突快照用例是修复后补的回归保护，不参与红→绿。
 - 修复后：该测试类 `45 tests, 0 failures`；全量 `764 tests, 0 failures, 0 errors`。
 
 ## 5. 验证命令

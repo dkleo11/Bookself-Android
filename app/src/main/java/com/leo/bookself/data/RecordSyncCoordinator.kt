@@ -1263,6 +1263,9 @@ class RecordSyncCoordinator internal constructor(
                 ) {
                     continue
                 }
+                // 正在跑的 worker：它自己会发布 IN_PROGRESS → 最终状态，对账此时下结论
+                // 会把刚推完的书短暂打回「未同步」。
+                if (synchronized(guard) { workers.containsKey(book.id) }) continue
                 val pending = runCatching { meta.readPending(key) }.getOrNull()
                 val queuedNow = synchronized(guard) { queued.containsKey(book.id) }
                 if (pending != null || queuedNow) {

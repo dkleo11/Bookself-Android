@@ -1114,9 +1114,15 @@ fun ReaderScreen(
                             // 改字号 / 旋转：按旧页的「章节 key + 章内起点」选新页。
                             restoreAfterRepagination(oldPage, result.pages, pageIndex)
                         } else {
-                            // 新记录优先按章节字符偏移恢复；旧记录 / 片段校验失败才按页码与进度。
-                            restoredPageFor(result.pages)
-                                ?: restoreReadingPage(initialPageNumber, initialProgress, result.pages.size)
+                            // 首次排版：progress/page 是跨端一致的位置权威；locator 只在
+                            // progress 缺失时兜底，或与 progress 换算页偏差很小时精修落页。
+                            // 服务器上的 locator 可能只是章节级锚点，直接按它落页会跳回章首。
+                            resolveReadingPage(
+                                locatorPage = restoredPageFor(result.pages),
+                                pageNumber = initialPageNumber,
+                                progress = initialProgress,
+                                pageCount = result.pages.size,
+                            )
                         }
                         pageIndex = restoredIndex
                     } finally {

@@ -1042,7 +1042,14 @@ class RecordSyncCoordinator internal constructor(
                     val modified = modifiedByKey[key]
                     val baselineMillis = iso8601Parse(baseline?.updatedAt)?.toEpochMilli()
                     if (baselineMillis != null && modified != null && modified <= baselineMillis + 2_000L) {
-                        return@withLock PullReadResult.Skip
+                        // 指纹未变（服务器文件没动）也要防书架漂移：base 里已经是服务器进度，
+                        // 但 books 表可能还停在旧百分比（例如上次 pull 只写了镜像、书架没刷新，
+                        // 或用户从另一台设备读到 66% 后本机一直显示 2%）。不再读远端，直接把
+                        // baseline 回写书架。progress 为 0 的墓碑/空记录不会被当成进度应用。
+                        return@withLock baseline
+                            ?.takeIf { recordProgressDriftsFromBook(it, book.progress) }
+                            ?.let { PullReadResult.BaselineDrift(it) }
+                            ?: PullReadResult.Skip
                     }
                     val remoteRecord = try {
                         remote.loadRecord(key)
@@ -1054,7 +1061,12 @@ class RecordSyncCoordinator internal constructor(
                     }
                     if (remoteRecord == null) return@withLock PullReadResult.Skip
                     if (baseline != null && isRecordNewer(baseline.updatedAt, remoteRecord.updatedAt)) {
-                        return@withLock PullReadResult.Skip
+                        // 远端副本比基线还旧：不回退进度，但基线若与书架不一致同样要回写。
+                        return@withLock if (recordProgressDriftsFromBook(baseline, book.progress)) {
+                            PullReadResult.BaselineDrift(baseline)
+                        } else {
+                            PullReadResult.Skip
+                        }
                     }
                     // P0-1：镜像必须先落盘，baseline 才能推进。写镜像失败时 baseline 保持旧值，
                     // 下一轮 pull 会重新读到这份远端记录；同时落 pending 让 pushAllPending 能重试。
@@ -1168,6 +1180,12 @@ class RecordSyncCoordinator internal constructor(
                     continue
                 }
                 is PullReadResult.Skip -> continue
+                is PullReadResult.BaselineDrift -> {
+                    // 服务器文件没变，但 base 比书架新：只回写本机书架，不计「拉取」，
+                    // 也不触发任何远端写，不改变 pending / baseline / 镜像。
+                    onPulled(book.id, result.record)
+                    continue
+                }
                 is PullReadResult.Got -> {
                     val record = result.record
                     if (result.needsPush) {
@@ -1190,6 +1208,8 @@ class RecordSyncCoordinator internal constructor(
         data object Skip : PullReadResult
         data object Failed : PullReadResult
         data class Unconfirmed(val reason: String) : PullReadResult
+        /** 远端没有新内容，但本机基线进度与书架不一致：交给 onPulled 回写书架。 */
+        data class BaselineDrift(val record: BookRecord) : PullReadResult
         data class Got(val record: BookRecord, val needsPush: Boolean) : PullReadResult
     }
 
@@ -1573,6 +1593,21 @@ internal fun mirrorNeedsPush(mirror: BookRecord?, base: BookRecord?, key: String
     fun rebind(record: BookRecord): BookRecord =
         if (key.isEmpty()) record else cleanRecord(record.copy(bookKey = key))
     return BookRecordSyncPlanner.bodyDiffers(rebind(mirror), rebind(base))
+}
+
+/**
+ * 基线记录与书架显示的进度是否明显不一致（[RecordSyncCoordinator.pullRecords] 在
+ * 「服务器文件指纹未变」时也要回写书架的判据）。
+ *
+ * 只认 `record.progress > 0` 的记录：progress 为空/0 的记录（墓碑空文件、只有页码的
+ * 污染记录）不能被当成「服务器进度 0%」把书架上的真实进度清零。
+ * 0.05% 以下的差异不处理——书架百分比四舍五入后看不出区别，也避免每轮同步抖动。
+ */
+internal fun recordProgressDriftsFromBook(record: BookRecord?, bookProgress: Double): Boolean {
+    if (record == null || !(record.progress > 0.0)) return false
+    val recordProgress = if (record.progress.isFinite()) record.progress.coerceIn(0.0, 1.0) else 0.0
+    val shelfProgress = if (bookProgress.isFinite()) bookProgress.coerceIn(0.0, 1.0) else 0.0
+    return kotlin.math.abs(recordProgress - shelfProgress) > 0.0005
 }
 
 /**

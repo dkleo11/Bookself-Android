@@ -98,6 +98,52 @@ internal fun restoreReadingPage(pageNumber: Int?, progress: Double, pageCount: I
 }
 
 /**
+ * locator 与 progress 换算页允许的最大偏差：`max(2 页, 2% × 总页数)`。
+ *
+ * 两端排版引擎的断页位置天然有差异，同一位置换排版后差一两页是正常的；但服务器上的
+ * `ep:` locator 可能只是「章节级锚点」（章首字符偏移），按它落页会直接跳到这一章开头
+ * （实测 560 页的书落到第 13 页 = 2%），与书库显示的 66% 严重不一致。2% 的容差既能
+ * 容纳换字号/换设备的正常漂移，又能在 locator 与 progress 明显矛盾时判定 locator 不可用。
+ */
+internal fun locatorProgressTolerance(pageCount: Int): Int =
+    maxOf(2, kotlin.math.ceil(pageCount.coerceAtLeast(0) * 0.02).toInt())
+
+/**
+ * 打开书首次排版完成后落哪一页。
+ *
+ * 跨端一致的位置权威是 `progress`（书库/详情页显示的百分比也由它派生），`page` 只在
+ * 与 progress 自洽时被 [restoreReadingPage] 采纳。locator 只在两种情况下参与：
+ *
+ *  1. `progress` 缺失（<= 0 / NaN）：locator 是唯一的位置线索，用它兜底；但
+ *     「progress=0 且 page<=1」是真正停在开头的老记录，仍按页码落首页，避免被一条
+ *     旧锚点拽到书中段。
+ *  2. `progress` 存在且 locator 换算页与 progress 页相差不超过
+ *     [locatorProgressTolerance]：两者说的是同一处，用 locator 落到更精确的页。
+ *
+ * 偏差更大 → locator 来自旧排版或只是章节级锚点，弃用它，按 progress 落页。
+ */
+internal fun resolveReadingPage(
+    locatorPage: Int?,
+    pageNumber: Int?,
+    progress: Double,
+    pageCount: Int,
+): Int {
+    val count = pageCount.coerceAtLeast(1)
+    val fraction = if (progress.isFinite()) progress.coerceIn(0.0, 1.0) else 0.0
+    val progressPage = restoreReadingPage(pageNumber, fraction, count)
+    val page = locatorPage?.takeIf { it in 0 until count } ?: return progressPage
+    if (fraction <= 0.0) {
+        if (pageNumber != null && pageNumber <= 1) return progressPage
+        return page
+    }
+    return if (kotlin.math.abs(page - progressPage) <= locatorProgressTolerance(count)) {
+        page
+    } else {
+        progressPage
+    }
+}
+
+/**
  * 阅读页里不依赖 Compose / Android 的状态规则，单独抽出来给 JVM 单测。
  *
  * 这些函数刻意只吃纯数据（页号、记录、同步结果），阅读器只负责把 UI 状态传进来、

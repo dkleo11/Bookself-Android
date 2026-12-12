@@ -106,6 +106,10 @@ class UpdateCheckerTest {
     }
 
     // MARK: 官方软件源（硬编码，设置里不可更改）
+    //
+    // 旧行为（≤1.1.1）：设置页可编辑 updateFeedUrl / updateReleasePageUrl，
+    // 清空软件源后自动检查与手动检查都不再发请求。该行为已废弃：地址恒为
+    // 官方常量，旧 prefs 键只在 UpdateChecker 构造时清除，下面的测试锁定新语义。
 
     @Test
     fun officialFeedAndReleasePageAreHardcoded() {
@@ -113,6 +117,27 @@ class UpdateCheckerTest {
                      UpdateChecker.OFFICIAL_FEED_URL)
         assertEquals("https://github.com/dkleo11/Bookself-Android/releases/latest",
                      UpdateChecker.OFFICIAL_RELEASE_PAGE_URL)
+    }
+
+    @Test
+    fun promptDownloadLinkIsAlwaysOfficial() {
+        val prompt = UpdateChecker.Prompt("9.9", "99", "说明")
+        assertEquals(UpdateChecker.OFFICIAL_RELEASE_PAGE_URL, prompt.releasePageUrl)
+    }
+
+    @Test
+    fun legacyCustomSourceValuesAreClearedOnUpgrade() {
+        val prefs = FakeSharedPreferences(
+            mutableMapOf<String, Any?>(
+                UpdateChecker.LEGACY_KEY_FEED_URL to "https://example.com/custom-source.json",
+                UpdateChecker.LEGACY_KEY_RELEASE_PAGE_URL to "https://example.com/releases",
+                UpdateChecker.KEY_AUTO to false,
+            ),
+        )
+        clearLegacyUpdateSourcePrefs(prefs)
+        assertFalse("旧的自定义软件源键必须被清除", prefs.contains(UpdateChecker.LEGACY_KEY_FEED_URL))
+        assertFalse("旧的自定义发布页键必须被清除", prefs.contains(UpdateChecker.LEGACY_KEY_RELEASE_PAGE_URL))
+        assertFalse("自动检查开关不能被清理误伤", prefs.getBoolean(UpdateChecker.KEY_AUTO, true))
     }
 
     // MARK: 软件源解析（渠道分开）

@@ -1,5 +1,7 @@
 # UI 层修复 · 第二轮（Android）
 
+> **Superseded by `9a5041a`（发布源写死为官方地址）**：本文件 P0-2 记录的「软件源 / 发布页可编辑、清空不请求」已被后续决定取代，现行契约见 `docs/PARITY.md` 的「软件更新检查」一节。以下内容仅作历史记录保留，不再作为实现依据。
+
 范围：`app/src/main/java/com/leo/bookself/ui/**`。基线为工作区已有的未提交改动（未做任何 checkout / reset / stash / commit）。
 
 ## 1. 核对结果：审计报告里的 P0 / P1 全部已在当前源码中修好

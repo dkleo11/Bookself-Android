@@ -1000,6 +1000,36 @@ fun SettingsScreen(
                     modifier = Modifier.padding(start = 16.dp),
                     color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f),
                 )
+                // 只读展示实际访问的官方地址（不是输入框）：保持透明，同时不提供编辑入口。
+                Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+                    Text(
+                        text = "软件源（只读）",
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = UpdateChecker.OFFICIAL_FEED_URL,
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = "发布页（只读）",
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = UpdateChecker.OFFICIAL_RELEASE_PAGE_URL,
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                HorizontalDivider(
+                    modifier = Modifier.padding(start = 16.dp),
+                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f),
+                )
                 Text(
                     text = "Bookself 只读取你自己服务器上的图书，不包含书店与有声书。",
                     fontSize = 13.sp,

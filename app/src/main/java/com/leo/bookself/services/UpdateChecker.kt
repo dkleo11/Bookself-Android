@@ -244,9 +244,8 @@ class UpdateChecker(context: Context) {
     val feedUrl: String
         get() = OFFICIAL_FEED_URL
 
-    /** 发布页：写死为官方地址，更新弹窗「前往下载」固定跳这里。 */
-    val releasePageUrl: String
-        get() = OFFICIAL_RELEASE_PAGE_URL
+    // 发布页没有独立的 checker getter：弹窗「前往下载」统一用 Prompt.releasePageUrl，
+    // 避免同一个官方地址出现第二个可被误接回配置的事实来源。
 
     val versionName: String
         get() = runCatching {
@@ -360,14 +359,25 @@ class UpdateChecker(context: Context) {
 }
 
 /**
- * 清除旧版本（≤1.1.1）遗留的「可编辑软件源 / 发布页」prefs 键。
+ * 清除旧版本（≤1.1.1）遗留的「可编辑软件源 / 发布页」prefs 键，并迁移旧的 opt-out 意图。
  *
- * 新版本地址写死为官方常量，这两个键不再有任何读取路径；清掉它们是为了让
- * 从旧版本覆盖升级的设备也不会保留自定义值。抽成顶层函数便于单测用
- * 测试里的 FakeSharedPreferences 直接验证。
+ * 旧版本里「显式清空软件源」表示用户不想请求任何更新源。新版本地址写死为官方常量，
+ * 因此升级时把「旧源存在且为空」翻译成关闭自动检查（KEY_AUTO=false），避免升级后
+ * 反而开始请求官方源；旧源存在且非空（自定义地址已作废）时只删键，自动检查保持原值；
+ * 两个旧键都不存在时直接返回，不创建 Editor。抽成顶层函数便于单测直接验证。
  */
 internal fun clearLegacyUpdateSourcePrefs(prefs: SharedPreferences) {
+    if (!prefs.contains(UpdateChecker.LEGACY_KEY_FEED_URL) &&
+        !prefs.contains(UpdateChecker.LEGACY_KEY_RELEASE_PAGE_URL)
+    ) {
+        return
+    }
+    val legacyFeed = prefs.getString(UpdateChecker.LEGACY_KEY_FEED_URL, null)
+    val optedOut = prefs.contains(UpdateChecker.LEGACY_KEY_FEED_URL) &&
+        legacyFeed?.trim().isNullOrEmpty()
+    // 单次 Editor：先按迁移结论写 KEY_AUTO（只写 false，不覆盖用户的其它取值），再删旧键。
     prefs.edit()
+        .apply { if (optedOut) putBoolean(UpdateChecker.KEY_AUTO, false) }
         .remove(UpdateChecker.LEGACY_KEY_FEED_URL)
         .remove(UpdateChecker.LEGACY_KEY_RELEASE_PAGE_URL)
         .apply()

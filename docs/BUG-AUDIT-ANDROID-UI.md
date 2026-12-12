@@ -1,5 +1,7 @@
 # Bookself Android UI 屏幕层 Bug 审计（只读）
 
+> **Superseded by `9a5041a`（发布源写死为官方地址）**：本文件 P0-2 给出的「增加两行可编辑软件源 / 发布页、空源不请求」修法已被后续决定取代，现行契约见 `docs/PARITY.md` 的「软件更新检查」一节。以下内容仅作历史记录保留，不再作为实现依据。
+
 - 审计对象：`app/src/main/java/com/leo/bookself/ui/screens/`（Home / Library / Search / Detail / Settings / FolderBrowser / Reader / ImeSupport）与 `ui/components/`、`design/`。按要求未审计 `ReaderSession.kt` / `ReaderGestures.kt` / `ReaderRewind.kt` 的内部实现，但检查了 `ReaderScreen.kt` 对它们的调用。
 - 代码快照：2026-12-09 13:35–13:40 CST。审计期间工作区正被并行修改（`LibraryScreen.kt` 13:28、`SearchScreen.kt` 13:30、`SettingsScreen.kt` 13:30、`ReaderScreen.kt` 13:07、`LibraryRepository.kt` 13:25 更新过）；下列行号以该快照磁盘内容为准。
 - 方法：只读 `grep` / `read_file`，未修改源码、未运行 `gradlew`、未操作模拟器。

@@ -31,7 +31,14 @@ internal class FakeSharedPreferences(
 
     override fun contains(key: String?): Boolean = values.containsKey(key)
 
-    override fun edit(): SharedPreferences.Editor = FakeEditor()
+    /** 记录 [edit] 被调用次数：测试可据此断言「无旧键时不创建 Editor」「迁移只写一次」。 */
+    var editCount: Int = 0
+        private set
+
+    override fun edit(): SharedPreferences.Editor {
+        editCount += 1
+        return FakeEditor()
+    }
 
     override fun registerOnSharedPreferenceChangeListener(
         listener: SharedPreferences.OnSharedPreferenceChangeListener?,

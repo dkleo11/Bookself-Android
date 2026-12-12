@@ -11,6 +11,8 @@ import com.leo.bookself.model.BookRecord
 import com.leo.bookself.model.ReadingPlan
 import com.leo.bookself.model.ServerSettings
 import com.leo.bookself.model.ServerSettingsStore
+import com.leo.bookself.model.iso8601Parse
+import com.leo.bookself.model.normalizedFinished
 import com.leo.bookself.model.needsRealAuthor
 import com.leo.bookself.model.iso8601Now
 import com.leo.bookself.services.BookCache
@@ -399,6 +401,10 @@ class LibraryRepository(val context: Context) {
         // 旧版本可能给同一个文件写过两条记录（`x.epub` 与 `/x.epub`）。路径归一化后
         // 它们会得到同一个 id，LazyColumn 的 key 重复会直接崩在书库页；先归并。
         shelf = dedupeServerBooks(shelf, fallbackIdentity)
+        // 100% 一律已读完：旧数据里大量 progress=1.0 但 isFinished=false 的书
+        // （真实书库 186 本，pageCount 全是 0）在载入时统一归一，避免书库/详情
+        // 显示「100%」而首页又把它当未读完；唯一排除 0 页且从未打开的纯占位。
+        shelf = normalizeShelfFinished(shelf)
         _state.value = _state.value.copy(books = shelf)
         // 迁移/归并改变过任何一条就落盘（原来的条件 `books.isEmpty() && shelf.isNotEmpty()`
         // 对「非空但被迁移」永远为假，等于没保存）。
@@ -596,16 +602,16 @@ class LibraryRepository(val context: Context) {
         val existing = bookById(book.id) ?: book
         val stamp = RefDate.now()
         val updated = if (existing.isFinished) {
-            existing.copy(
-                isFinished = false,
-                progress = existing.progressBeforeFinish ?: 0.99,
-                progressBeforeFinish = null,
-                finishedUpdatedAt = stamp,
-            )
+            cancelFinishedBookState(existing, stamp)
         } else {
             finishedBookState(existing, stamp)
         }
         update(updated, immediate = true)
+        // 取消必须成为**记录**里的持久事实，不能只改 library.json：记录里残留的
+        // progress=1.0 会在打开书 / 记录同步时被 applyRecordToShelf 重新应用成已读完。
+        if (!updated.isFinished) {
+            persistCanceledRecord(updated, stamp)
+        }
         // 服务器书：用户按下按钮后立刻写 home.json（不走 3 秒翻页防抖），
         // 让另一台设备尽快看到完成状态；本机书状态仍只留本机。
         if (updated.originResolved == BookOrigin.server) {
@@ -616,16 +622,63 @@ class LibraryRepository(val context: Context) {
     }
 
     /**
+     * 把「取消已读完」落成阅读记录里的持久事实：进度改成恢复后的 <1 位置、清掉
+     * locator（旧 locator 指向读完时的末页）、写取消事件时间与 `cancelled` 标记。
+     *
+     * 只改 library.json 不够：记录里残留的 progress=1.0 会在打开书 / 拉取 / retry
+     * 时被 [applyRecordToShelf] 重新应用成已读完；取消标记独立于进度标量，
+     * 即使恢复位置是 0 也不会被「空记录」判定清掉。
+     *
+     * 服务器书走既有长期同步队列（先同步落镜像 + pending，再防抖推送）；本机书
+     * 直接写本机记录。失败只记日志——library.json 里的 isFinished=false +
+     * [Book.finishedUpdatedAt] 仍是取消事实的持久证据，[shelfBookAfterRecord]
+     * 会继续挡住取消前的旧 100% 记录。
+     */
+    private fun persistCanceledRecord(book: Book, stamp: Double) {
+        val changedAt = refDateIso(stamp)
+        val page = recordPageForProgress(book, book.progress)
+        val remotePath = book.remotePath
+        if (book.originResolved == BookOrigin.server && !remotePath.isNullOrBlank()) {
+            val base = syncQueue.localMirror(book)
+                ?: BookRecord(
+                    bookKey = SidecarStore.bookKeyForRelativePath(remotePath),
+                    relativePath = remotePath,
+                    title = book.title,
+                    progress = book.progress,
+                )
+            val record = cancelRecordFrom(base, restoredProgress = book.progress, page = page, changedAt = changedAt)
+            // flush：镜像与 pending 都在返回前落盘，进程被杀 / 下次启动 / retry 都不会丢取消。
+            syncQueue.enqueueSave(book, record, flush = true)
+            return
+        }
+        scope.launch {
+            val base = runCatching { records.load(book).record }.getOrNull()
+                ?: BookRecord(bookKey = book.id, title = book.title, progress = book.progress)
+            runCatching {
+                records.save(
+                    book,
+                    cancelRecordFrom(base, restoredProgress = book.progress, page = page, changedAt = changedAt)
+                        .copy(bookKey = book.id, relativePath = ""),
+                )
+            }.onFailure { Log.w("Bookself", "取消已读完：本机记录写入失败：${it.message}", it) }
+        }
+    }
+
+    /**
      * 幂等的「标记为已读完」：阅读页读到 100% 自动调用，详情页按钮也可以直接调。
      *
      * 已读完直接返回，不重复写状态、不重复触发 home.json 同步；否则复用
      * [toggleFinished] 的已读完分支（进度置 1.0、记录 progressBeforeFinish、
      * 写完成时间并立即落盘）。与手动勾选共用 [finishedBookState]，两端行为一致。
+     *
+     * @param previousProgress 末页自动完成前「上一页」的真实进度。阅读器先写
+     *   `markOpened(progress = 1.0)` 再调用本方法，若不显式传入，快照会读成 1.0
+     *   被 [finishedBookState] 丢弃，取消已读完只能落到兜底 99%。
      */
-    fun markFinished(book: Book) {
+    fun markFinished(book: Book, previousProgress: Double? = null) {
         val existing = bookById(book.id) ?: book
         if (existing.isFinished) return
-        val updated = finishedBookState(existing, RefDate.now())
+        val updated = finishedBookState(existing, RefDate.now(), previousProgress)
         update(updated, immediate = true)
         if (updated.originResolved == BookOrigin.server) {
             publishLocalHomeIndexChange()
@@ -1507,33 +1560,8 @@ class LibraryRepository(val context: Context) {
     }
 
     /** 本机书库里当前服务器的最近阅读快照。 */
-    private fun homeIndexFromBooks(identity: String): HomeIndex {
-        val entries = _state.value.books.mapNotNull { book ->
-            val path = book.remotePath ?: return@mapNotNull null
-            if (book.originResolved != BookOrigin.server || book.remoteShelfIdentity != identity) {
-                return@mapNotNull null
-            }
-            // 进过首页的书：读过（有 lastOpened），或只被标记过已读完/未读完（有状态时间）。
-            // 后者也必须在记录里留一条，否则「已读完」分区在 home.json 里没有任何依据。
-            val opened = book.lastOpened
-            if (opened == null && book.finishedUpdatedAt == null && !book.isFinished) {
-                return@mapNotNull null
-            }
-            val stamp = opened?.let(::refSecondsToIso).orEmpty()
-            HomeIndexEntry(
-                bookKey = SidecarStore.bookKeyForRelativePath(path),
-                relativePath = path,
-                title = book.title,
-                lastOpened = stamp,
-                progress = if (book.progress.isFinite()) book.progress.coerceIn(0.0, 1.0) else 0.0,
-                // 完成状态的修改时间优先；从未改过状态的旧书退回 lastOpened，和旧记录格式一致。
-                updatedAt = book.finishedUpdatedAt?.let(::refSecondsToIso) ?: stamp,
-                deviceName = SidecarStore.deviceName(),
-                isFinished = book.isFinished,
-            )
-        }
-        return HomeIndex(1, entries, isoNow())
-    }
+    private fun homeIndexFromBooks(identity: String): HomeIndex =
+        HomeIndex(1, homeIndexEntriesFromBooks(_state.value.books, identity), isoNow())
 
     /**
      * 把合并后的首页记录写回当前书架。
@@ -1557,46 +1585,7 @@ class LibraryRepository(val context: Context) {
             }
             if (at < 0) continue
             val book = next[at]
-            var updated = book
-            val opened = refSecondsFromIso(entry.lastOpened)
-            if (opened != null && opened > (book.lastOpened ?: Double.NEGATIVE_INFINITY)) {
-                updated = updated.copy(
-                    lastOpened = opened,
-                    progress = if (entry.progress.isFinite()) entry.progress.coerceIn(0.0, 1.0) else book.progress,
-                )
-            }
-            val stateStamp = refSecondsFromIso(entry.updatedAt)
-            // 本机已知状态的修改时间。旧数据没有 finishedUpdatedAt：已读完的旧书
-            // 按最后一次打开时间算，未读完的旧书算「无穷早」，任何真实记录都比它新。
-            val knownState = book.finishedUpdatedAt
-                ?: book.lastOpened?.takeIf { book.isFinished }
-                ?: Double.NEGATIVE_INFINITY
-            if (stateStamp != null && stateStamp > knownState) {
-                if (updated.isFinished != entry.isFinished) {
-                    updated = if (entry.isFinished) {
-                        updated.copy(
-                            isFinished = true,
-                            progressBeforeFinish = if (updated.progress.isFinite() && updated.progress < 1.0) {
-                                updated.progress
-                            } else {
-                                updated.progressBeforeFinish
-                            },
-                            finishedUpdatedAt = stateStamp,
-                        )
-                    } else {
-                        val restored = (updated.progressBeforeFinish ?: updated.progress)
-                            .let { if (it.isFinite()) it.coerceIn(0.0, 1.0) else 0.99 }
-                        updated.copy(
-                            isFinished = false,
-                            progress = restored,
-                            progressBeforeFinish = null,
-                            finishedUpdatedAt = stateStamp,
-                        )
-                    }
-                } else if (updated.finishedUpdatedAt != stateStamp) {
-                    updated = updated.copy(finishedUpdatedAt = stateStamp)
-                }
-            }
+            val updated = homeIndexBookAfter(book, entry)
             if (updated != book) {
                 next[at] = updated
                 changed = true
@@ -1679,15 +1668,6 @@ class LibraryRepository(val context: Context) {
     }
 
     private fun isoNow(): String = isoFormatter.format(Instant.now())
-
-    private fun refSecondsToIso(refSeconds: Double): String =
-        isoFormatter.format(Instant.ofEpochMilli(RefDate.toMillis(refSeconds)))
-
-    private fun refSecondsFromIso(value: String): Double? {
-        val instant = runCatching { Instant.parse(value) }.getOrNull() ?: return null
-        val offsetSeconds = RefDate.toMillis(0.0) / 1000.0
-        return instant.epochSecond + instant.nano / 1_000_000_000.0 - offsetSeconds
-    }
 
     /** 「下载到本机」的跨页面状态：离开详情页不取消，重进页面也能看到进度。 */
     enum class DownloadState { IDLE, RUNNING, DONE, FAILED }
@@ -1989,14 +1969,11 @@ class LibraryRepository(val context: Context) {
             val index = current.books.indexOfFirst { it.id == bookId }
             if (index < 0) return@update current
             val book = current.books[index]
-            val nextProgress = record.progress.coerceIn(0.0, 1.0)
-            val nextPage = record.page?.coerceAtLeast(0) ?: book.currentPage
-            if (kotlin.math.abs(book.progress - nextProgress) < 1e-9 && book.currentPage == nextPage) {
-                return@update current
-            }
+            val updated = shelfBookAfterRecord(book, record)
+            if (updated == book) return@update current
             changed = true
             val next = current.books.toMutableList()
-            next[index] = book.copy(progress = nextProgress, currentPage = nextPage)
+            next[index] = updated
             current.copy(books = sorted(next, current.sortOrder))
         }
         if (!changed) return
@@ -2247,16 +2224,243 @@ internal fun dedupeServerBooks(books: List<Book>, fallbackIdentity: String?): Li
  * 「标记已读完」的纯状态迁移，[LibraryRepository.markFinished] 与
  * [LibraryRepository.toggleFinished] 共用：
  *  - 已读完：原样返回（同一对象），保证重复调用幂等、不覆盖完成时间与旧进度；
- *  - 未读完：记住当前进度（progressBeforeFinish）、进度置 1.0、写完成时间。
+ *  - 未读完：记住完成前的真实进度、进度置 1.0、写完成时间。
+ *
+ * [previousProgress] 是末页自动完成前「上一页」的进度：阅读器先写
+ * `markOpened(progress = 1.0)` 再自动完成，只读当前 `book.progress` 会拿到 1.0。
+ * 快照只接受 `0..<1`：1.0 作为「完成前位置」没有意义，恢复它等于取消后仍显示 100%。
  */
-internal fun finishedBookState(book: Book, stamp: Double): Book {
+internal fun finishedBookState(book: Book, stamp: Double, previousProgress: Double? = null): Book {
     if (book.isFinished) return book
+    val snapshot = previousProgress ?: book.progress
     return book.copy(
         isFinished = true,
-        progressBeforeFinish = book.progress,
+        progressBeforeFinish = snapshot.takeIf { it.isFinite() && it >= 0.0 && it < 1.0 },
         progress = 1.0,
         finishedUpdatedAt = stamp,
     )
+}
+
+/**
+ * 取消已读完时恢复的阅读进度（与 iOS `LibraryStore.restoredProgress` 同口径）：
+ *  - 完成前快照只接受 `0..<1`，1.0（在末页自动完成留下的无效快照）一律不用；
+ *  - 否则退回取消前的进度（远端取消条目带来的真实 <1 位置也会先写进 `progress`）；
+ *  - 再不行退回 0.99 —— **绝不回到 1.0**，否则取消后卡片仍是 100%。
+ */
+internal fun restoredProgressAfterCancel(snapshot: Double?, fallback: Double): Double {
+    if (snapshot != null && snapshot.isFinite() && snapshot >= 0.0 && snapshot < 1.0) return snapshot
+    if (fallback.isFinite() && fallback >= 0.0 && fallback < 1.0) return fallback
+    return 0.99
+}
+
+/** 「取消已读完」的书架状态迁移：取消时间戳独立落盘，不依赖恢复出来的进度标量。 */
+internal fun cancelFinishedBookState(book: Book, stamp: Double): Book = book.copy(
+    isFinished = false,
+    progress = restoredProgressAfterCancel(book.progressBeforeFinish, book.progress),
+    progressBeforeFinish = null,
+    finishedUpdatedAt = stamp,
+)
+
+/**
+ * 载入书架时的 100% 归一（`progress >= 1` 一律已读完，唯一排除 0 页且从未打开）。
+ *
+ * 同时清掉无效的 1.0 完成前快照，避免它在取消时被当成可恢复位置。
+ */
+internal fun normalizeShelfFinished(books: List<Book>): List<Book> = books.map { book ->
+    if (!book.isFinished && normalizedFinished(false, book.progress, book.pageCount, book.lastOpened)) {
+        book.copy(
+            isFinished = true,
+            progressBeforeFinish = book.progressBeforeFinish
+                ?.takeIf { it.isFinite() && it >= 0.0 && it < 1.0 },
+        )
+    } else book
+}
+
+/**
+ * `homeIndexFromBooks` 的纯函数核心：把书架快照转成 home.json 条目。
+ *
+ * `updatedAt` 是「完成状态修改时间」，只能来自 [Book.finishedUpdatedAt]：
+ *  - 有状态时间 → 用它；
+ *  - 从没改过状态、但旧数据已读完 → 退回 lastOpened（旧格式写出的状态时间就是它）；
+ *  - 未读完且没有状态时间 → 空串。**绝不**拿 lastOpened 冒充状态时间，否则普通
+ *    翻页会显得比另一台设备真实写下的「已读完」更新，把它冲掉。
+ */
+internal fun homeIndexEntriesFromBooks(books: List<Book>, identity: String): List<HomeIndexEntry> =
+    books.mapNotNull { book ->
+        val path = book.remotePath ?: return@mapNotNull null
+        if (book.originResolved != BookOrigin.server || book.remoteShelfIdentity != identity) {
+            return@mapNotNull null
+        }
+        // 进过首页的书：读过（有 lastOpened），或被标记过已读完/未读完（有状态时间）。
+        // 后者也必须在记录里留一条，否则「已读完」分区在 home.json 里没有任何依据。
+        val opened = book.lastOpened
+        val finished = normalizedFinished(book.isFinished, book.progress, book.pageCount, opened)
+        if (opened == null && book.finishedUpdatedAt == null && !finished) {
+            return@mapNotNull null
+        }
+        val openedStamp = opened?.let(::refDateIso).orEmpty()
+        val stateStamp = book.finishedUpdatedAt?.let(::refDateIso)
+            ?: if (finished) openedStamp else ""
+        HomeIndexEntry(
+            bookKey = SidecarStore.bookKeyForRelativePath(path),
+            relativePath = path,
+            title = book.title,
+            lastOpened = openedStamp,
+            progress = if (book.progress.isFinite()) book.progress.coerceIn(0.0, 1.0) else 0.0,
+            updatedAt = stateStamp,
+            deviceName = SidecarStore.deviceName(),
+            isFinished = finished,
+        )
+    }
+
+/**
+ * 把一条 home 条目合并进一本书（`applyHomeIndex` 的纯函数核心）。
+ *
+ * 位置与完成状态独立决胜：
+ *  - 位置只接受比本机更晚打开的条目；
+ *  - 状态只接受比本机已知状态时间更新的条目（`updatedAt`，缺失时已读完条目退回
+ *    lastOpened，未读完条目不接受 lastOpened 冒充状态时间）；
+ *  - 100% 条目按 [normalizedFinished] 归为已读完；
+ *  - 取消已读完按 [restoredProgressAfterCancel] 恢复，1.0 快照 / 1.0 取消前进度
+ *    都不会把卡片留在 100%。
+ */
+internal fun homeIndexBookAfter(book: Book, entry: HomeIndexEntry): Book {
+    var updated = book
+    val incomingProgress = if (entry.progress.isFinite()) entry.progress.coerceIn(0.0, 1.0) else null
+    val opened = refSecondsFromIsoOrNull(entry.lastOpened)
+    if (opened != null && opened > (book.lastOpened ?: Double.NEGATIVE_INFINITY)) {
+        updated = updated.copy(
+            lastOpened = opened,
+            progress = incomingProgress ?: book.progress,
+        )
+    }
+    val entryFinished = normalizedFinished(
+        isFinished = entry.isFinished,
+        progress = incomingProgress ?: 0.0,
+        pageCount = book.pageCount,
+        lastOpened = opened ?: book.lastOpened,
+    )
+    val explicitState = refSecondsFromIsoOrNull(entry.updatedAt)
+    // 空 updatedAt（本机不再拿 lastOpened 冒充状态时间）时：已读完条目退回 lastOpened
+    // （旧格式写出的状态时间就是它），未读完条目没有状态变更证据，一律不采纳。
+    val stateStamp = explicitState ?: if (entryFinished) opened else null
+    val knownState = book.finishedUpdatedAt
+        ?: book.lastOpened?.takeIf { book.isFinished }
+        ?: Double.NEGATIVE_INFINITY
+    // 本机正在重新阅读（未读完、读到一半，且最后一次打开不早于这条记录）：另一台
+    // 设备更早写下的「已读完」不能把本机打回 100%。与 iOS `keepsLocalResumeState`
+    // 同口径，把本机状态时间抬到这条记录之后，真正更晚的远端完成状态仍能覆盖。
+    val localOpened = book.lastOpened
+    val localResuming = !book.isFinished &&
+        book.progress.isFinite() && book.progress > 0.0 && book.progress < 1.0 &&
+        entryFinished && localOpened != null && opened != null &&
+        localOpened >= opened
+    if (stateStamp != null && stateStamp > knownState) {
+        if (localResuming) {
+            updated = updated.copy(finishedUpdatedAt = stateStamp + 1.0)
+        } else if (updated.isFinished != entryFinished) {
+            updated = if (entryFinished) {
+                updated.copy(
+                    isFinished = true,
+                    progressBeforeFinish = updated.progress
+                        .takeIf { it.isFinite() && it >= 0.0 && it < 1.0 }
+                        ?: updated.progressBeforeFinish,
+                    progress = 1.0,
+                    finishedUpdatedAt = stateStamp,
+                )
+            } else {
+                updated.copy(
+                    isFinished = false,
+                    progress = restoredProgressAfterCancel(updated.progressBeforeFinish, updated.progress),
+                    progressBeforeFinish = null,
+                    finishedUpdatedAt = stateStamp,
+                )
+            }
+        } else if (updated.finishedUpdatedAt != stateStamp) {
+            updated = updated.copy(finishedUpdatedAt = stateStamp)
+        }
+    }
+    return updated
+}
+
+/**
+ * 把一条阅读记录里的位置写回书架（`applyRecordToShelf` 的纯函数核心）。
+ *
+ *  - 记录 progress >= 1 且书未读完：按不变量补 `isFinished`（真实书库 186 本
+ *    记录 100% 但 home 没有完成标记，卡片一直停在「100%」）；
+ *  - 迟到 100% 记录：本机已有完成/取消状态时间，且记录自身事件时间（`finishedChangedAt`，
+ *    缺失才退回 `updatedAt`）不晚于它 → 整条丢弃，不写进度/页码（取消不被反杀）；
+ *  - 完成状态时间用记录自己的事件时间，绝不用同步时刻伪造。
+ */
+internal fun shelfBookAfterRecord(book: Book, record: BookRecord): Book {
+    val clamped = if (record.progress.isFinite()) record.progress.coerceIn(0.0, 1.0) else book.progress
+    val eventAt = refSecondsFromIsoOrNull(record.finishedChangedAt ?: record.updatedAt)
+    val knownState = book.finishedUpdatedAt
+    if (clamped >= 1.0 && !book.isFinished && knownState != null &&
+        (eventAt == null || eventAt <= knownState)
+    ) {
+        // 取消/完成之后才到达的旧 100%：此记录的进度与页码都是取消前的位置，丢弃。
+        return book
+    }
+    val page = record.page?.coerceAtLeast(0) ?: book.currentPage
+    var updated = book.copy(progress = clamped, currentPage = page)
+    if (clamped >= 1.0 && !updated.isFinished && eventAt != null &&
+        (knownState == null || eventAt > knownState)
+    ) {
+        updated = updated.copy(
+            isFinished = true,
+            progressBeforeFinish = book.progress
+                .takeIf { it.isFinite() && it > 0.0 && it < 1.0 }
+                ?: updated.progressBeforeFinish,
+            progress = 1.0,
+            finishedUpdatedAt = eventAt,
+        )
+    }
+    // 进度噪声（浮点尾差）不算改动，保持原对象的引用语义，避免每轮同步白落盘。
+    val effectivelySame = kotlin.math.abs(book.progress - updated.progress) < 1e-9 &&
+        book.currentPage == updated.currentPage &&
+        book.isFinished == updated.isFinished &&
+        book.finishedUpdatedAt == updated.finishedUpdatedAt
+    return if (effectivelySame) book else updated
+}
+
+/**
+ * 取消已读完后写进记录的内容：恢复后的 <1 进度、按进度换算的页码、清掉指向末页的
+ * locator，并把取消事件时间与 `cancelled` 标记写进去。
+ */
+internal fun cancelRecordFrom(
+    base: BookRecord,
+    restoredProgress: Double,
+    page: Int?,
+    changedAt: String,
+): BookRecord = base.copy(
+    progress = restoredProgress,
+    page = page,
+    locator = null,
+    updatedAt = iso8601Now(),
+    finishedChangedAt = changedAt,
+    cancelled = true,
+)
+
+/** 恢复后的进度 → 记录页码（总页数未知时为 null，绝不沿用旧末页）。 */
+internal fun recordPageForProgress(book: Book, progress: Double): Int? {
+    if (book.pageCount <= 0 || !progress.isFinite()) return null
+    val index = (progress.coerceIn(0.0, 1.0) * book.pageCount).toInt()
+        .coerceIn(0, book.pageCount - 1)
+    return index + 1
+}
+
+/** RefDate 秒数 → home.json 的 ISO-8601（无小数秒，与 iOS 线格式一致）。 */
+internal fun refDateIso(refSeconds: Double): String =
+    DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss'Z'")
+        .withZone(ZoneOffset.UTC)
+        .format(Instant.ofEpochMilli(RefDate.toMillis(refSeconds)))
+
+/** ISO-8601 → RefDate 秒数；坏值返回 null。 */
+internal fun refSecondsFromIsoOrNull(value: String?): Double? {
+    val instant = value?.let { runCatching { Instant.parse(it) }.getOrNull() } ?: return null
+    val offsetSeconds = RefDate.toMillis(0.0) / 1000.0
+    return instant.epochSecond + instant.nano / 1_000_000_000.0 - offsetSeconds
 }
 
 /**

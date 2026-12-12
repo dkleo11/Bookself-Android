@@ -1657,7 +1657,9 @@ class RecordSyncCoordinator internal constructor(
 
     private fun hasBody(record: BookRecord?): Boolean {
         if (record == null) return false
-        return record.progress > 0.0 ||
+        // 取消事实独立于进度标量：取消后进度可能为 0，也必须能推出 / 拉取。
+        return record.isCancelFact ||
+            record.progress > 0.0 ||
             record.page != null ||
             record.locator != null ||
             record.bookmarks.isNotEmpty() ||
@@ -1717,7 +1719,7 @@ class RecordSyncCoordinator internal constructor(
  */
 internal fun mirrorNeedsPush(mirror: BookRecord?, base: BookRecord?, key: String = ""): Boolean {
     if (mirror == null) return false
-    val hasBody = mirror.progress > 0.0 || mirror.page != null || mirror.locator != null ||
+    val hasBody = mirror.isCancelFact || mirror.progress > 0.0 || mirror.page != null || mirror.locator != null ||
         mirror.bookmarks.isNotEmpty() || mirror.notes.isNotEmpty() || mirror.highlights.isNotEmpty() ||
         mirror.pdfMarks.isNotEmpty()
     if (!hasBody) return false

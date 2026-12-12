@@ -891,14 +891,22 @@ object BookRecordSyncPlanner {
         locator = scalars.locator,
         updatedAt = scalars.updatedAt,
         deviceName = scalars.deviceName.ifBlank { base.deviceName },
+        // 完成状态事件时间属于标量：标量取谁，它就跟谁走；否则一次合并会把
+        // 「用户真正读完 / 取消的时刻」换成另一端的写入时刻。
+        finishedChangedAt = scalars.finishedChangedAt,
+        // 取消事实同样属于标量：合并 / 打开书重写 pending 时不能丢，否则
+        // 0 进度的取消记录会退化成「空记录」被清掉。
+        cancelled = scalars.cancelled,
     )
 
-    /** 标量（进度 / 页码 / 位置）是否有差异。进度用极小 epsilon 抵御浮点噪声。 */
+    /** 标量（进度 / 页码 / 位置 / 完成事件）是否有差异。进度用极小 epsilon 抵御浮点噪声。 */
     fun scalarDiffers(a: BookRecord, b: BookRecord): Boolean {
         val progressDelta = kotlin.math.abs(a.progress - b.progress)
         return progressDelta > 1e-9 ||
             a.page != b.page ||
-            (a.locator ?: "") != (b.locator ?: "")
+            (a.locator ?: "") != (b.locator ?: "") ||
+            a.finishedChangedAt != b.finishedChangedAt ||
+            a.cancelled != b.cancelled
     }
 
     /** 墓碑集合是否相同（顺序无关，按 kind/id/deletedAt 排序后逐项比）。 */
@@ -1215,7 +1223,9 @@ class BookRecordSyncer(
     }
 
     private fun isEmptyBody(record: BookRecord): Boolean =
-        record.progress == 0.0 &&
+        // 取消事实独立于进度标量：取消后进度可能为 0，仍是一条有语义的持久记录。
+        !record.isCancelFact &&
+            record.progress == 0.0 &&
             record.page == null &&
             record.locator == null &&
             record.bookmarks.isEmpty() &&

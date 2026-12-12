@@ -81,7 +81,9 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.LifecycleEventObserver
 import com.leo.bookself.data.LibraryRepository
 import com.leo.bookself.data.chooseRecordOnOpen
+import com.leo.bookself.data.refDateIso
 import com.leo.bookself.data.shouldAutoFinish
+import com.leo.bookself.design.RefDate
 import com.leo.bookself.model.Book
 import com.leo.bookself.model.BookFormat
 import com.leo.bookself.model.BookRecord
@@ -204,7 +206,17 @@ fun PdfReaderScreen(
         // 是旧排版页号，跨版本时和真实 PDF 页数完全对不上（会出现 281/281 落在末页）。
         // 判据：page 越界或与 progress 相差 > 1.5 页 → 按 progress 兜底；
         // progress=0 且 page>1 视为污染，落第 1 页。
-        initialPage = pdfPageIndexForRecord(record.page, record.progress, opened.pageCount)
+        //
+        // 记录仍是 100% 但书已经取消已读完（书架进度 <1）：记录是取消前的旧副本，
+        // 不能按它落末页；用书架的恢复进度算页。
+        val currentBook = repo.bookById(book.id) ?: book
+        val staleHundred = !currentBook.isFinished && record.progress.isFinite() && record.progress >= 1.0 &&
+            currentBook.progress.isFinite() && currentBook.progress >= 0.0 && currentBook.progress < 1.0
+        initialPage = if (staleHundred) {
+            pdfPageIndexForRecord(recordPage = null, progress = currentBook.progress, pageCount = opened.pageCount)
+        } else {
+            pdfPageIndexForRecord(record.page, record.progress, opened.pageCount)
+        }
         preparing = false
     }
 
@@ -370,15 +382,31 @@ private fun PdfReaderBody(
             pdfMarks = newMarks.filterNot { it.id.lowercase() in markDeletions },
             pdfMarkDeletions = markDeletions.ifEmpty { null },
             updatedAt = iso8601Now(),
+            // 用户已经产生新的阅读位置：取消事实不再代表当前状态，清掉标记
+            // （finishedChangedAt 在下面按完成事件保留 / 刷新，继续挡住取消前的旧 1.0）。
+            cancelled = null,
         )
         val unchanged = !flush && updated.page == record.page && updated.progress == record.progress &&
             updated.pdfMarks == record.pdfMarks && updated.pdfMarkDeletions == record.pdfMarkDeletions
         if (unchanged) return
         dirty = true
         record = updated
+        // 自动完成前的真实进度必须先取：markOpened 会把 progress 写成 1.0。
+        val previousProgress = repo.bookById(book.id)?.progress
         repo.markOpened(book, progress)
-        if (shouldAutoFinish(progress, book.isFinished)) repo.markFinished(book)
-        repo.saveRecordAsync(book, updated, flush = flush)
+        val liveFinished = repo.bookById(book.id)?.isFinished ?: book.isFinished
+        val autoFinished = shouldAutoFinish(progress, liveFinished)
+        if (autoFinished) repo.markFinished(book, previousProgress = previousProgress)
+        // 完成事件时间用仓库自动完成那一刻（不是这次队列写入时刻），跨端决胜才不会被
+        // 延迟上传的写入时间反杀另一台设备的取消。
+        val finishedEventAt = if (progress >= 1.0) {
+            refDateIso(repo.bookById(book.id)?.finishedUpdatedAt ?: RefDate.now())
+        } else {
+            record.finishedChangedAt
+        }
+        val finalized = updated.copy(finishedChangedAt = finishedEventAt)
+        record = finalized
+        repo.saveRecordAsync(book, finalized, flush = flush)
         if (serverBook) repo.requestImmediatePassiveSync()
     }
 

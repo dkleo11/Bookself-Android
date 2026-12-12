@@ -135,8 +135,10 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.LifecycleEventObserver
 import com.leo.bookself.data.LibraryRepository
 import com.leo.bookself.data.chooseRecordOnOpen
+import com.leo.bookself.data.refDateIso
 import com.leo.bookself.data.shouldAutoFinish
 import com.leo.bookself.design.BooksTheme
+import com.leo.bookself.design.RefDate
 import com.leo.bookself.model.BookRecord
 import com.leo.bookself.model.BookHighlight
 import com.leo.bookself.model.BookNote
@@ -616,12 +618,16 @@ fun ReaderScreen(
         if (!userMovedPage || unavailable != null || pages.isEmpty()) return
         val progress = (index + 1).toDouble() / pages.size
         // 已读完的书翻页即取消已读完（progress < 1），书库 / 详情立即回到未读完。
+        // 自动完成前的真实进度必须先取：markOpened 会把 progress 写成 1.0，之后
+        // markFinished 只读当前值会拿到 1.0 这个无效快照。
+        val previousProgress = repo.bookById(book.id)?.progress
         repo.markOpened(book, progress)
         // 最后一页保存即 100%：自动标记已读完。必须读仓库里的实时状态，不能再用
         // 组合期捕获的 [book] 快照：重读时 markOpened 刚把 isFinished 清成 false，
         // 快照仍是 true 的话，读到 100% 就不会再次自动完成。
         val liveFinished = repo.bookById(book.id)?.isFinished ?: book.isFinished
-        if (shouldAutoFinish(progress, liveFinished)) repo.markFinished(book)
+        val autoFinished = shouldAutoFinish(progress, liveFinished)
+        if (autoFinished) repo.markFinished(book, previousProgress = previousProgress)
         val current = record ?: BookRecord(
             bookKey = if (serverBook) SidecarStore.bookKeyForRelativePath(book.remotePath.orEmpty()) else book.id,
             relativePath = book.remotePath.orEmpty(),
@@ -632,6 +638,14 @@ fun ReaderScreen(
         if (current.page == index + 1 && abs(current.progress - progress) < 1e-9 && current.locator == locator) {
             return
         }
+        // 读到末页时记完成**事件**时间（仓库里自动完成那一刻），供跨端按事件时间
+        // 决胜；不能用这里的写入时刻，否则离线读完延迟上传会晚于另一台设备的取消。
+        val finishedEventAt = if (progress >= 1.0) {
+            refDateIso(repo.bookById(book.id)?.finishedUpdatedAt ?: RefDate.now())
+        } else {
+            // 继续阅读会清掉 cancelled 标记，但保留取消事件时间，继续挡住取消前的旧 1.0。
+            current.finishedChangedAt
+        }
         val updated = current.copy(
             page = index + 1,
             progress = progress,
@@ -639,6 +653,8 @@ fun ReaderScreen(
             // 拿不到章节 key（示例文本）时保留旧页码口径。
             locator = locator,
             updatedAt = iso8601Now(),
+            cancelled = null,
+            finishedChangedAt = finishedEventAt,
         )
         record = updated
         // 本机书每页直写；服务器书进长期同步队列（先落本机镜像，再防抖合并成一次
@@ -802,6 +818,7 @@ fun ReaderScreen(
             recordPage = record?.page,
             recordProgress = record?.progress ?: 0.0,
             recordLocator = record?.locator,
+            bookProgress = currentBook.progress,
         )
         initialPageNumber = start.page
         initialProgress = start.progress

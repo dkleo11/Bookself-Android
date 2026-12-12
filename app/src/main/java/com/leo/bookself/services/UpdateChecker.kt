@@ -1,6 +1,7 @@
 package com.leo.bookself.services
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.os.Build
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -183,18 +184,23 @@ class UpdateChecker(context: Context) {
         const val KEY_AUTO = "autoUpdateCheck"
         const val KEY_LAST_CHECK = "updateLastCheckAt"
         const val KEY_PROMPTED = "updatePromptedVersion"
-        /** 用户可编辑的软件源 / 发布页；键缺失时用官方地址，显式清空则不请求网络。 */
-        const val KEY_FEED_URL = "updateFeedUrl"
-        const val KEY_RELEASE_PAGE_URL = "updateReleasePageUrl"
+        /**
+         * 旧版本（≤1.1.1）遗留的「可编辑软件源 / 发布页」键名。
+         * 新版本不再读取，只在 [UpdateChecker] 构造时清除，防止升级后自定义值继续生效。
+         */
+        internal const val LEGACY_KEY_FEED_URL = "updateFeedUrl"
+        internal const val LEGACY_KEY_RELEASE_PAGE_URL = "updateReleasePageUrl"
     }
 
     data class Prompt(
         val version: String,
         val build: String,
         val notes: String,
-        val releasePageUrl: String,
     ) {
         val key: String get() = UpdateLogic.promptKey(version, build)
+
+        /** 更新弹窗「前往下载」的跳转地址：恒为官方发布页，调用方无法注入自定义地址。 */
+        val releasePageUrl: String get() = OFFICIAL_RELEASE_PAGE_URL
     }
 
     sealed class ManualResult {
@@ -206,6 +212,12 @@ class UpdateChecker(context: Context) {
 
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences("bookself", Context.MODE_PRIVATE)
+
+    init {
+        // 旧版本允许用户自定义软件源 / 发布页；升级后残留值一律清掉，避免继续生效。
+        clearLegacyUpdateSourcePrefs(prefs)
+    }
+
     private val busy = AtomicBoolean(false)
 
     private val _prompt = MutableStateFlow<Prompt?>(null)
@@ -226,25 +238,14 @@ class UpdateChecker(context: Context) {
     }
 
     /**
-     * 当前生效的软件源：设置页可编辑（`updateFeedUrl`）。
-     *
-     * 键不存在 → 官方默认地址；用户显式清空成空串 → 视为「未配置更新源」，
-     * 自动检查与手动检查都不发任何网络请求，状态行显示原因。
+     * 当前生效的软件源：写死为官方地址，设置页不提供修改入口。
+     * 旧版本的自定义值已在构造时清除，任何情况下都不会再被读取。
      */
     val feedUrl: String
-        get() = prefs.getString(KEY_FEED_URL, null)?.trim() ?: OFFICIAL_FEED_URL
+        get() = OFFICIAL_FEED_URL
 
-    fun setFeedUrl(value: String) {
-        prefs.edit().putString(KEY_FEED_URL, value.trim()).apply()
-    }
-
-    /** 发布页（设置页可编辑；弹窗「前往下载」跳这里）。 */
-    val releasePageUrl: String
-        get() = prefs.getString(KEY_RELEASE_PAGE_URL, null)?.trim() ?: OFFICIAL_RELEASE_PAGE_URL
-
-    fun setReleasePageUrl(value: String) {
-        prefs.edit().putString(KEY_RELEASE_PAGE_URL, value.trim()).apply()
-    }
+    // 发布页没有独立的 checker getter：弹窗「前往下载」统一用 Prompt.releasePageUrl，
+    // 避免同一个官方地址出现第二个可被误接回配置的事实来源。
 
     val versionName: String
         get() = runCatching {
@@ -268,13 +269,9 @@ class UpdateChecker(context: Context) {
         _prompt.value = null
     }
 
-    /** 自动检查（启动 / 回前台调用）：开关关闭、未配置软件源或处于节流窗口时直接跳过。 */
+    /** 自动检查（启动 / 回前台调用）：开关关闭或处于节流窗口时直接跳过。 */
     suspend fun checkIfDue() {
         if (busy.get()) return
-        if (feedUrl.isBlank()) {
-            _lastOutcome.value = "未配置更新源，未发起更新检查。"
-            return
-        }
         val last = if (prefs.contains(KEY_LAST_CHECK)) prefs.getLong(KEY_LAST_CHECK, 0L) else null
         if (!UpdateLogic.isDue(last, System.currentTimeMillis(), autoCheckEnabled, AUTO_INTERVAL_MS)) return
         runCheck()
@@ -290,12 +287,6 @@ class UpdateChecker(context: Context) {
         try {
             val url = feedUrl
             _checking.value = true
-            if (url.isBlank()) {
-                // 「未配置更新源」不是网络失败：不 fetch、不记录节流时间。
-                val message = "未配置更新源，未发起更新检查。"
-                _lastOutcome.value = message
-                return ManualResult.Failed(message)
-            }
             // 先落检查时间再发请求：无论成败，节流窗口都从这次尝试算起。
             prefs.edit().putLong(KEY_LAST_CHECK, System.currentTimeMillis()).apply()
             return try {
@@ -321,12 +312,12 @@ class UpdateChecker(context: Context) {
                         // 先落记录再弹窗：同一个版本无论检查多少次都只提示一次。
                         prefs.edit().putString(KEY_PROMPTED, decision.key).apply()
                         _lastOutcome.value = "发现新版本 ${decision.version}（构建 ${decision.build}）"
-                        _prompt.value = Prompt(decision.version, decision.build, remote.notes, releasePageUrl)
+                        _prompt.value = Prompt(decision.version, decision.build, remote.notes)
                         ManualResult.Prompted(decision.version)
                     }
                 }
             } catch (error: UpdateFeedError) {
-                val message = error.message ?: "更新源内容无法解析，请检查软件源地址。"
+                val message = error.message ?: "更新源内容无法解析，请稍后重试。"
                 _lastOutcome.value = message
                 ManualResult.Failed(message)
             } catch (error: HttpFailure) {
@@ -365,4 +356,29 @@ class UpdateChecker(context: Context) {
             connection.disconnect()
         }
     }
+}
+
+/**
+ * 清除旧版本（≤1.1.1）遗留的「可编辑软件源 / 发布页」prefs 键，并迁移旧的 opt-out 意图。
+ *
+ * 旧版本里「显式清空软件源」表示用户不想请求任何更新源。新版本地址写死为官方常量，
+ * 因此升级时把「旧源存在且为空」翻译成关闭自动检查（KEY_AUTO=false），避免升级后
+ * 反而开始请求官方源；旧源存在且非空（自定义地址已作废）时只删键，自动检查保持原值；
+ * 两个旧键都不存在时直接返回，不创建 Editor。抽成顶层函数便于单测直接验证。
+ */
+internal fun clearLegacyUpdateSourcePrefs(prefs: SharedPreferences) {
+    if (!prefs.contains(UpdateChecker.LEGACY_KEY_FEED_URL) &&
+        !prefs.contains(UpdateChecker.LEGACY_KEY_RELEASE_PAGE_URL)
+    ) {
+        return
+    }
+    val legacyFeed = prefs.getString(UpdateChecker.LEGACY_KEY_FEED_URL, null)
+    val optedOut = prefs.contains(UpdateChecker.LEGACY_KEY_FEED_URL) &&
+        legacyFeed?.trim().isNullOrEmpty()
+    // 单次 Editor：先按迁移结论写 KEY_AUTO（只写 false，不覆盖用户的其它取值），再删旧键。
+    prefs.edit()
+        .apply { if (optedOut) putBoolean(UpdateChecker.KEY_AUTO, false) }
+        .remove(UpdateChecker.LEGACY_KEY_FEED_URL)
+        .remove(UpdateChecker.LEGACY_KEY_RELEASE_PAGE_URL)
+        .apply()
 }

@@ -171,10 +171,8 @@ fun SettingsScreen(
         }.getOrDefault(0L)
     }
 
-    // 软件更新：开关、可编辑的软件源/发布页、立即检查的即时反馈。
+    // 软件更新：开关、立即检查的即时反馈。软件源 / 发布页为官方地址，不可修改。
     var autoUpdateCheck by remember { mutableStateOf(updateChecker.autoCheckEnabled) }
-    var updateFeedUrl by remember { mutableStateOf(updateChecker.feedUrl) }
-    var updateReleasePageUrl by remember { mutableStateOf(updateChecker.releasePageUrl) }
     var manualChecking by remember { mutableStateOf(false) }
     var manualMessage by remember { mutableStateOf<String?>(null) }
     var manualMessageIsError by remember { mutableStateOf(false) }
@@ -955,31 +953,6 @@ fun SettingsScreen(
                     modifier = Modifier.padding(start = 16.dp),
                     color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f),
                 )
-                // 软件源 / 发布页均可编辑（PARITY 契约）：清空软件源后自动检查与手动检查
-                // 都不再发任何网络请求，状态行显示「未配置更新源」。
-                SettingsFieldRow(
-                    label = "软件源",
-                    value = updateFeedUrl,
-                    onValueChange = {
-                        updateFeedUrl = it
-                        updateChecker.setFeedUrl(it)
-                    },
-                    placeholder = UpdateChecker.OFFICIAL_FEED_URL,
-                )
-                FieldDivider()
-                SettingsFieldRow(
-                    label = "发布页",
-                    value = updateReleasePageUrl,
-                    onValueChange = {
-                        updateReleasePageUrl = it
-                        updateChecker.setReleasePageUrl(it)
-                    },
-                    placeholder = UpdateChecker.OFFICIAL_RELEASE_PAGE_URL,
-                )
-                HorizontalDivider(
-                    modifier = Modifier.padding(start = 16.dp),
-                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f),
-                )
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1027,6 +1000,36 @@ fun SettingsScreen(
                     modifier = Modifier.padding(start = 16.dp),
                     color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f),
                 )
+                // 只读展示实际访问的官方地址（不是输入框）：保持透明，同时不提供编辑入口。
+                Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+                    Text(
+                        text = "软件源（只读）",
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = UpdateChecker.OFFICIAL_FEED_URL,
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = "发布页（只读）",
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = UpdateChecker.OFFICIAL_RELEASE_PAGE_URL,
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                HorizontalDivider(
+                    modifier = Modifier.padding(start = 16.dp),
+                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f),
+                )
                 Text(
                     text = "Bookself 只读取你自己服务器上的图书，不包含书店与有声书。",
                     fontSize = 13.sp,
@@ -1035,7 +1038,7 @@ fun SettingsScreen(
                     modifier = Modifier.padding(16.dp),
                 )
             }
-            SettingsFooter("开启后每次打开 App 会自动检查（两小时节流），同一版本只提示一次；只提示，不会自动下载或安装。软件源与发布页可修改，清空软件源后不再发起任何更新请求。")
+            SettingsFooter("开启后每次打开 App 会自动检查（两小时节流），同一版本只提示一次；只提示，不会自动下载或安装。软件源与发布页为官方地址，不可修改。")
         }
 
         if (showClearConfirm) {

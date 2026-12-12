@@ -106,6 +106,10 @@ class UpdateCheckerTest {
     }
 
     // MARK: 官方软件源（硬编码，设置里不可更改）
+    //
+    // 旧行为（≤1.1.1）：设置页可编辑 updateFeedUrl / updateReleasePageUrl，
+    // 清空软件源后自动检查与手动检查都不再发请求。该行为已废弃：地址恒为
+    // 官方常量，旧 prefs 键只在 UpdateChecker 构造时清除，下面的测试锁定新语义。
 
     @Test
     fun officialFeedAndReleasePageAreHardcoded() {
@@ -113,6 +117,85 @@ class UpdateCheckerTest {
                      UpdateChecker.OFFICIAL_FEED_URL)
         assertEquals("https://github.com/dkleo11/Bookself-Android/releases/latest",
                      UpdateChecker.OFFICIAL_RELEASE_PAGE_URL)
+    }
+
+    @Test
+    fun promptDownloadLinkIsAlwaysOfficial() {
+        val prompt = UpdateChecker.Prompt("9.9", "99", "说明")
+        assertEquals(UpdateChecker.OFFICIAL_RELEASE_PAGE_URL, prompt.releasePageUrl)
+    }
+
+    @Test
+    fun legacyCustomSourceValuesAreClearedOnUpgrade() {
+        val prefs = FakeSharedPreferences(
+            mutableMapOf<String, Any?>(
+                UpdateChecker.LEGACY_KEY_FEED_URL to "https://example.com/custom-source.json",
+                UpdateChecker.LEGACY_KEY_RELEASE_PAGE_URL to "https://example.com/releases",
+                UpdateChecker.KEY_AUTO to false,
+            ),
+        )
+        clearLegacyUpdateSourcePrefs(prefs)
+        assertFalse("旧的自定义软件源键必须被清除", prefs.contains(UpdateChecker.LEGACY_KEY_FEED_URL))
+        assertFalse("旧的自定义发布页键必须被清除", prefs.contains(UpdateChecker.LEGACY_KEY_RELEASE_PAGE_URL))
+        assertFalse("自动检查开关不能被清理误伤", prefs.getBoolean(UpdateChecker.KEY_AUTO, true))
+    }
+
+    @Test
+    fun legacyEmptyFeedMigratesToAutoCheckOff() {
+        val prefs = FakeSharedPreferences(
+            mutableMapOf<String, Any?>(
+                // 旧版「显式清空软件源」= 用户不想请求任何更新源。
+                UpdateChecker.LEGACY_KEY_FEED_URL to "",
+                UpdateChecker.LEGACY_KEY_RELEASE_PAGE_URL to "https://example.com/releases",
+                UpdateChecker.KEY_LAST_CHECK to 123_456_789L,
+                UpdateChecker.KEY_PROMPTED to "9.9/99",
+            ),
+        )
+        clearLegacyUpdateSourcePrefs(prefs)
+        assertFalse("旧的自定义软件源键必须被清除", prefs.contains(UpdateChecker.LEGACY_KEY_FEED_URL))
+        assertFalse("旧的自定义发布页键必须被清除", prefs.contains(UpdateChecker.LEGACY_KEY_RELEASE_PAGE_URL))
+        assertTrue("空源迁移必须写入 KEY_AUTO", prefs.contains(UpdateChecker.KEY_AUTO))
+        assertFalse(
+            "旧版清空软件源 = 不检查更新，升级后必须保持关闭",
+            prefs.getBoolean(UpdateChecker.KEY_AUTO, true),
+        )
+        assertEquals("迁移应合并为一次 Editor 写入", 1, prefs.editCount)
+        assertEquals("不得误删节流时间", 123_456_789L, prefs.getLong(UpdateChecker.KEY_LAST_CHECK, -1L))
+        assertEquals("不得误删已提示版本", "9.9/99", prefs.getString(UpdateChecker.KEY_PROMPTED, null))
+    }
+
+    @Test
+    fun legacyCustomOrMissingFeedKeepsAutoCheckDefault() {
+        // 非空自定义源：自定义地址已作废，只删旧键；不写 KEY_AUTO，保持默认「开启」。
+        val custom = FakeSharedPreferences(
+            mutableMapOf<String, Any?>(
+                UpdateChecker.LEGACY_KEY_FEED_URL to "https://example.com/custom-source.json",
+                UpdateChecker.LEGACY_KEY_RELEASE_PAGE_URL to "https://example.com/releases",
+                UpdateChecker.KEY_LAST_CHECK to 42L,
+                UpdateChecker.KEY_PROMPTED to "1.2/3",
+            ),
+        )
+        clearLegacyUpdateSourcePrefs(custom)
+        assertFalse("旧的自定义软件源键必须被清除", custom.contains(UpdateChecker.LEGACY_KEY_FEED_URL))
+        assertFalse("旧的自定义发布页键必须被清除", custom.contains(UpdateChecker.LEGACY_KEY_RELEASE_PAGE_URL))
+        assertFalse("非空源迁移不得写入 KEY_AUTO", custom.contains(UpdateChecker.KEY_AUTO))
+        assertTrue("自动检查保持默认开启", custom.getBoolean(UpdateChecker.KEY_AUTO, true))
+        assertEquals("迁移应合并为一次 Editor 写入", 1, custom.editCount)
+        assertEquals("不得误删节流时间", 42L, custom.getLong(UpdateChecker.KEY_LAST_CHECK, -1L))
+        assertEquals("不得误删已提示版本", "1.2/3", custom.getString(UpdateChecker.KEY_PROMPTED, null))
+
+        // 两个旧键都不存在：直接返回，不创建 Editor，也不碰任何现有键。
+        val untouched = FakeSharedPreferences(
+            mutableMapOf<String, Any?>(
+                UpdateChecker.KEY_LAST_CHECK to 7L,
+                UpdateChecker.KEY_PROMPTED to "x/y",
+            ),
+        )
+        clearLegacyUpdateSourcePrefs(untouched)
+        assertEquals("无旧键时不得创建 Editor", 0, untouched.editCount)
+        assertTrue("无旧键时自动检查保持默认开启", untouched.getBoolean(UpdateChecker.KEY_AUTO, true))
+        assertEquals("不得误改节流时间", 7L, untouched.getLong(UpdateChecker.KEY_LAST_CHECK, -1L))
+        assertEquals("不得误改已提示版本", "x/y", untouched.getString(UpdateChecker.KEY_PROMPTED, null))
     }
 
     // MARK: 软件源解析（渠道分开）

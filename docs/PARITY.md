@@ -98,11 +98,11 @@ Android 是同一产品的 Material 3 移植：`/Users/leo/Desktop/Bookself-Andr
 
 ## 软件更新检查（与 iOS `Bookself/Services/UpdateChecker.swift` 对齐）
 
-- 设置 › 关于：显示 `versionName (versionCode)`、「自动检查更新」（默认开）、「立即检查更新」、可编辑的「软件源 / 发布页」地址与状态行（`updateFeedUrl` / `updateReleasePageUrl`；键缺失回退官方地址，显式清空即「未配置」）。
+- 设置 › 关于：显示 `versionName (versionCode)`、只读的官方「软件源 / 发布页」地址、「自动检查更新」（默认开）、「立即检查更新」与状态行；软件源与发布页固定为官方地址，不提供编辑入口（旧键 `updateFeedUrl` / `updateReleasePageUrl` 升级时清除；旧版「清空软件源」的意图迁移为关闭自动检查）。
 - 启动 / 回前台各调一次 `UpdateChecker.checkIfDue()`：2 小时节流（`updateLastCheckAt`），关掉开关完全不请求；手动检查不受节流限制。
 - 软件源是 AltStore 兼容 `source.json`：Android 条目用 `androidPackageName`（或显式 `platform: "android"`）匹配，`bundleIdentifier` 条目归 iOS；`versions[0]` 为最新版，`version` / `buildVersion` 允许字符串或数字。
 - 判定：版本号按 `.` 分段数值比较（缺位补 0），版本相同再比 `buildVersion` 与 `versionCode`；`updatePromptedVersion = "<version>/<build>"` 保证同一版本只提示一次。
-- 未配置软件源（显式清空）时不发任何请求，自动检查与手动检查都只更新状态行「未配置更新源」；发布页为空时弹窗不显示「前往下载」。自动检查受「自动检查更新」开关与 2 小时节流控制，关掉开关完全不请求。
+- 软件源与发布页恒为官方常量（软件源 `https://dkleo11.github.io/Bookself-Android/source.json`，发布页 `https://github.com/dkleo11/Bookself-Android/releases/latest`），不存在「未配置软件源 / 空发布页」分支，也没有自定义地址入口；检查失败只提示网络 / 解析错误。自动检查受「自动检查更新」开关与 2 小时节流控制，关掉开关完全不请求。
 - 纯逻辑在 `UpdateLogic` / `UpdateFeed`（JVM 单测 `UpdateCheckerTest`）：新/旧版、数值跨位、构建号、一次性提示键、节流与自动关闭、渠道分开匹配。
 
 ## 已知差距（待补）

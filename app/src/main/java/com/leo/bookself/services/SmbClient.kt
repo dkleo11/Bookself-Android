@@ -115,6 +115,81 @@ internal fun Throwable.isNameCollision(): Boolean {
 }
 
 /**
+ * 只有这些 SMB 状态能证明「连接 / 会话 / tree connect 已经失效」。
+ *
+ * 其余 `NtStatus`（`STATUS_OBJECT_NAME_NOT_FOUND` / `STATUS_NO_SUCH_FILE` /
+ * `STATUS_OBJECT_PATH_NOT_FOUND` / `STATUS_OBJECT_NAME_COLLISION` /
+ * `STATUS_ACCESS_DENIED` …）都是服务器**正常应答**出来的业务结果：连接明明是好的，
+ * 断掉重连只会让「读一本没记录的书」付出一次 connect + authenticate + connectShare。
+ */
+private val SESSION_LOST_STATUSES = setOf(
+    NtStatus.STATUS_NETWORK_NAME_DELETED,
+    NtStatus.STATUS_USER_SESSION_DELETED,
+    NtStatus.STATUS_CONNECTION_DISCONNECTED,
+    NtStatus.STATUS_CONNECTION_RESET,
+    NtStatus.STATUS_NETWORK_SESSION_EXPIRED,
+)
+
+/**
+ * 消息里带这些状态名 = 服务器给过业务答复（个别服务器/传输层不抛 `SMBApiException`，
+ * 只把状态写在消息里，`isNameCollision` 已经在用同一套兜底）。
+ */
+private val BUSINESS_STATUS_TEXT = listOf(
+    "STATUS_OBJECT_NAME_NOT_FOUND",
+    "STATUS_OBJECT_PATH_NOT_FOUND",
+    "STATUS_NO_SUCH_FILE",
+    "STATUS_OBJECT_NAME_COLLISION",
+    "STATUS_ACCESS_DENIED",
+    "STATUS_NOT_SUPPORTED",
+)
+
+/**
+ * 异常链里是否有「传输层已经断了」的证据。
+ *
+ * 判据必须只认传输层：历史实现按类名匹配 `SMBApi`，于是**任何**业务状态错误
+ *（记录不存在、导入撞名、无权限）都被当成断线，命中 `disconnectInternal()` 把唯一
+ * 的连接/会话/tree connect 全部关掉。`pullRecords` 逐本读记录时「缺记录」很常见，
+ * 结果变成「读一本、断一次、重连一次」，同步耗时成倍，还会撞上 NAS 的并发会话上限。
+ */
+internal fun Throwable.isSmbConnectionError(): Boolean {
+    var t: Throwable? = this
+    while (t != null) {
+        when {
+            // 状态类异常：以服务器给的状态为准，业务状态直接判「不是连接问题」。
+            t is SMBApiException -> return t.status in SESSION_LOST_STATUSES
+
+            // 无状态的 SMBRuntimeException（"Connection is not established"、
+            // "… has already been closed"、会话未认证…）是 smbj 的运行期状态，仍算断线；
+            // 但消息里带着业务状态名时是服务器答复，不算。
+            t is SMBRuntimeException -> {
+                val text = t.message.orEmpty()
+                return BUSINESS_STATUS_TEXT.none { text.contains(it, ignoreCase = true) }
+            }
+
+            else -> if (t.isTransportLayerFailure()) return true
+        }
+        t = t.cause
+    }
+    return false
+}
+
+/** 传输层故障（socket / 对端关闭 / 超时 / 通道关闭）——按类型优先，类名兜底。 */
+private fun Throwable.isTransportLayerFailure(): Boolean {
+    if (this is java.net.SocketException ||
+        this is java.net.SocketTimeoutException ||
+        this is java.io.EOFException ||
+        this is java.nio.channels.ClosedChannelException ||
+        this is com.hierynomus.protocol.transport.TransportException
+    ) return true
+    val name = javaClass.simpleName
+    return name.contains("Transport", true) ||
+        name.contains("BrokenPipe", true) ||
+        name.contains("Socket", true) ||
+        name.contains("EOF", true) ||
+        name.contains("ClosedChannel", true)
+}
+
+/**
  * 单次外部调用的固定序列：取缓存的共享 → 执行 → 若共享已被底层关闭，丢弃并重连后**重试一次**。
  *
  * 抽成与 smbj 无关的纯函数，是为了让根因「缓存的 DiskShare 已关闭却仍被复用」能用
@@ -319,21 +394,10 @@ class SmbClient : SidecarFileSystem {
         client = null
     }
 
-    private fun isConnectionError(e: Exception): Boolean {
-        var t: Throwable? = e
-        while (t != null) {
-            val name = t.javaClass.simpleName
-            if (name.contains("Transport", true) ||
-                name.contains("SMBApi", true) ||
-                name.contains("SMBRuntime", true) ||
-                name.contains("BrokenPipe", true) ||
-                name.contains("Socket", true) ||
-                name.contains("EOF", true)
-            ) return true
-            t = t.cause
-        }
-        return false
-    }
+    /**
+     * 只认传输层（见 [isSmbConnectionError]）：业务状态错误不重连。
+     */
+    private fun isConnectionError(e: Exception): Boolean = e.isSmbConnectionError()
 
     override suspend fun list(settings: ServerSettings, password: String, path: String): List<RemoteEntry> =
         withShare(settings, password) { share ->

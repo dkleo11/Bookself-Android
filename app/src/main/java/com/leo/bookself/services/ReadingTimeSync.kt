@@ -21,7 +21,7 @@ internal object ReadingTimeSync {
             maxOf(sanitized(previous[day] ?: 0.0), sanitized(current[day] ?: 0.0))
         }
 
-    suspend fun run(smb: SmbClient, settings: ServerSettings, password: String, id: String, days: Map<String, Double>): Map<String, Double> {
+    suspend fun run(smb: SidecarFileSystem, settings: ServerSettings, password: String, id: String, days: Map<String, Double>): Map<String, Double> {
         val directory = SmbClient.normalizePath(settings.folderPath + "/.bookself/reading-time-v1")
         smb.mkdirs(settings, password, directory)
         val name = "$id.json"
@@ -36,7 +36,13 @@ internal object ReadingTimeSync {
             emptyMap()
         }
         val snapshot = mergeDevice(previous, days)
-        smb.writeFile(settings, password, ownPath, Json.encodeToString(snapshot).encodeToByteArray())
+        // 原子写：裸 `writeFile` 是「先截断再分块写」，中途断线留下 0 字节 / 半份 JSON。
+        // 快照坏掉的后果是这台设备当天的时长从合计里消失（读侧只能跳过整份文件），
+        // 而合并语义是「同设备取 max」，丢一轮就再也补不回来。
+        smb.writeFileAtomically(
+            settings, password, ownPath, Json.encodeToString(snapshot).encodeToByteArray(),
+            backupBytes = runCatching { Json.encodeToString(previous).encodeToByteArray() }.getOrNull(),
+        )
         return totals(smb.list(settings, password, directory).filter {
             !it.isDirectory && it.name != name && it.name.endsWith(".json")
         }.mapNotNull { entry ->
@@ -109,7 +115,7 @@ internal object ReadingTimeSync {
 
     /** 把本机当天秒数写回旧快照（同设备取 max，与 [run] 语义一致）。混合版本兼容用。 */
     suspend fun writeLegacySnapshot(
-        smb: SmbClient,
+        smb: SidecarFileSystem,
         settings: ServerSettings,
         password: String,
         id: String,
@@ -125,7 +131,11 @@ internal object ReadingTimeSync {
             emptyMap()
         }
         val merged = mergeDevice(previous, days)
-        smb.writeFile(settings, password, path, Json.encodeToString(merged).encodeToByteArray())
+        // 与 [run] 同口径：旧版快照也是多设备共享的合计来源，写坏一份就少一份时长。
+        smb.writeFileAtomically(
+            settings, password, path, Json.encodeToString(merged).encodeToByteArray(),
+            backupBytes = runCatching { Json.encodeToString(previous).encodeToByteArray() }.getOrNull(),
+        )
     }
 
     /**

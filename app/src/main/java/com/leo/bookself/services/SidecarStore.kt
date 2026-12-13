@@ -1,6 +1,7 @@
 package com.leo.bookself.services
 
 import com.leo.bookself.model.BookRecord
+import com.leo.bookself.model.ReaderLocator
 import com.leo.bookself.model.RecordDeletion
 import com.leo.bookself.model.ServerSettings
 import com.leo.bookself.model.iso8601Now
@@ -976,15 +977,29 @@ object BookRecordSyncPlanner {
         cancelled = scalars.cancelled,
     )
 
-    /** 标量（进度 / 页码 / 位置 / 完成事件）是否有差异。进度用极小 epsilon 抵御浮点噪声。 */
+    /**
+     * 标量（进度 / 页码 / 位置 / 完成事件）是否有差异。进度用极小 epsilon 抵御浮点噪声。
+     *
+     * `page` 是**本地排版**的产物（`persistProgress` 写 `index + 1`）：同一处正文在字号 /
+     * 页边距不同的设备上页号必然不同（250/500 对 333/667）。两端都带跨排版 locator
+     * （`ep:<章节>:<偏移>`）时，位置权威是 locator + progress，页码不参与判据，否则
+     * 「两端字号不同 + 各自翻过页」会被判成两端都改了进度，弹一次没有意义的冲突框，
+     * 选中方还会把另一套排版的 page 写进对方记录。locator 缺失 / 只有旧 `page:` 形式时
+     * （PDF、存量记录）页码仍是唯一位置信息，照旧参与比较。
+     */
     fun scalarDiffers(a: BookRecord, b: BookRecord): Boolean {
         val progressDelta = kotlin.math.abs(a.progress - b.progress)
+        val pageComparable = !(a.isLayoutAnchoredPosition() && b.isLayoutAnchoredPosition())
         return progressDelta > 1e-9 ||
-            a.page != b.page ||
+            (pageComparable && a.page != b.page) ||
             (a.locator ?: "") != (b.locator ?: "") ||
             a.finishedChangedAt != b.finishedChangedAt ||
             a.cancelled != b.cancelled
     }
+
+    /** 记录的位置是否锚在正文（`ep:` 跨排版 locator）而不是本地页号。 */
+    private fun BookRecord.isLayoutAnchoredPosition(): Boolean =
+        ReaderLocator.parse(locator) is ReaderLocator.Target.Chapter
 
     /** 墓碑集合是否相同（顺序无关，按 kind/id/deletedAt 排序后逐项比）。 */
     fun deletionsEqual(a: BookRecord, b: BookRecord): Boolean =

@@ -2403,6 +2403,10 @@ internal fun homeIndexBookAfter(book: Book, entry: HomeIndexEntry): Book {
 /**
  * 把一条阅读记录里的位置写回书架（`applyRecordToShelf` 的纯函数核心）。
  *
+ *  - 记录带 `cancelled=true`（跨设备取消经记录通道到达）：按取消事实落状态——
+ *    `isFinished=false`、清掉完成前快照、状态时间取取消**事件**时间；只认记录明确
+ *    携带的标记（0 进度本身不是取消证据），且取消事件不晚于本机已知状态时间时
+ *    按陈旧整条丢弃（对齐 iOS `applyReadingRecord` 的 `recordCancelled` 段）；
  *  - 记录 progress >= 1 且书未读完：按不变量补 `isFinished`（真实书库 186 本
  *    记录 100% 但 home 没有完成标记，卡片一直停在「100%」）；
  *  - 迟到 100% 记录：本机已有完成/取消状态时间，而记录**不能证明**完成事件更晚
@@ -2419,15 +2423,44 @@ internal fun shelfBookAfterRecord(book: Book, record: BookRecord): Book {
     val eventAt = refSecondsFromIsoOrNull(record.finishedChangedAt)
     val writtenAt = refSecondsFromIsoOrNull(record.updatedAt)
     val knownState = book.finishedUpdatedAt
-    if (clamped >= 1.0 && !book.isFinished && knownState != null &&
+
+    // ── 取消事实（对齐 iOS `applyReadingRecord` 的 `recordCancelled` 段）────────────
+    // 记录拉取（`pullRecords → applyRecordToShelf`）是卡片状态的独立、更频繁通道：
+    // A 设备取消 → 服务器出现取消记录 → B 拉到后进度变了、徽标却还亮着（「已读完 42%」），
+    // 要等 home.json 的取消条目才翻；home 写失败时这个错位是持久的。
+    //
+    // 只认记录**明确携带**的 `cancelled=true`：没有该键的 0 进度记录（历史空毒记录 /
+    // 旧客户端的空侧车）不是取消证据，绝不能据此把徽标翻掉。
+    //
+    // 陈旧保护（与迟到 100% 记录同一条出路）：取消事件不晚于本机已知完成状态时间 → 这条是
+    // 迟到 / 旧的取消（本机或另一台设备后来真的读完了），整条丢弃、状态一律不动；
+    // 取消事件时间缺失时无法证明更新，同样按陈旧处理。本机从无状态时间（全新设备）直接采纳。
+    var statusBook = book
+    if (record.isCancelFact) {
+        val stateEventAt = eventAt ?: writtenAt
+        if (knownState != null && (stateEventAt == null || stateEventAt <= knownState)) return book
+        statusBook = statusBook.copy(
+            isFinished = false,
+            progressBeforeFinish = null,
+            // 取消成为持久事实：用取消**事件**时间记录状态时间，绝不用同步时刻伪造，
+            // 否则另一台设备更晚的取消会被这条旧记录盖掉。
+            finishedUpdatedAt = if (stateEventAt != null && stateEventAt != knownState) {
+                stateEventAt
+            } else {
+                statusBook.finishedUpdatedAt
+            },
+        )
+    }
+
+    if (clamped >= 1.0 && !statusBook.isFinished && !record.isCancelFact && knownState != null &&
         (eventAt == null || eventAt <= knownState)
     ) {
         // 取消/完成之后才到达的旧 100%：此记录的进度与页码都是取消前的位置，丢弃。
         // 缺事件时间的 1.0 无法证明「比本机已知状态更新」，同样丢弃（P0）。
-        return book
+        return statusBook
     }
-    val page = record.page?.coerceAtLeast(0) ?: book.currentPage
-    var updated = book.copy(progress = clamped, currentPage = page)
+    val page = record.page?.coerceAtLeast(0) ?: statusBook.currentPage
+    var updated = statusBook.copy(progress = clamped, currentPage = page)
     if (clamped >= 1.0 && !updated.isFinished &&
         (knownState == null || (eventAt != null && eventAt > knownState))
     ) {
@@ -2444,7 +2477,8 @@ internal fun shelfBookAfterRecord(book: Book, record: BookRecord): Book {
     val effectivelySame = kotlin.math.abs(book.progress - updated.progress) < 1e-9 &&
         book.currentPage == updated.currentPage &&
         book.isFinished == updated.isFinished &&
-        book.finishedUpdatedAt == updated.finishedUpdatedAt
+        book.finishedUpdatedAt == updated.finishedUpdatedAt &&
+        book.progressBeforeFinish == updated.progressBeforeFinish
     return if (effectivelySame) book else updated
 }
 

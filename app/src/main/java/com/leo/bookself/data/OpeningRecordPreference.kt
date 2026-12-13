@@ -34,6 +34,19 @@ internal fun preferCanceledPending(remote: BookRecord, local: BookRecord): Boole
 }
 
 /**
+ * 记录是否**没有可信的阅读位置**（对齐 iOS `BookRecordSyncer.isScalarless`）：
+ * progress 为 0、没有页码、没有 locator。
+ *
+ * 用来挡住「离线时伪造的空毒记录」：历史版本在服务器无记录且本机无快照时 push 过这种
+ * 空记录，它没有任何可信位置，不能当权威把本机有效位置清掉。
+ *
+ * **取消事实例外**。真实 186 本取消后进度就是 0、page/locator 都是 nil，但它带着
+ * `cancelled` 标记与取消事件时间，是一条有语义的持久记录，判成空记录会被清掉。
+ */
+internal fun isScalarlessRecord(record: BookRecord): Boolean =
+    !record.isCancelFact && record.progress == 0.0 && record.page == null && record.locator == null
+
+/**
  * 开书时用哪份标量（对齐 iOS `SidecarStore.openingRecordForPending`）：
  * 取消事实成立 → 集合仍与服务器并集，但 progress/page/locator/完成状态取**本机**；
  * 其余情况维持「服务器标量 + 本机集合」。
@@ -41,6 +54,12 @@ internal fun preferCanceledPending(remote: BookRecord, local: BookRecord): Boole
 internal fun openingRecordForPending(remote: BookRecord, local: BookRecord?): BookRecord {
     if (local == null) return remote
     val union = mergeRecords(local, remote)
+    // 服务器记录是空毒记录（progress 0 / page null / locator null）而本机有有效位置：
+    // 服务器那份没有任何可信位置，不能当权威把本机 page / progress 清掉、开书回到第 1 页。
+    // 集合仍按并集（对齐 iOS `SidecarStore.openingRecord` 的 `isScalarless` 分支）。
+    if (isScalarlessRecord(remote) && !isScalarlessRecord(local)) {
+        return BookRecordSyncPlanner.withScalars(union, local)
+    }
     if (!preferCanceledPending(remote, local)) return union
     return BookRecordSyncPlanner.withScalars(union, local)
 }

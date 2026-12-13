@@ -6,11 +6,16 @@ import com.leo.bookself.model.BookBookmark
 import com.leo.bookself.model.BookFormat
 import com.leo.bookself.model.BookOrigin
 import com.leo.bookself.model.BookRecord
+import com.leo.bookself.model.PDFMark
+import com.leo.bookself.model.RecordDeletion
 import com.leo.bookself.model.normalizedFinished
 import com.leo.bookself.model.homeShelfSections
 import com.leo.bookself.model.pdfProgressForPage
+import com.leo.bookself.services.BookRecordSyncPlanner
 import com.leo.bookself.services.HomeIndex
 import com.leo.bookself.services.HomeIndexEntry
+import com.leo.bookself.services.SyncPlan
+import com.leo.bookself.services.isEmptyRecordBody
 import com.leo.bookself.ui.screens.readingStartForOpen
 import java.time.Instant
 import org.junit.Assert.assertEquals
@@ -34,7 +39,13 @@ import org.junit.Test
  * 6. 取消落进记录时带独立 `cancelled` 事实 + 取消事件时间，空进度也不会被清掉；
  * 7. 取消记录的页码对齐 iOS `ceil` 且 `progress < 1` 不落末页（否则 PDF 重开
  *    保存一次就自动重新完成）；
- * 8. 开书时本机取消 pending 优先于服务器还停在 100% 的旧标量（`preferCanceledPending`）。
+ * 8. 开书时本机取消 pending 优先于服务器还停在 100% 的旧标量（`preferCanceledPending`）；
+ * 9. 同步 planner 不会把取消 pending `Pull` 掉（对齐 iOS `BookRecordSyncPlanner.plan`
+ *    的 `isCancelFact` 短路），服务器更晚的真实完成仍能让服务器赢；
+ * 10. 记录通道消费 `cancelled`：远端取消记录到达时翻掉徽标、清快照、状态时间取取消
+ *    事件时间；没有 `cancelled` 的 0 进度记录不得误翻，更晚的真实完成不被迟到取消反杀；
+ * 11. 开书时服务器空毒记录（标量全空）不得清掉本机有效位置；
+ * 12. 空记录判定与 iOS 的 9 项对齐（含 PDF 划线 / 删除墓碑 / PDF 墓碑）。
  */
 class FinishedBadgeTest {
 
@@ -572,5 +583,264 @@ class FinishedBadgeTest {
         assertNotNull(record.finishedChangedAt)
         assertTrue(record.isCancelFact)
         assertEquals("2026-12-12T10:00:00Z", iso(refSeconds(record.finishedChangedAt!!)))
+    }
+
+    // MARK: - ⑦ 同步 planner：取消事实不可被 .pull 覆盖（对齐 iOS plan 的取消短路）
+
+    /** 本机取消 pending：0 进度 + 取消标记 + 取消事件时间。 */
+    private fun cancelPending(eventAt: String = "2026-12-12T10:00:00Z") = BookRecord(
+        bookKey = "k", relativePath = "/c.epub", title = "c",
+        progress = 0.0, page = null, locator = null,
+        updatedAt = eventAt,
+        finishedChangedAt = eventAt,
+        cancelled = true,
+    )
+
+    /** 服务器上一条更早写出、但写入时刻更晚的旧 100%。 */
+    private fun serverHundred(eventAt: String? = null, writtenAt: String = "2026-12-12T10:30:00Z") =
+        BookRecord(
+            bookKey = "k", relativePath = "/c.epub", title = "c",
+            progress = 1.0, page = 100, locator = "ep:99:0",
+            updatedAt = writtenAt,
+            finishedChangedAt = eventAt,
+        )
+
+    @Test
+    fun plannerPushesCancelFactInsteadOfPullingStaleServerHundred() {
+        // P1-N：取消 pending 走 plan → saveRecordPreferScalars 这条主保存路径。
+        // 旧实现没有任何 isCancelFact 裁决：服务器 1.0（写入时刻更晚）→ isBodyNewer 判
+        // 远端新 → Pull → commitSynced 清掉取消 pending，取消事实从记录层消失。
+        val local = cancelPending().copy(
+            bookmarks = listOf(BookBookmark(locator = "ep:4:0", label = "本机书签")),
+        )
+        val remote = serverHundred().let {
+            // 服务器也带一条书签：合并后必须两条都在（集合并集）。
+            it.copy(bookmarks = listOf(BookBookmark(locator = "ep:7:0", label = "远端书签")))
+        }
+
+        val outcome = BookRecordSyncPlanner.plan(local = local, remote = remote, base = null)
+        val pushed = outcome as SyncPlan.Push
+        assertEquals("取消事实的 0 进度要推进服务器，而不是被服务器 1.0 拉掉", 0.0, pushed.record.progress, 0.0)
+        assertTrue("取消标记必须写进推送的记录", pushed.record.isCancelFact)
+        assertEquals("取消事件时间随标量走", "2026-12-12T10:00:00Z", pushed.record.finishedChangedAt)
+        assertNull("取消前的末页页码不得带进服务器记录", pushed.record.page)
+        assertNull(pushed.record.locator)
+        assertEquals("集合仍按并集，两端的书签都不能丢", 2, pushed.record.bookmarks.size)
+    }
+
+    @Test
+    fun plannerCancelFactBeatsConflictWithOldHundredBase() {
+        // 有基线（上次同步的 1.0）时两端都改会判 Conflict；取消事实必须先裁决，
+        // 否则用户在冲突面板里做出的选择才生效之前，取消已从记录层消失。
+        val base = serverHundred(writtenAt = "2026-12-12T09:00:00Z")
+        val outcome = BookRecordSyncPlanner.plan(
+            local = cancelPending(), remote = serverHundred(), base = base,
+        )
+        assertTrue("取消事实应直接推送，不进入冲突", outcome is SyncPlan.Push)
+        assertEquals(0.0, (outcome as SyncPlan.Push).record.progress, 0.0)
+    }
+
+    @Test
+    fun plannerServerWithLaterFinishEventStillWins() {
+        // 服务器带着**比取消更晚**的真实完成事件（另一台设备取消后又读完了）→
+        // 短路不生效，按原规则收敛到服务器（此处 base=null、服务器更新 → Pull）。
+        val local = cancelPending()
+        val remote = serverHundred(eventAt = "2026-12-12T11:00:00Z")
+
+        val outcome = BookRecordSyncPlanner.plan(local = local, remote = remote, base = null)
+        assertTrue("服务器有更晚的真实完成 → 不能被本机取消推翻", outcome is SyncPlan.Pull)
+        assertEquals(1.0, (outcome as SyncPlan.Pull).record.progress, 0.0)
+    }
+
+    @Test
+    fun plannerLegacyRecordWithoutCancelFlagIsNotTreatedAsCancel() {
+        // 旧记录（1.0 时代没有 cancelled 键）不能因为「进度不是 1.0」就被当成取消事实：
+        // 仍走原来的合并路径（这里服务器更新 → Pull）。兼容口径：只认显式 cancelled。
+        val local = BookRecord(
+            bookKey = "k", relativePath = "/c.epub", title = "c",
+            progress = 0.42, page = 42,
+            updatedAt = "2026-12-12T10:00:00Z",
+        )
+        val outcome = BookRecordSyncPlanner.plan(
+            local = local, remote = serverHundred(), base = null,
+        )
+        assertTrue(outcome is SyncPlan.Pull)
+        assertEquals("旧记录仍然收敛到服务器进度", 1.0, (outcome as SyncPlan.Pull).record.progress, 0.0)
+
+        // 有取消事件时间但没有 cancelled 标记的旧记录同样不算取消事实。
+        val legacyWithEvent = local.copy(finishedChangedAt = "2026-12-12T10:00:00Z")
+        assertTrue(BookRecordSyncPlanner.plan(legacyWithEvent, serverHundred(), null) is SyncPlan.Pull)
+    }
+
+    // MARK: - ⑧ 记录通道消费 cancelled（对齐 iOS applyReadingRecord 的 recordCancelled 段）
+
+    @Test
+    fun remoteCancelRecordClearsFinishedBadge() {
+        // P2-6：「已读完 42%」——服务器取消记录到达本机已读完的书，只改了进度却没翻徽标。
+        val finished = serverBook(
+            "c", "/c.epub", progress = 1.0, lastOpened = "2026-12-12T09:00:00Z",
+            isFinished = true, finishedAt = "2026-12-11T09:00:00Z",
+        ).copy(progressBeforeFinish = 0.42)
+        val cancelRecord = BookRecord(
+            bookKey = "k", relativePath = "/c.epub", title = "c",
+            progress = 0.42, page = 42,
+            updatedAt = "2026-12-12T10:00:00Z",
+            finishedChangedAt = "2026-12-12T10:00:00Z",
+            cancelled = true,
+        )
+
+        val after = shelfBookAfterRecord(finished, cancelRecord)
+        assertFalse("远端取消必须翻掉徽标", after.isFinished)
+        assertEquals(0.42, after.progress, 0.0)
+        assertEquals("42%", after.progressText)
+        assertEquals(42, after.currentPage)
+        assertNull("取消后不再保留完成前快照", after.progressBeforeFinish)
+        assertEquals(
+            "状态时间取取消事件时间（不用同步时刻伪造）",
+            refSeconds("2026-12-12T10:00:00Z"), after.finishedUpdatedAt!!, 0.0,
+        )
+    }
+
+    @Test
+    fun zeroProgressRecordWithoutCancelFlagDoesNotClearBadge() {
+        // 历史空毒记录 / 旧客户端空侧车：progress 0、没有 cancelled。它不是取消证据，
+        // 「0 进度」本身绝不能把已读完徽标翻掉。
+        val finished = serverBook(
+            "c", "/c.epub", progress = 1.0, lastOpened = "2026-12-12T09:00:00Z",
+            isFinished = true, finishedAt = "2026-12-11T09:00:00Z",
+        ).copy(progressBeforeFinish = 0.42)
+        val emptyRecord = BookRecord(
+            bookKey = "k", relativePath = "/c.epub", title = "c",
+            progress = 0.0, page = null, locator = null,
+            updatedAt = "2026-12-12T10:00:00Z",
+        )
+
+        val after = shelfBookAfterRecord(finished, emptyRecord)
+        assertTrue("没有取消标记的 0 进度不是取消事实", after.isFinished)
+        assertEquals("已读完", after.progressText)
+        assertEquals(0.42, after.progressBeforeFinish!!, 0.0)
+    }
+
+    @Test
+    fun staleRemoteCancelDoesNotReverseLaterFinish() {
+        // 陈旧保护：取消事件早于本机已知完成状态（另一端后来真的读完了）→ 整条丢弃。
+        val finishedLater = serverBook(
+            "c", "/c.epub", progress = 1.0, lastOpened = "2026-12-12T11:00:00Z",
+            isFinished = true, finishedAt = "2026-12-12T11:00:00Z",
+        ).copy(progressBeforeFinish = 0.42)
+        val oldCancel = BookRecord(
+            bookKey = "k", relativePath = "/c.epub", title = "c",
+            progress = 0.42, page = 42,
+            updatedAt = "2026-12-12T10:00:00Z",
+            finishedChangedAt = "2026-12-12T10:00:00Z",
+            cancelled = true,
+        )
+
+        val after = shelfBookAfterRecord(finishedLater, oldCancel)
+        assertTrue("迟到的取消不能反杀更晚的真实完成", after.isFinished)
+        assertEquals(1.0, after.progress, 0.0)
+        assertEquals("整条丢弃：进度 / 页码都不写", finishedLater.currentPage, after.currentPage)
+
+        // 取消记录没有事件时间时退回写入时间：晚于本机状态 → 采纳（与 iOS stateEventAt 同口径）。
+        val noEventCancel = oldCancel.copy(
+            finishedChangedAt = null,
+            updatedAt = "2026-12-12T12:00:00Z",
+        )
+        val adopted = shelfBookAfterRecord(finishedLater, noEventCancel)
+        assertFalse(adopted.isFinished)
+        assertEquals(refSeconds("2026-12-12T12:00:00Z"), adopted.finishedUpdatedAt!!, 0.0)
+
+        // 写入时间也不晚于本机状态 → 两个时间都证明不了更新，按陈旧丢弃。
+        val earlierWrite = noEventCancel.copy(updatedAt = "2026-12-12T09:00:00Z")
+        assertTrue(shelfBookAfterRecord(finishedLater, earlierWrite).isFinished)
+    }
+
+    @Test
+    fun freshDeviceAdoptsRemoteCancelRecord() {
+        // 本机从无完成状态（全新设备）→ 直接采纳，不需要陈旧比较。
+        val fresh = serverBook("c", "/c.epub", progress = 0.5, lastOpened = "2026-12-12T09:00:00Z")
+        val cancelRecord = BookRecord(
+            bookKey = "k", relativePath = "/c.epub", title = "c",
+            progress = 0.1, page = 10,
+            updatedAt = "2026-12-12T10:00:00Z",
+            finishedChangedAt = "2026-12-12T10:00:00Z",
+            cancelled = true,
+        )
+
+        val after = shelfBookAfterRecord(fresh, cancelRecord)
+        assertFalse(after.isFinished)
+        assertEquals(0.1, after.progress, 0.0)
+        assertEquals(10, after.currentPage)
+        assertEquals(refSeconds("2026-12-12T10:00:00Z"), after.finishedUpdatedAt!!, 0.0)
+    }
+
+    // MARK: - ⑨ 开书：服务器空毒记录不得清掉本机有效位置（对齐 iOS openingRecord）
+
+    @Test
+    fun scalarlessServerRecordDoesNotDropLocalPosition() {
+        val remote = BookRecord(
+            bookKey = "k", relativePath = "/p.epub", title = "p",
+            progress = 0.0, page = null, locator = null,
+            updatedAt = "2026-12-12T10:30:00Z",
+            bookmarks = listOf(BookBookmark(locator = "ep:2:0", label = "服务器书签")),
+        )
+        val local = BookRecord(
+            bookKey = "k", relativePath = "/p.epub", title = "p",
+            progress = 0.42, page = 42, locator = "ep:ch4:120:0",
+            updatedAt = "2026-12-12T10:00:00Z",
+            bookmarks = listOf(BookBookmark(locator = "ep:4:0", label = "本机书签")),
+        )
+
+        val chosen = chooseRecordOnOpen(remote = remote, local = local).record!!
+        assertEquals("空毒记录没有可信位置，不能把开书位置清成第 1 页", 0.42, chosen.progress, 0.0)
+        assertEquals(42, chosen.page)
+        assertEquals("ep:ch4:120:0", chosen.locator)
+        assertEquals("集合仍按并集", 2, chosen.bookmarks.size)
+
+        // 本机记录本身也标量全空 → 维持原路径（返回服务器的空标量），不制造新分支。
+        val emptyLocal = local.copy(progress = 0.0, page = null, locator = null, bookmarks = emptyList())
+        assertEquals(0.0, chooseRecordOnOpen(remote, emptyLocal).record!!.progress, 0.0)
+    }
+
+    @Test
+    fun scalarlessServerRecordStillYieldsToLocalCancelFact() {
+        // 本机取消事实（progress 0 但不是空记录）→ 仍取本机标量，不被服务器空记录换回。
+        val remote = BookRecord(
+            bookKey = "k", relativePath = "/c.epub", title = "c",
+            progress = 0.0, page = null, locator = null, updatedAt = "2026-12-12T10:30:00Z",
+        )
+        val chosen = chooseRecordOnOpen(remote = remote, local = cancelPending()).record!!
+        assertEquals(0.0, chosen.progress, 0.0)
+        assertTrue(chosen.isCancelFact)
+        assertEquals("2026-12-12T10:00:00Z", chosen.finishedChangedAt)
+    }
+
+    // MARK: - ⑩ 空记录判定与 iOS 对齐（多集合项）
+
+    @Test
+    fun recordWithOnlyCollectionsIsNotEmptyBody() {
+        // 旧实现只查书签 / 笔记 / 标注三项：一条只有 PDF 划线、删除墓碑或 PDF 墓碑的记录
+        // 会被判成空记录，直写守卫据此直接把另一端刚画的线覆盖掉。
+        val plain = BookRecord(bookKey = "k", progress = 0.0)
+        assertTrue(isEmptyRecordBody(plain))
+        assertFalse(
+            isEmptyRecordBody(plain.copy(pdfMarks = listOf(PDFMark(page = 3)))),
+        )
+        assertFalse(
+            isEmptyRecordBody(
+                plain.copy(
+                    deletions = listOf(
+                        RecordDeletion(
+                            id = "b1",
+                            kind = RecordDeletion.Kind.bookmark,
+                            deletedAt = "2026-12-12T10:00:00Z",
+                        ),
+                    ),
+                ),
+            ),
+        )
+        assertFalse(isEmptyRecordBody(plain.copy(pdfMarkDeletions = listOf("mark-1"))))
+        // 取消事实（0 进度、无集合）不是空记录（iOS 用调用侧 isCancelFact 守卫同效）。
+        assertFalse(isEmptyRecordBody(plain.copy(cancelled = true, finishedChangedAt = "2026-12-12T10:00:00Z")))
     }
 }

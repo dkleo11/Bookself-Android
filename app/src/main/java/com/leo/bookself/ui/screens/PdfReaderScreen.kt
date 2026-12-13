@@ -165,7 +165,8 @@ fun PdfReaderScreen(
         val loadedRecord = if (syncedRecord != null) {
             syncedRecord
         } else {
-            val loadAttempt = runCatching { repo.records.load(book) }.getOrNull()
+            // P1-1：兜底分支的 SMB 读同样限时，超时按「读不到」退回本机镜像。
+            val loadAttempt = repo.loadRecordForOpen(book)
             chooseRecordOnOpen(loadAttempt?.record, repo.localRecordMirror(book)).record
         }
         val record = loadedRecord ?: BookRecord(

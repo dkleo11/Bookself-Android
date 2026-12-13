@@ -1974,8 +1974,74 @@ class LibraryRepository(val context: Context) {
      * 但书架进度变化仍可能经 `scheduleHomeSync` 在 3 秒后写远端 `home.json`）；
      * 服务器没有记录 → 本机是唯一副本，沿用原同步路径把它推上去；
      * 连不上 → 本机记录兜底。服务器记录是墓碑空文件时不首推复活。
+     *
+     * P1-1：整个「读服务器记录」被 [OPEN_RECORD_DEADLINE_MS] 限时。NAS 睡眠 / 断网 /
+     * 路由换网段时，smbj 的阻塞读最多能拖满 30s 连接 + 60s 读超时，期间阅读器一直停在
+     * 「加载中」——兜底代码只写在 `catch` 里，而这类等待根本不会抛异常。超时/失败后直接
+     * 拿本机镜像开书并返回 [SyncOutcome.Pending]（阅读器据此提示「连不上服务器，显示本机
+     * 保存的阅读进度」），不再让网络质量决定能不能读书。
+     *
+     * 超时后协程仍在 [scope] 上跑完（见 [runWithinDeadline]），它会照常采纳服务器记录、
+     * 写镜像/基线；那次结果不参与本次开书显示，但下一次开书就是服务器进度。
      */
-    suspend fun prepareRecordOnOpen(book: Book): SyncOutcome? = syncQueue.prepareOnOpen(book)
+    suspend fun prepareRecordOnOpen(book: Book): SyncOutcome? {
+        val outcome = runWithinDeadline(scope, OPEN_RECORD_DEADLINE_MS) {
+            syncQueue.prepareOnOpen(book)
+        }
+        return when (outcome) {
+            is DeadlineOutcome.Done -> outcome.value
+            is DeadlineOutcome.Failed -> {
+                logOpenRecordFailure(book, outcome.error)
+                localRecordForOpen(book, "连不上服务器，显示本机保存的阅读进度")
+            }
+            DeadlineOutcome.TimedOut -> {
+                logOpenRecordFailure(book, null)
+                localRecordForOpen(book, "连接服务器超时，显示本机保存的阅读进度")
+            }
+        }
+    }
+
+    /**
+     * 开书兜底分支（`prepareRecordOnOpen` 返回 null 时）也要限时：ReaderScreen 会再走一次
+     * `records.load(book)`，那同样是 SMB 读。超时返回 null，调用方据此退回本机镜像并提示。
+     */
+    suspend fun loadRecordForOpen(book: Book): RecordRouter.LoadResult? =
+        when (val outcome = runWithinDeadline(scope, OPEN_RECORD_DEADLINE_MS) { records.load(book) }) {
+            is DeadlineOutcome.Done -> outcome.value
+            else -> null
+        }
+
+    /** 超时/失败只留日志：开书要的是「快」，不是把错误抛到 UI。 */
+    private fun logOpenRecordFailure(book: Book, error: Throwable?) {
+        android.util.Log.w(
+            "Bookself",
+            "开书读取服务器记录超过 ${OPEN_RECORD_DEADLINE_MS}ms，改用本机记录：${book.title}" +
+                (error?.let { "（${it.message}）" } ?: ""),
+            error,
+        )
+    }
+
+    /**
+     * 无网络情况下的开书记录：本机镜像（含升级前写在 Records 的回退记录）。
+     *
+     * 用 [SyncOutcome.Pending] 而不是 null：null 会让阅读器再走一次 `records.load`（又一次
+     * SMB 等待），`Pending` 的语义正好是「这份进度只在本机」，阅读器据此弹一次离线提示。
+     */
+    private fun localRecordForOpen(book: Book, reason: String): SyncOutcome? {
+        val local = runCatching { syncQueue.localMirror(book) }.getOrNull() ?: return null
+        if (!hasRecordBody(local)) return null
+        return SyncOutcome.Pending(local, reason)
+    }
+
+    /** 本机记录是否有可供展示的内容（与协调器 `hasBody` 同口径：全是空集合 + 0% 不算）。 */
+    private fun hasRecordBody(record: BookRecord): Boolean =
+        record.progress > 0.0 ||
+            record.page != null ||
+            record.locator != null ||
+            record.bookmarks.isNotEmpty() ||
+            record.notes.isNotEmpty() ||
+            record.highlights.isNotEmpty() ||
+            record.pdfMarks.isNotEmpty()
 
     fun localRecordMirror(book: Book): BookRecord? = syncQueue.localMirror(book)
 

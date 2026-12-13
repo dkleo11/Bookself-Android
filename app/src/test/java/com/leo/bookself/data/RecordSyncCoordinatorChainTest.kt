@@ -37,6 +37,7 @@ import org.junit.Test
 import java.io.File
 import java.nio.file.Files
 import java.time.Instant
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 真实协调器链路（无 Robolectric）：
@@ -1817,5 +1818,120 @@ class RecordSyncCoordinatorChainTest {
         val mirror = readMirror(root)
         assertNotNull("并发写后文件必须仍可解析（不能出现半份 JSON）", mirror)
         assertEquals("最终必须是 updatedAt 最大的那一份", 0.8, mirror!!.progress, 0.0)
+    }
+
+    // ============================================ P1-2（drain 的镜像写回与 perform 同锁 / 同代次）
+
+    /**
+     * 「读远端 → 写远端」窗口内另一台设备抢写：第 2 次 [loadRecord] 起返回 [other]。
+     * 用来稳定复现 `guardedSave` 的 compare-before-write 失败（Stale）。
+     */
+    private class RacedWriteRemote(
+        private val base: BookRecord,
+        private val other: BookRecord,
+    ) : SidecarRemote {
+        var loads = 0
+        var saves = 0
+        var current: BookRecord = base
+
+        override suspend fun loadRecord(bookKey: String): BookRecord? {
+            loads += 1
+            if (loads >= 2) current = other
+            return current
+        }
+
+        override suspend fun saveRecord(input: BookRecord) {
+            saves += 1
+            current = input
+        }
+    }
+
+    /**
+     * P1-2：drain 的镜像写回必须与 perform 的「读改写」同一条代次判决。
+     *
+     * 场景：第 12 页的推送正在 SMB 往返（`saveRecord` 被闸门挂住），用户又翻到第 13 页
+     * ——非 flush 保存会立刻落镜像（设计如此，不等 bookLock）。此时若 handle 在锁外
+     * 用第 12 页那份 outcome 回写镜像，它带的 `updatedAt` 是「推送时刻」（比用户翻页
+     * 时更新），`mirrorSupersedes` 的时间戳守卫拦不住，第 13 页会被抹成第 12 页；
+     * 队列已 remove、非 flush 路径又没有 pending，进程被杀后无从恢复。
+     *
+     * 断言点放在 `onApplied` 回调里：`handle` 的旧实现在回调**之前**写镜像，
+     * 所以回调里读到盘上的就是「这一轮同步结束时用户手上有没有那一页」。
+     */
+    @Test
+    fun drainMirrorWriteBackKeepsPageSavedDuringSmbRoundTrip() = runBlocking {
+        val root = tempRoot()
+        val base = rec(0.10, 10, "2026-01-01T00:00:00Z")
+        seed(root, base, base)
+        val remote = MemoryRemote(base).apply { gate = CompletableDeferred() }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val seenAtApply = AtomicReference<Double?>(null)
+        val coordinator = coordinator(root, remote, scope = scope, onApplied = { _, _ ->
+            seenAtApply.compareAndSet(null, readMirror(root)?.progress)
+        })
+
+        // 第 12 页入队并开始推送（flush 绕过 1.2s 防抖），SMB 写被闸门挂住。
+        coordinator.enqueueSave(book(), rec(0.42, 42, "2026-01-02T00:00:00Z"), flush = true)
+        withTimeout(2_000) { remote.saveStarted.await() }
+
+        // 用户在这段时间里翻到第 13 页（非 flush：立即落镜像）。
+        coordinator.enqueueSave(book(), rec(0.43, 43, "2026-01-02T00:00:01Z"), flush = false)
+        assertEquals("并发翻页必须立即落镜像", 0.43, readMirror(root)!!.progress, 0.0)
+
+        remote.gate!!.complete(Unit)
+        withTimeout(2_000) {
+            while (seenAtApply.get() == null) delay(5)
+        }
+
+        assertEquals(
+            "drain 的镜像写回不许覆盖 SMB 往返期间新落盘的第 13 页",
+            0.43,
+            seenAtApply.get()!!,
+            0.0,
+        )
+        scope.cancel()
+    }
+
+    // ================================================= P1-3（Stale 重试保留本页）
+
+    /**
+     * P1-3：`guardedSave` 判 Stale（另一台设备在「读远端 → 写远端」窗口内写了同一本书）后，
+     * 重试必须**保留本机的进度/页码**，不能整份换成远端。
+     *
+     * 旧实现 `local = outcome.record`：重试时 local == remote，planner 判 UpToDate →
+     * `commitSynced(远端)` 覆写 baseline、清 pending，镜像与书架都退回对方那一页 ——
+     * 用户看到「同步成功，进度却退了一页」，且这一页永久丢失。
+     *
+     * 这里对方只加了一个书签（标量没动），所以正确行为是「集合并集 + 本机标量」的 Push：
+     * 第 42 页推上去，对方的书签也不丢。
+     */
+    @Test
+    fun staleRetryKeepsLocalPageInsteadOfReplacingWholeRecord() = runBlocking {
+        val root = tempRoot()
+        val base = rec(0.10, 10, "2026-01-01T00:00:00Z")
+        // 本机镜像：用户刚读到第 42 页（晚于 baseline）。
+        val local = rec(0.42, 42, "2026-01-02T00:00:00Z")
+        seed(root, base, local, mirrorNewerThanBaseline = true)
+        // 对方在窗口内写入了同一个记录 + 一个新书签。
+        val other = base.copy(bookmarks = listOf(bookmark("bm-other")))
+
+        val remote = RacedWriteRemote(base, other)
+        val coordinator = coordinator(root, remote)
+
+        val outcome = coordinator.syncNow(book())
+
+        assertEquals("Stale 后必须真的重试一次（首读 + 判写 + 重读 + 写入确认）", 4, remote.loads)
+        assertEquals(1, remote.saves)
+        assertTrue("重试必须收敛为已同步", outcome is SyncOutcome.Synchronized)
+        assertEquals("本机第 42 页必须推上去，不能被对方第 10 页替换", 0.42, remote.current.progress, 0.0)
+        assertEquals(42, remote.current.page)
+        assertEquals("镜像必须仍是本机第 42 页", 0.42, readMirror(root)!!.progress, 0.0)
+        assertEquals("baseline 必须记本机第 42 页", 0.42, meta(root).readBaseline(bookKey)!!.progress, 0.0)
+        assertNull("成功同步后不能残留 pending", meta(root).readPending(bookKey))
+        assertEquals(
+            "对方在窗口内加的书签不能丢（集合走并集）",
+            1,
+            remote.current.bookmarks.count { it.id == "bm-other" },
+        )
     }
 }

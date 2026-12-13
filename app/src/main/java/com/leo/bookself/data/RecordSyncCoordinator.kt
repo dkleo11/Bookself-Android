@@ -596,8 +596,14 @@ class RecordSyncCoordinator internal constructor(
                 latest
             } ?: continue
             publish(book.id, RecordSyncUi(BookSyncState.IN_PROGRESS))
-            val (namespace, outcome) = bookLock(book.id).withLock { perform(book, toSync, null, fromQueue = true) }
-            handle(book, namespace, outcome, automatic = true)
+            // P1-2：handle 必须与 perform 同一把 bookLock（与 syncNow 一致）。它在
+            // Conflict 分支会写 pending、在镜像写回失败时置失败位；锁外执行时，
+            // 与 pullRecords / 下一轮 perform 的「读 mirror → 改写」交叉，两边都可能
+            // 用自己那份过期快照覆盖对方。
+            bookLock(book.id).withLock {
+                val (namespace, outcome) = perform(book, toSync, null, fromQueue = true)
+                handle(book, namespace, outcome, automatic = true)
+            }
         }
     }
 
@@ -1437,11 +1443,34 @@ class RecordSyncCoordinator internal constructor(
         )
 
         var local = prepared
+        // P1-2：与 pullRecords 同一口径 —— 进 bookLock 之后、**SMB 往返之前**取写入代次。
+        // 同步窗口内若有更新的内容落盘（典型：SMB 走了 60s，用户又翻了一页，enqueueSave
+        // 立刻写镜像），本次结果就不许再回写镜像：那份快照的 updatedAt 是「推送时刻」，
+        // 比用户翻页时的记录更新，`mirrorSupersedes` 的时间戳守卫拦不住它 —— 会把刚读到
+        // 的那一页抹回上一页，而队列已 remove、非 flush 路径没有 pending，进程被杀后
+        // 无从恢复。代次变了就放弃回写，交给下一轮（pending / mirror-differs-baseline）。
+        val gen0 = generationOf(namespace, bookKey)
         var outcome = attempt(syncer, bookKey, local, choice, localTrusted)
-        // 决策后远端被抢先写（Stale）：拿最新远端再跑一次，通常收敛为 Pull 或冲突。
         if (outcome is SyncOutcome.Stale && outcome.record != null) {
-            local = outcome.record
+            // P1-3：另一台设备在「读远端 → 写远端」这个窗口内也写了同一本书。
+            // 不能整份换成远端：重试时 local == remote，planner 判 UpToDate →
+            // commitSynced(远端) 清掉 pending，镜像与 baseline 都变成对方的进度，
+            // 本机这一轮推进的进度被静默丢弃（用户只看到「同步成功，进度退了一页」）。
+            // 集合取并集（对方的新书签/笔记不丢），标量保留本机这一份后重试。
+            val merged = BookRecordSyncPlanner.withScalars(
+                mergeRecords(outcome.record, local),
+                local,
+            )
+            local = merged
             outcome = attempt(syncer, bookKey, local, choice, localTrusted = true)
+        }
+        // P1-2：镜像写回统一留在 perform（与上面「读镜像 → 定内容 → 写远端」同一把
+        // bookLock + 同一条代次判决），handle 只负责发布状态 / 回写书架。
+        if (outcome is SyncOutcome.Synchronized) {
+            val wrote = writeMirror(namespace, bookKey, outcome.record, expectGen = gen0)
+            // 代次变了 = 期间有更新的内容落盘，放弃回写是设计意图，不算写失败；
+            // 只有「代次没变却写不进去」（磁盘满 / 权限）才置失败位提示用户。
+            if (!wrote && generationOf(namespace, bookKey) == gen0) markFailure(book.id)
         }
         return namespace to outcome
     }
@@ -1501,7 +1530,8 @@ class RecordSyncCoordinator internal constructor(
     ) {
         when (outcome) {
             is SyncOutcome.Synchronized -> {
-                saveMirror(book, outcome.record, namespace)
+                // P1-2：镜像写回已由 [perform] 在 bookLock + 写入代次内完成。这里不再写：
+                // 锁外重写会把「SMB 往返期间用户又翻到的那一页」覆盖成过期快照。
                 onApplied(book.id, outcome.record)
                 clearFailure(book.id)
                 publish(book.id, RecordSyncUi(BookSyncState.UP_TO_DATE))

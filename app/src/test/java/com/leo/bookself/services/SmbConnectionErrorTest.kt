@@ -85,6 +85,55 @@ class SmbConnectionErrorTest {
         assertFalse(SMBRuntimeException("STATUS_ACCESS_DENIED").isSmbConnectionError())
     }
 
+    /**
+     * 负控（本轮新增）：无状态 `SMBRuntimeException` 是 smbj 的**通用**运行期异常，
+     * 消息里带业务状态名（或干脆是路径/参数/业务提示）时，连接明明是好的。
+     *
+     * 旧实现「除业务状态名外一律判断线」会把这些全部判成断线：一次业务失败就把唯一的
+     * 连接 / 会话 / tree connect 关掉，下一次操作付完整的 connect + authenticate +
+     * connectShare。这里逐条钉住「不断连」。
+     */
+    @Test
+    fun businessStatusInRuntimeExceptionMessageIsNotConnectionError() {
+        // 业务状态名只出现在消息里（没有 SMBApiException 类型）。
+        assertFalse(SMBRuntimeException("STATUS_NO_SUCH_FILE: /书.epub").isSmbConnectionError())
+        assertFalse(SMBRuntimeException("read failed: STATUS_OBJECT_PATH_NOT_FOUND").isSmbConnectionError())
+        assertFalse(SMBRuntimeException("create: STATUS_OBJECT_NAME_COLLISION (同名)").isSmbConnectionError())
+        assertFalse(SMBRuntimeException("STATUS_ACCESS_DENIED: 无权限").isSmbConnectionError())
+        assertFalse(SMBRuntimeException("STATUS_NOT_SUPPORTED by server").isSmbConnectionError())
+        // 业务状态名在消息里 + 外层再包一层：仍不能变成断线。
+        assertFalse(SmbError("SMB 操作失败", SMBRuntimeException("STATUS_NO_SUCH_FILE: /书.epub")).isSmbConnectionError())
+        assertFalse(IOException("外层", SMBRuntimeException("STATUS_OBJECT_PATH_NOT_FOUND")).isSmbConnectionError())
+        // 认不出断线特征的运行期消息 = 不重连（白名单之外一律不断连）。
+        assertFalse(SMBRuntimeException("Invalid path 'a\\b'").isSmbConnectionError())
+        assertFalse(SMBRuntimeException("Share name (docs) cannot contain '\\' characters.").isSmbConnectionError())
+        assertFalse(SMBRuntimeException("file is locked by another process").isSmbConnectionError())
+        // smbj 自己的「编程错误」消息，也不是断线。
+        assertFalse(SMBRuntimeException("This connection is already connected to nas.local").isSmbConnectionError())
+    }
+
+    /**
+     * 正向对照：白名单每一条都对应 smbj 0.13.0 的真实抛点，漏一条就会留下
+     * 「复用已死连接、之后每次调用都撞异常」的隐患。
+     */
+    @Test
+    fun whitelistedRuntimeMessagesAreConnectionErrors() {
+        // Connection / Transport
+        assertTrue(SMBRuntimeException("Connection is not established").isSmbConnectionError())
+        assertTrue(SMBRuntimeException("Transport is not connected").isSmbConnectionError())
+        // 传输层对端关闭 / EOF
+        assertTrue(SMBRuntimeException("Connection closed by server").isSmbConnectionError())
+        assertTrue(SMBRuntimeException("EOF while reading packet").isSmbConnectionError())
+        // 共享 / tree connect 已关（Share#checkOpen）
+        assertTrue(SMBRuntimeException("DiskShare has already been closed").isSmbConnectionError())
+        // 会话未认证 / 被登出
+        assertTrue(SMBRuntimeException("Authentication failed for 'leo' using NTLM").isSmbConnectionError())
+        assertTrue(SMBRuntimeException("Session << smb://nas >> logged off").isSmbConnectionError())
+        // 状态名只写在消息里，但属于「会话已失效」那一类。
+        assertTrue(SMBRuntimeException("STATUS_NETWORK_NAME_DELETED").isSmbConnectionError())
+        assertTrue(SMBRuntimeException("STATUS_USER_SESSION_DELETED").isSmbConnectionError())
+    }
+
     @Test
     fun unrelatedFailuresAreNotConnectionErrors() {
         // 本地写入确认失败 / 参数错误与连接无关，不能顺手把共享丢掉。

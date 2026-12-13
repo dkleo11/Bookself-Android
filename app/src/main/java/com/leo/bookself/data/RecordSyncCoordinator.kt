@@ -36,7 +36,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -45,7 +44,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -496,44 +494,40 @@ class RecordSyncCoordinator internal constructor(
         }
         // 先落本机镜像：即使下一次防抖同步还没开始就被杀进程，这一页也在。
         // 镜像按「书所属 profile」的命名空间落盘，切 profile 后也不会写进当前服务器的记录。
-        // `flush = true` 是退出 / 退后台的最后一次保存：必须确认镜像真的落盘后才返回
-        // （小文件一次 IO，切到 IO 线程执行），不能 fire-and-forget 后就被系统杀进程。
+        // `flush = true` 是退出 / 退后台的最后一次保存：必须确认镜像与 pending 都已落盘
+        // 才返回（进程随即可能被杀），所以这里是**同步**的。
+        //
+        // P0-1：同步 ≠ 拿 bookLock。本机两步写都是 KB 级原子写（0–2ms），直接在当前线程
+        // 执行；与 pullRecords / perform 的「读 mirror → 改写」交叉由写入代次（generation）
+        // + 记录文件锁（withRecordLock / saveMirrorNow）判决，不再靠「SMB 往返期间一直
+        // 持有的 bookLock」。旧实现在这里 runBlocking 等 bookLock：NAS 睡眠时后台同步
+        // 持锁 30–300s，onDispose / ON_STOP 在**主线程**被挂住 → Input dispatching timed
+        // out（ANR）；且被杀时镜像/pending 都还没写，恰好丢掉这次要保的那一页。
         val activeIdentity = settings.takeIf { it.isConfigured }?.let { serverIdentity(it) }
         if (flush) {
-            runBlocking {
-                withContext(Dispatchers.IO + NonCancellable) {
-                    // P1-4：flush 的镜像/pending 写入必须与 pullRecords / perform 的
-                    // 「读 mirror → 改写 mirror/pending → 推进 baseline」共用同一把
-                    // bookLock。旧实现只过 mirrorLocks：pull 读到 0.95 后 flush 写入
-                    // 退出页 0.96，pull 再用 0.95 覆盖 mirror/pending，进程在 drain 前
-                    // 被杀就丢这一页。持锁顺序全程为 bookLock → mirrorLocks。
-                    bookLock(book.id).withLock {
-                        val written = saveMirror(book, prepared, namespace, key)
-                        // P1-1：退出只保证镜像落盘、不等远端确认。远端写仍可能被系统杀进程
-                        // 打断；这里同步落一份 pending，下一次前台 pushAllPending 会按它重试
-                        // （同步若在进程存活期间成功，BookRecordSyncer.commitSynced 会清掉它）。
-                        if (written && key != null && namespace != null &&
-                            identity != null && identity == activeIdentity
-                        ) {
-                            runCatching {
-                                metaFor(namespace).writePending(
-                                    key,
-                                    PendingEdit(
-                                        record = prepared,
-                                        reason = "退出时远端尚未确认，等待下次同步",
-                                        stagedAt = iso8601Now(),
-                                    ),
-                                )
-                            }
-                        }
-                    }
+            val written = saveMirrorNow(book, prepared, namespace, key)
+            // P1-1：退出只保证镜像落盘、不等远端确认。远端写仍可能被系统杀进程
+            // 打断；这里同步落一份 pending，下一次前台 pushAllPending 会按它重试
+            // （同步若在进程存活期间成功，BookRecordSyncer.commitSynced 会清掉它）。
+            if (written && key != null && namespace != null &&
+                identity != null && identity == activeIdentity
+            ) {
+                runCatching {
+                    metaFor(namespace).writePending(
+                        key,
+                        PendingEdit(
+                            record = prepared,
+                            reason = "退出时远端尚未确认，等待下次同步",
+                            stagedAt = iso8601Now(),
+                        ),
+                    )
                 }
             }
         } else {
-            // P1-4：非 flush 的镜像写入也走同一把 bookLock：pullRecords 的保留分支是
-            // 「读 mirror → 改写 mirror/pending → 推进 baseline」，不持锁的带外写入会被
-            // 那份过期快照覆盖（退出页丢失）。
-            scope.launch { bookLock(book.id).withLock { saveMirror(book, prepared, namespace, key) } }
+            // P1-4：非 flush 的镜像写入同样走 saveMirrorNow（内部同一条代次/守卫），
+            // 它不再等待 bookLock，所以也不必 launch：翻页即可落盘（1–2ms），
+            // 远端写仍由下面的队列 + drain 合并成一次 SMB。
+            saveMirrorNow(book, prepared, namespace, key)
         }
         if (key == null) return
         // 书属于另一套 profile：远端不可用（密码/配置都在那台名下），但本机镜像已经落在
@@ -1053,6 +1047,9 @@ class RecordSyncCoordinator internal constructor(
             val key = keyFor(book) ?: continue
             val result = withContext(Dispatchers.IO) {
                 bookLock(book.id).withLock {
+                    // P0-1：进 bookLock 后、**SMB 读之前**取写入代次。期间若有 flush / perform
+                    // 写了更新的内容，本轮写回作废（不能用过期快照覆盖更新的一页）。
+                    val gen0 = generationOf(namespace, key)
                     // 排队等待期间又写了未同步改动：这一轮不能拉。
                     if (runCatching { meta.readPending(key) }.getOrNull() != null ||
                         synchronized(guard) { queued.containsKey(book.id) }
@@ -1118,7 +1115,7 @@ class RecordSyncCoordinator internal constructor(
                         // 且没有 pending 兜底 —— 静默丢本机进度。
                         // 1) 先原子重写镜像并确认成功：旧镜像内容已读出，但不能假设盘上
                         //    副本仍完整；写失败时 baseline 不动，并尽量落 pending 让下一轮重试。
-                        if (!writeMirror(namespace, key, mirror)) {
+                        if (!writeMirror(namespace, key, mirror, gen0)) {
                             val reason = "保留本机进度时镜像写入失败，稍后重试"
                             runCatching {
                                 meta.writePending(key, PendingEdit(mirror, reason, iso8601Now()))
@@ -1168,7 +1165,7 @@ class RecordSyncCoordinator internal constructor(
                         // 回写书架用「保留的本机镜像」而不是远端值，列表不会闪回旧进度。
                         return@withLock PullReadResult.Got(mirror, needsPush = true)
                     }
-                    val written = writeMirror(namespace, key, remoteRecord)
+                    val written = writeMirror(namespace, key, remoteRecord, gen0)
                     if (!written) {
                         val reason = "拉取到服务器记录但本机镜像写入失败，稍后重试"
                         runCatching {
@@ -1593,7 +1590,53 @@ class RecordSyncCoordinator internal constructor(
     private fun baselineFile(namespace: String, bookKey: String): File =
         File(File(runtime.filesDir, "$META_ROOT/$namespace/base"), FileSyncMetaStore.fileName(bookKey) + ".json")
 
-    private fun readMirror(namespace: String, bookKey: String): BookRecord? {
+    // ------------------------------------------------- 记录文件锁与写入代次（P0-1）
+
+    /**
+     * 每份记录（namespace + bookKey）一把 **JVM 监视器锁**，刻意不用 `kotlinx Mutex`：
+     * 退出 flush 在 `onDispose` / `ON_STOP` 里执行，是普通（非 suspend）调用点，
+     * 而 `Mutex` 只能从 suspend 上下文获取 —— 这正是旧实现在主线程 `runBlocking` 的根因。
+     *
+     * 纪律：临界区内**只允许普通代码**（JSON 编解码 + 文件写，KB 级）。任何 suspend 调用
+     * 都会让这把锁被协程长时间持有，把「主线程 2ms」变成「主线程 N 秒」。
+     */
+    private val recordLocks = ConcurrentHashMap<String, Any>()
+
+    /**
+     * 写入代次：每次成功写入 +1。写入方在**慢操作（SMB 读）之前取号**，写回前比对；
+     * 号变了说明期间有更新的内容落盘（典型：用户退出 → flush 写了更新的那一页），
+     * 此时宁可放弃本轮写入（那份内容 + 它的 pending 会在下一轮被推送），
+     * 也不能用过期快照覆盖它。
+     */
+    private val recordGens = ConcurrentHashMap<String, Long>()
+
+    private fun recordKey(namespace: String, key: String): String = "$namespace\u0000$key"
+
+    internal fun generationOf(namespace: String, key: String): Long =
+        recordGens[recordKey(namespace, key)] ?: 0L
+
+    /** 在记录锁内执行 [block]，写成功后推进代次；[expectGen] 非 null 时先比对代次。 */
+    private fun <T> withRecordLock(
+        namespace: String,
+        key: String,
+        expectGen: Long? = null,
+        block: () -> T,
+    ): T? {
+        val k = recordKey(namespace, key)
+        val lock = recordLocks.computeIfAbsent(k) { Any() }
+        return synchronized(lock) {
+            if (expectGen != null && generationOf(namespace, key) != expectGen) {
+                null
+            } else {
+                val result = block()
+                if ((result as Any?) == true) recordGens.merge(k, 1L, Long::plus)
+                result
+            }
+        }
+    }
+
+    /** 锁内版本：调用方必须已持有 [withRecordLock]。 */
+    private fun readMirrorInLock(namespace: String, bookKey: String): BookRecord? {
         val file = mirrorFile(namespace, bookKey)
         if (!file.isFile) return null
         return runCatching {
@@ -1602,40 +1645,85 @@ class RecordSyncCoordinator internal constructor(
         }.getOrNull()
     }
 
-    private suspend fun writeMirror(namespace: String, bookKey: String, record: BookRecord): Boolean {
-        val file = mirrorFile(namespace, bookKey)
-        val lock = synchronized(guard) {
-            // 按书路径累积的锁不能无限增长：超过上限时先清掉当前没人持有的，
-            // 正在被持有的绝不删（删了同一文件会同时存在两把锁，串行写失效）。
-            if (mirrorLocks.size > MAX_MIRROR_LOCKS) {
-                mirrorLocks.entries.removeAll { !it.value.isLocked }
-            }
-            mirrorLocks.getOrPut(file.absolutePath) { Mutex() }
-        }
-        var written = false
-        lock.withLock {
-            withContext(Dispatchers.IO) {
-                written = runCatching {
-                    AtomicJsonFile.write(file, mirrorJson.encodeToString(record.copy(bookKey = bookKey)))
-                }.onFailure { e ->
-                    runtime.logE("本机镜像写入失败：${e.message}", e)
-                }.isSuccess
-            }
-        }
-        return written
+    /** 锁内版本：不自行推进代次，由外层 [withRecordLock] 统一推进。 */
+    private fun writeMirrorInLock(namespace: String, bookKey: String, record: BookRecord): Boolean =
+        runCatching {
+            AtomicJsonFile.write(
+                mirrorFile(namespace, bookKey),
+                mirrorJson.encodeToString(record.copy(bookKey = bookKey)),
+            )
+        }.onFailure { e -> runtime.logE("本机镜像写入失败：${e.message}", e) }.isSuccess
+
+    /**
+     * 盘上 [current] 是否「不旧于」[incoming]。
+     *
+     * 这里刻意用 `updatedAt` 而不是镜像 mtime：同一台设备连续写入，本机时钟单调，是可靠判据；
+     * 跨设备时钟偏差不在这个函数里（那是 planner / pull 的判断）。解析失败不阻止新内容落盘。
+     */
+    internal fun mirrorSupersedes(current: BookRecord?, incoming: BookRecord): Boolean {
+        if (current == null) return false
+        val c = iso8601Parse(current.updatedAt)
+        val i = iso8601Parse(incoming.updatedAt)
+        return c != null && i != null && c.isAfter(i)
     }
 
-    /** 删除本机镜像（与 [writeMirror] 共用同一把按文件锁，避免与在途写入交叉）。 */
-    private suspend fun deleteMirror(namespace: String, bookKey: String): Boolean {
-        val file = mirrorFile(namespace, bookKey)
-        val lock = synchronized(guard) {
-            mirrorLocks.getOrPut(file.absolutePath) { Mutex() }
-        }
-        return lock.withLock {
-            withContext(Dispatchers.IO) {
+    private fun readMirror(namespace: String, bookKey: String): BookRecord? =
+        withRecordLock(namespace, bookKey) { readMirrorInLock(namespace, bookKey) }
+
+    /** 非 suspend：可在主线程（退出 flush）调用。锁内只读一次盘 + 一次原子替换。 */
+    private fun writeMirrorNow(
+        namespace: String,
+        bookKey: String,
+        record: BookRecord,
+        expectGen: Long? = null,
+    ): Boolean = withRecordLock(namespace, bookKey, expectGen) {
+        writeMirrorInLock(namespace, bookKey, record)
+    } ?: false
+
+    /** 供 suspend 调用方（pull / perform / handle）使用：切到 IO，其余同上。 */
+    private suspend fun writeMirror(
+        namespace: String,
+        bookKey: String,
+        record: BookRecord,
+        expectGen: Long? = null,
+    ): Boolean = withContext(Dispatchers.IO) { writeMirrorNow(namespace, bookKey, record, expectGen) }
+
+    /** 删除本机镜像（与 [writeMirrorNow] 共用同一条记录锁，避免与在途写入交叉）。 */
+    private suspend fun deleteMirror(namespace: String, bookKey: String): Boolean =
+        withContext(Dispatchers.IO) {
+            withRecordLock(namespace, bookKey) {
+                val file = mirrorFile(namespace, bookKey)
                 runCatching { !file.exists() || file.delete() }.getOrDefault(false)
-            }
+            } ?: false
         }
+
+    /**
+     * 落盘一份「本机输入的记录」。P0-1：盘上已有**更新的**记录时不覆盖
+     * （典型：perform 拿到锁后 SMB 走了 60s，期间用户退出写了更新的一页；
+     * 这次推送的旧内容若回写镜像，就把那一页抹掉了 —— 与 P1-2 同一个坑）。
+     * @return true = 「盘上现在有一份不旧于本次的内容」（写入成功，或已被更新内容占位）。
+     */
+    private fun saveMirrorNow(
+        book: Book,
+        record: BookRecord,
+        namespace: String?,
+        key: String? = mirrorKey(book),
+    ): Boolean {
+        if (key == null || namespace == null) {
+            // 服务器未配置 / 没有 remotePath：沿用 RecordRouter 的本机回退布局，离线仍能读到。
+            val ok = runCatching { runtime.saveLocal(record.copy(bookKey = book.id)) }.getOrDefault(false)
+            if (!ok) markFailure(book.id)
+            return ok
+        }
+        val written = withRecordLock(namespace, key) {
+            // 读-判-写必须在同一把锁内，否则守卫本身有竞态：
+            val current = readMirrorInLock(namespace, key)
+            if (current != null && mirrorSupersedes(current, record)) true
+            else writeMirrorInLock(namespace, key, record)
+        } ?: false
+        // 本机镜像写失败不能静默：置提示位，下次开书时告知用户进度可能未保存。
+        if (!written) markFailure(book.id)
+        return written
     }
 
     private suspend fun saveMirror(
@@ -1643,17 +1731,7 @@ class RecordSyncCoordinator internal constructor(
         record: BookRecord,
         namespace: String?,
         key: String? = mirrorKey(book),
-    ): Boolean {
-        val written = if (key == null || namespace == null) {
-            // 服务器未配置 / 没有 remotePath：沿用 RecordRouter 的本机回退布局，离线仍能读到。
-            runCatching { runtime.saveLocal(record.copy(bookKey = book.id)) }.getOrDefault(false)
-        } else {
-            writeMirror(namespace, key, record)
-        }
-        // 本机镜像写失败不能静默：置提示位，下次开书时告知用户进度可能未保存。
-        if (!written) markFailure(book.id)
-        return written
-    }
+    ): Boolean = withContext(Dispatchers.IO) { saveMirrorNow(book, record, namespace, key) }
 
     private fun hasBody(record: BookRecord?): Boolean {
         if (record == null) return false

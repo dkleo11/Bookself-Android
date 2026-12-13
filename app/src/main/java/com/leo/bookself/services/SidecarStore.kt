@@ -371,7 +371,17 @@ class SidecarStore(
         return "$base.json"
     }
 
-    /** Missing file / empty tombstone / broken JSON → null (iOS semantics). */
+    /**
+     * 缺失文件 / 空墓碑 → null（iOS 语义）。
+     *
+     * P0-2：主文件**非空但解不出完整记录** = 上一次写入中断留下的半份 JSON。旧实现把它
+     * 当「服务器上没有记录」返回 null，planner 于是直接 `Push(local)`，把另一台设备刚写的
+     * 进度/标注整份顶掉。原子写在写前会把上一版完整内容刷进 `<key>.json.bak`，所以这里
+     * 回退 `.bak`：读回的是上一版，而不是「没有记录」。
+     *
+     * 空文件仍然是墓碑（跨端契约：iOS 同样以空文件表达删除），不在此处改写语义——原子写
+     * 落地后，本 App 只会在 [deleteRecord] 里写出 0 字节，写失败不会再留下 0 字节残骸。
+     */
     override suspend fun loadRecord(bookKey: String): BookRecord? {
         val path = recordPath(bookKey)
         val data = try {
@@ -381,8 +391,18 @@ class SidecarStore(
             throw e
         }
         if (data.isEmpty()) return null
-        return runCatching { json.decodeFromString<BookRecord>(data.decodeToString()) }.getOrNull()
+        decodeRecord(data)?.let { return it }
+        // 半份 / 坏 JSON：按 .bak 恢复上一版完整记录，避免被当成「没有记录」。
+        val backup = try {
+            smb.readFile(settings, password, "$path.bak")
+        } catch (e: Exception) {
+            null
+        }
+        return backup?.let { decodeRecord(it) }
     }
+
+    private fun decodeRecord(data: ByteArray): BookRecord? =
+        runCatching { json.decodeFromString<BookRecord>(data.decodeToString()) }.getOrNull()
 
     /**
      * 空文件 = 删除墓碑（见 [deleteRecord]）。缺失文件返回 false：那是「从未同步过」，
@@ -428,7 +448,19 @@ class SidecarStore(
 
         // 合并后的最终记录再清洗一次（较新一方可能自带 NaN 进度 / 负页码）。
         record = cleanRecordForWrite(record).copy(updatedAt = iso8601Now(), deviceName = deviceName())
-        smb.writeFile(settings, password, recordPath(record.bookKey), json.encodeToString(record).toByteArray())
+        writeRecordAtomically(recordPath(record.bookKey), json.encodeToString(record).toByteArray())
+    }
+
+    /**
+     * 记录侧车 / 首页索引的唯一写入口：临时文件 + rename（rename 失败才回退直写并
+     * 读回校验）。**不能**用 `SidecarFileSystem.writeFile`——它是 `FILE_OVERWRITE_IF`
+     * 裸写，先截断再分块写；断在半途会留下 0 字节文件（读侧当作「用户删除」的墓碑，
+     * 永久压制推送）或半份 JSON（读侧当作「没有记录」，直接覆盖另一台设备的进度）。
+     *
+     * `.bak` 由实现层在写前刷新为上一版完整内容，配合 [loadRecord] 的坏文件回退。
+     */
+    private suspend fun writeRecordAtomically(path: String, bytes: ByteArray) {
+        smb.writeFileAtomically(settings, password, path, bytes, backupBytes = null)
     }
 
     /**
@@ -453,17 +485,21 @@ class SidecarStore(
         }
 
         record = cleanRecordForWrite(record).copy(updatedAt = iso8601Now(), deviceName = deviceName())
-        smb.writeFile(settings, password, recordPath(record.bookKey), json.encodeToString(record).toByteArray())
+        writeRecordAtomically(recordPath(record.bookKey), json.encodeToString(record).toByteArray())
     }
 
     /**
      * Tombstone: an empty file reads back as "no record".
      *
+     * 墓碑也必须**原子上写**：旧实现直接 `FILE_OVERWRITE_IF` 截断，写一半被杀进程会留下
+     * 0 字节（这次算「删对了」）或半份旧 JSON（这次算「没删」）——两者都不可预测。原子写
+     * 保证「要么还是删除前的完整记录，要么就是确切的 0 字节墓碑」。
+     *
      * @return true 仅当远端确认写入；false 时调用方不得清掉本机唯一副本（否则既没墓碑、
      * 也没本机记录）。保留 best-effort 语义：异常不抛给 UI，只回报没写成功。
      */
     override suspend fun deleteRecord(bookKey: String): Boolean = runCatching {
-        smb.writeFile(settings, password, recordPath(bookKey), ByteArray(0))
+        writeRecordAtomically(recordPath(bookKey), ByteArray(0))
     }.isSuccess
 
     /**
@@ -476,8 +512,8 @@ class SidecarStore(
         var restored = record
         if (restored.bookKey.isEmpty()) restored.bookKey = bookKeyForRelativePath(restored.relativePath)
         ensureContainer()
-        smb.writeFile(
-            settings, password, recordPath(restored.bookKey),
+        writeRecordAtomically(
+            recordPath(restored.bookKey),
             json.encodeToString(cleanRecordForWrite(restored)).toByteArray(),
         )
     }
@@ -488,7 +524,7 @@ class SidecarStore(
     val homeIndexPath: String
         get() = join(containerPath, "home.json")
 
-    /** 读 home.json；不存在 / 空文件 / 坏 JSON → null。IO 错误照常抛。 */
+    /** 读 home.json；不存在 / 空文件 → null。坏 JSON 回退 `.bak`（半份 = 写入中断）。IO 错误照常抛。 */
     suspend fun loadHomeIndex(): HomeIndex? {
         val data = try {
             smb.readFile(settings, password, homeIndexPath)
@@ -497,18 +533,33 @@ class SidecarStore(
             throw e
         }
         if (data.isEmpty()) return null
-        return runCatching { json.decodeFromString(HomeIndex.serializer(), data.decodeToString()) }.getOrNull()
+        decodeHomeIndex(data)?.let { return it }
+        // P0-2：非空但解不出 = 半份 JSON（写入中断）。原子写留下的 `.bak` 是上一版完整
+        // 索引；读它而不是 null，避免调用方以为「服务器没有首页记录」并把本机 index 覆盖上去。
+        val backup = try {
+            smb.readFile(settings, password, "$homeIndexPath.bak")
+        } catch (e: Exception) {
+            null
+        }
+        return backup?.let { decodeHomeIndex(it) }
     }
+
+    private fun decodeHomeIndex(data: ByteArray): HomeIndex? =
+        runCatching { json.decodeFromString(HomeIndex.serializer(), data.decodeToString()) }.getOrNull()
 
     /**
      * 写入合并后的首页记录。写前再读一次服务器副本并合并：SMB 没有 CAS，
      * 这一步把「另一台设备更新的 lastOpened 被旧结果覆盖」的窗口缩到最小。
+     * 写入走原子写：`home.json` 被截断会让所有设备的首页内容一起退回/错乱。
      */
     suspend fun saveHomeIndex(index: HomeIndex) {
         ensureContainer()
         val latest = runCatching { loadHomeIndex() }.getOrNull()
         val merged = HomeIndex.merged(index, latest)
-        smb.writeFile(settings, password, homeIndexPath, json.encodeToString(HomeIndex.serializer(), merged).toByteArray())
+        writeRecordAtomically(
+            homeIndexPath,
+            json.encodeToString(HomeIndex.serializer(), merged).toByteArray(),
+        )
     }
 
     // MARK: - Reading plan record

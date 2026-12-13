@@ -511,12 +511,16 @@ class SmbClient : SidecarFileSystem {
      * 小文件原子写：先刷新 `.bak`（默认取当前主文件整份；调用方可传 `backupBytes`
      * 保证备份是一份可解码的内容），再写同目录唯一临时文件 + rename 覆盖目标。
      *
-     * 申请 DELETE 权限的 `openFile` 失败 / rename 被服务器拒绝时退化为「直接覆盖目标」，
-     * 不会因为拿不到 DELETE 就把整次写入抛给调用方。读取端（`SidecarStore.loadReadingPlan`）
-     * 在半份/坏 JSON 时回退 `.bak`，最坏情况下仍有上一次完整内容可读。
-     * 临时文件无论成败都会清理。
+     * smbj 0.13.0 的 `DiskEntry.rename(name, replaceIfExists=true)` 走 SMB2
+     * `FileRenameInformation`（带 ReplaceIfExists 标志），服务端据此做**一次原子的**
+     * 命名空间替换；rename 失败（无 DELETE 权限 / 目标被占用 / 服务器不支持）时才退化
+     * 为「直接覆盖目标」，并靠写后回读校验 + 上一版恢复兜住截断风险。
      *
-     * 只用于小 JSON；书籍正文仍走流式下载，不把整本读进内存。
+     * 记录侧车（`records/<key>.json`）、`home.json`、阅读计划都走这里：这几份文件一旦被
+     * 截断，读侧会把 0 字节当成「用户删除」的墓碑、把半份 JSON 当成「没有记录」，
+     * 于是永久压制同步或直接覆盖另一台设备的进度。
+     *
+     * 临时文件无论成败都会清理。只用于小 JSON；书籍正文仍走流式下载。
      */
     override suspend fun writeFileAtomically(
         settings: ServerSettings,
@@ -622,7 +626,13 @@ class SmbClient : SidecarFileSystem {
  * 2. 临时文件句柄优先申请 DELETE（可 rename）；申请失败/为 null 时退化成普通
  *    GENERIC_WRITE 句柄再试一次，仍拿不到就直接覆盖目标——绝不把「没有 DELETE
  *    权限」变成整次写入失败。
- * 3. rename 失败时直接覆盖目标；无论走哪条路径，临时文件都会清理。
+ * 3. rename 成功即为提交点（SMB2 `FileRenameInformation` + replace-if-exists 是
+ *    服务端原子命名空间操作）。
+ * 4. **回退直写必须读回校验**：直写是「截断再写」（与原子前的老实现同一条危险路径）。
+ *    回读为空、或回读严格是新内容的前缀 = 只写了半份 / 0 字节：立刻用刚备份的上一版把
+ *    目标恢复回去，再把失败抛给调用方（落 pending，下一轮重试）。回读成另一份完整内容
+ *    （Samba 写后缓存滞后 / 另一台设备刚写）不算证据，照旧返回成功。
+ * 5. 临时文件无论成败都清理。
  */
 internal fun <H : Any> writeFileAtomicallyWith(
     target: String,
@@ -657,6 +667,24 @@ internal fun <H : Any> writeFileAtomicallyWith(
         if (!renamed) {
             // 回退：旧目标已在开头整份备份，这里直接覆盖；备份失败不阻断写入。
             writeDirect(target, bytes)
+            // 直写非原子（先截断再分块写）：网络在写中途断掉会留下 0 字节 / 半份 JSON。
+            // 判据只看「截断证据」：回读为空，或回读严格是新内容的**前缀**（顺序写只能
+            // 写到这里）。回读成整份旧内容（Samba 刚写完可能还返回写前缓存）或另一台
+            // 设备的完整内容都不算证据——那时就退回旧行为，不把「服务器暂时读旧」变成
+            // 整次写入失败（永久 DENY DELETE 的服务器会一直走这条回退路径）。
+            // 命中证据时用刚备份的上一版把目标恢复回去，再把失败抛给调用方（落 pending）。
+            fun truncated(x: ByteArray?): Boolean =
+                x == null || (x.size < bytes.size && bytes.copyOf(x.size).contentEquals(x))
+
+            var readBack = runCatching { readExisting(target) }.getOrNull()
+            if (truncated(readBack)) {
+                // 再读一次：写前缓存/目录元数据更新可能让第一次回读仍是旧内容。
+                readBack = runCatching { readExisting(target) }.getOrNull()
+            }
+            if (truncated(readBack)) {
+                if (previous != null) runCatching { writeDirect(target, previous) }
+                throw IOException("写入未确认（回退直写后回读到半份/空内容，已恢复上一版）：$target")
+            }
         }
     } finally {
         runCatching { remove(tempPath) }

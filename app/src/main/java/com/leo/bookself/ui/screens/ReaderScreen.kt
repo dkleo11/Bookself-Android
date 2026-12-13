@@ -779,7 +779,8 @@ fun ReaderScreen(
             null
         } else {
             try {
-                repo.records.load(book)
+                // 同样是 SMB 读：限时（P1-1），超时当「读不到」处理 → 下面退回本机镜像。
+                repo.loadRecordForOpen(book)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {

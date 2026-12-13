@@ -144,6 +144,55 @@ private val BUSINESS_STATUS_TEXT = listOf(
 )
 
 /**
+ * 无状态 `SMBRuntimeException` 的**断线白名单**：只有这些消息特征能证明连接已经不可用。
+ *
+ * 每一项都对应 smbj 的真实抛点：
+ * - `Connection is not established`（拿已断开连接的事务）
+ * - `Transport is not connected`（`AsyncDirectTcpTransport`）
+ * - `Connection closed by server` / `EOF while reading packet`（`AsyncPacketReader` /
+ *   `DirectTcpPacketReader`）
+ * - `<Share> has already been closed`（`Share#checkOpen`，共享/树已关）
+ * - `Authentication failed for ...`（会话未认证，需要重连重新认证）
+ * - socket / timeout / broken pipe 之类的传输层措辞
+ *
+ * 反过来，**认不出 = 不算断线**：`SMBRuntimeException` 也是 smbj 的通用运行期异常，
+ * 消息可以是业务状态、参数错误、路径非法。旧实现「除业务状态名外一律判断线」会把这些
+ * 也判成断线，正好制造任务要消除的「误断连 + 多一次重连」。
+ */
+private val CONNECTION_LOST_TEXT = listOf(
+    // 连接 / 会话未建立或未认证
+    "not established",
+    "not connected",
+    "not authenticated",
+    "not authorized",
+    "unauthenticated",
+    "authentication failed",
+    "logon failure",
+    "logged off",
+    "NETWORK_NAME_DELETED",
+    "USER_SESSION_DELETED",
+    "NETWORK_SESSION_EXPIRED",
+    // 共享 / tree connect 已关闭
+    "has already been closed",
+    "already been closed",
+    "share is closed",
+    "tree connect is closed",
+    "tree disconnected",
+    // 传输层 / 对端关闭 / 超时
+    "transport",
+    "socket",
+    "broken pipe",
+    "connection reset",
+    "connection closed",
+    "closed by server",
+    "disconnected",
+    "connection aborted",
+    "eof",
+    "timed out",
+    "timeout",
+)
+
+/**
  * 异常链里是否有「传输层已经断了」的证据。
  *
  * 判据必须只认传输层：历史实现按类名匹配 `SMBApi`，于是**任何**业务状态错误
@@ -158,12 +207,13 @@ internal fun Throwable.isSmbConnectionError(): Boolean {
             // 状态类异常：以服务器给的状态为准，业务状态直接判「不是连接问题」。
             t is SMBApiException -> return t.status in SESSION_LOST_STATUSES
 
-            // 无状态的 SMBRuntimeException（"Connection is not established"、
-            // "… has already been closed"、会话未认证…）是 smbj 的运行期状态，仍算断线；
-            // 但消息里带着业务状态名时是服务器答复，不算。
+            // 无状态 SMBRuntimeException：只有白名单里的断线特征才算；业务状态名、
+            // 认不出的运行期消息一律不算（避免误断连）。认不出时继续看 cause，
+            // 包装型异常底下的 socket/transport 失败仍要认出来。
             t is SMBRuntimeException -> {
                 val text = t.message.orEmpty()
-                return BUSINESS_STATUS_TEXT.none { text.contains(it, ignoreCase = true) }
+                if (BUSINESS_STATUS_TEXT.any { text.contains(it, ignoreCase = true) }) return false
+                if (CONNECTION_LOST_TEXT.any { text.contains(it, ignoreCase = true) }) return true
             }
 
             else -> if (t.isTransportLayerFailure()) return true

@@ -11,6 +11,22 @@
       "localizedDescription": "Bookself 的 Android 移植：本地书库 + SMB 家庭服务器 + EPUB/PDF 阅读，界面与 iOS 版 1:1 对齐。",
       "versions": [
         {
+          "version": "1.1.2",
+          "buildVersion": "6",
+          "date": "2026-12-13",
+          "downloadURL": "https://github.com/dkleo11/Bookself-Android/releases/download/v1.1.2/Bookself-1.1.2.apk",
+          "size": 34366943,
+          "localizedDescription": "退出阅读页不再卡死（进度立刻写本机不等网络）；NAS 返回「文件不存在/无权限」这类正常答复不再被误判成断线而反复重连；阅读时长改原子写，中断不留坏文件；同一处正文因排版不同不再误报进度冲突；同步回写按代次判定，不覆盖刚翻的那一页；服务器有新记录时合并对方书签但保留本机位置；软件源与发布页固定为官方地址不可修改。"
+        },
+        {
+          "version": "1.1.1",
+          "buildVersion": "5",
+          "date": "2026-12-11",
+          "downloadURL": "https://github.com/dkleo11/Bookself-Android/releases/download/v1.1.1/Bookself-1.1.1.apk",
+          "size": 34391978,
+          "localizedDescription": "PDF 改为真正的 PDF 阅读器：PdfRenderer 按原书版式渲染整页，竖向连续滚动与单页翻页可切换，支持适合宽度与拖动跳页；划线支持文字高亮与自由手写（扫描版也能标注）。"
+        },
+        {
           "version": "1.1.0",
           "buildVersion": "4",
           "date": "2026-12-10",

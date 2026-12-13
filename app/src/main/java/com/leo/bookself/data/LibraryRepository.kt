@@ -673,7 +673,7 @@ class LibraryRepository(val context: Context) {
      *
      * @param previousProgress 末页自动完成前「上一页」的真实进度。阅读器先写
      *   `markOpened(progress = 1.0)` 再调用本方法，若不显式传入，快照会读成 1.0
-     *   被 [finishedBookState] 丢弃，取消已读完只能落到兜底 99%。
+     *   被 [finishedBookState] 丢弃，取消已读完只能落回第 1 页（兜底 0，iOS 同口径）。
      */
     fun markFinished(book: Book, previousProgress: Double? = null) {
         val existing = bookById(book.id) ?: book
@@ -2243,14 +2243,26 @@ internal fun finishedBookState(book: Book, stamp: Double, previousProgress: Doub
 
 /**
  * 取消已读完时恢复的阅读进度（与 iOS `LibraryStore.restoredProgress` 同口径）：
+ *  - 远端取消条目自带的真实 <1 位置优先（`remoteProgress`，另一端「标记为未读」时
+ *    写下的位置就是它；先看它才不会被本机的旧快照 / 旧进度盖掉）；
  *  - 完成前快照只接受 `0..<1`，1.0（在末页自动完成留下的无效快照）一律不用；
- *  - 否则退回取消前的进度（远端取消条目带来的真实 <1 位置也会先写进 `progress`）；
- *  - 再不行退回 0.99 —— **绝不回到 1.0**，否则取消后卡片仍是 100%。
+ *  - 否则退回取消前的进度（本机自己的 <1 进度）；
+ *  - 再不行退回 **0**（iOS 已明确废弃 99% 兜底：点「标记为未读」反而比直接打开更
+ *    接近书末，而且 0.99 会被发布进 home.json 反向污染对端）。
  */
-internal fun restoredProgressAfterCancel(snapshot: Double?, fallback: Double): Double {
+internal fun restoredProgressAfterCancel(
+    snapshot: Double?,
+    fallback: Double,
+    remoteProgress: Double? = null,
+): Double {
+    if (remoteProgress != null && remoteProgress.isFinite() &&
+        remoteProgress >= 0.0 && remoteProgress < 1.0
+    ) {
+        return remoteProgress
+    }
     if (snapshot != null && snapshot.isFinite() && snapshot >= 0.0 && snapshot < 1.0) return snapshot
     if (fallback.isFinite() && fallback >= 0.0 && fallback < 1.0) return fallback
-    return 0.99
+    return 0.0
 }
 
 /** 「取消已读完」的书架状态迁移：取消时间戳独立落盘，不依赖恢复出来的进度标量。 */
@@ -2371,7 +2383,12 @@ internal fun homeIndexBookAfter(book: Book, entry: HomeIndexEntry): Book {
             } else {
                 updated.copy(
                     isFinished = false,
-                    progress = restoredProgressAfterCancel(updated.progressBeforeFinish, updated.progress),
+                    progress = restoredProgressAfterCancel(
+                        snapshot = updated.progressBeforeFinish,
+                        fallback = updated.progress,
+                        // 远端取消条目自带的 <1 位置优先（iOS restoredProgress 的 remoteProgress）。
+                        remoteProgress = incomingProgress,
+                    ),
                     progressBeforeFinish = null,
                     finishedUpdatedAt = stateStamp,
                 )
@@ -2388,24 +2405,31 @@ internal fun homeIndexBookAfter(book: Book, entry: HomeIndexEntry): Book {
  *
  *  - 记录 progress >= 1 且书未读完：按不变量补 `isFinished`（真实书库 186 本
  *    记录 100% 但 home 没有完成标记，卡片一直停在「100%」）；
- *  - 迟到 100% 记录：本机已有完成/取消状态时间，且记录自身事件时间（`finishedChangedAt`，
- *    缺失才退回 `updatedAt`）不晚于它 → 整条丢弃，不写进度/页码（取消不被反杀）；
- *  - 完成状态时间用记录自己的事件时间，绝不用同步时刻伪造。
+ *  - 迟到 100% 记录：本机已有完成/取消状态时间，而记录**不能证明**完成事件更晚
+ *    → 整条丢弃，不写进度/页码（取消不被反杀）。「能证明」只认 `finishedChangedAt`：
+ *    缺这个键的 1.0 记录一律按陈旧处理（与 iOS `LibraryStore.swift:669-680` 一致）。
+ *    绝不能退回用 `updatedAt` 决胜——它是队列写入 / 延迟推送时刻，旧完成晚推送就会
+ *    拿到晚于取消的写入时间，等于让旧完成反杀新取消（见 `BookRecord.finishedChangedAt` 注释）；
+ *  - 完成状态时间用记录自己的事件时间；旧记录缺事件时间时（本机从没完成/取消过），
+ *    状态时间退回 `updatedAt`（对齐 iOS `finishStateAt`），只用来落盘，不参与决胜。
  */
 internal fun shelfBookAfterRecord(book: Book, record: BookRecord): Book {
     val clamped = if (record.progress.isFinite()) record.progress.coerceIn(0.0, 1.0) else book.progress
-    val eventAt = refSecondsFromIsoOrNull(record.finishedChangedAt ?: record.updatedAt)
+    // 决胜只认完成事件时间；写入时间只作为「没有已知状态时」的落盘时间戳。
+    val eventAt = refSecondsFromIsoOrNull(record.finishedChangedAt)
+    val writtenAt = refSecondsFromIsoOrNull(record.updatedAt)
     val knownState = book.finishedUpdatedAt
     if (clamped >= 1.0 && !book.isFinished && knownState != null &&
         (eventAt == null || eventAt <= knownState)
     ) {
         // 取消/完成之后才到达的旧 100%：此记录的进度与页码都是取消前的位置，丢弃。
+        // 缺事件时间的 1.0 无法证明「比本机已知状态更新」，同样丢弃（P0）。
         return book
     }
     val page = record.page?.coerceAtLeast(0) ?: book.currentPage
     var updated = book.copy(progress = clamped, currentPage = page)
-    if (clamped >= 1.0 && !updated.isFinished && eventAt != null &&
-        (knownState == null || eventAt > knownState)
+    if (clamped >= 1.0 && !updated.isFinished &&
+        (knownState == null || (eventAt != null && eventAt > knownState))
     ) {
         updated = updated.copy(
             isFinished = true,
@@ -2413,7 +2437,7 @@ internal fun shelfBookAfterRecord(book: Book, record: BookRecord): Book {
                 .takeIf { it.isFinite() && it > 0.0 && it < 1.0 }
                 ?: updated.progressBeforeFinish,
             progress = 1.0,
-            finishedUpdatedAt = eventAt,
+            finishedUpdatedAt = eventAt ?: writtenAt ?: updated.finishedUpdatedAt,
         )
     }
     // 进度噪声（浮点尾差）不算改动，保持原对象的引用语义，避免每轮同步白落盘。
@@ -2442,12 +2466,25 @@ internal fun cancelRecordFrom(
     cancelled = true,
 )
 
-/** 恢复后的进度 → 记录页码（总页数未知时为 null，绝不沿用旧末页）。 */
+/**
+ * 恢复后的进度 → 记录页码（对齐 iOS `LibraryStore.recordPage(for:)`）：
+ *  - 总页数未知 → `null`（绝不沿用旧末页）；
+ *  - 进度为 0 → `null`（没有可落的位置，页码从进度算不出来）；
+ *  - 否则 `ceil(progress * pageCount)`，且 **progress < 1 时绝不落末页**：页码 ==
+ *    总页数意味着「读到最后一页」，PDF 重开停在末页，做一次标注 / 跳页就会
+ *    `progress=1.0` 自动重新完成，把刚取消的「已读完」又翻回去（P1-3）。
+ */
 internal fun recordPageForProgress(book: Book, progress: Double): Int? {
     if (book.pageCount <= 0 || !progress.isFinite()) return null
-    val index = (progress.coerceIn(0.0, 1.0) * book.pageCount).toInt()
-        .coerceIn(0, book.pageCount - 1)
-    return index + 1
+    val clamped = progress.coerceIn(0.0, 1.0)
+    if (clamped <= 0.0) return null
+    val page = kotlin.math.ceil(clamped * book.pageCount).toInt()
+        .coerceIn(1, book.pageCount)
+    if (clamped < 1.0 && page >= book.pageCount) {
+        // 只剩一页时没有「非末页」可写 → 不写页码，让阅读器按 progress 落页。
+        return (book.pageCount - 1).takeIf { it >= 1 }
+    }
+    return page
 }
 
 /** RefDate 秒数 → home.json 的 ISO-8601（无小数秒，与 iOS 线格式一致）。 */

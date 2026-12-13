@@ -2,11 +2,13 @@ package com.leo.bookself.data
 
 import com.leo.bookself.design.RefDate
 import com.leo.bookself.model.Book
+import com.leo.bookself.model.BookBookmark
 import com.leo.bookself.model.BookFormat
 import com.leo.bookself.model.BookOrigin
 import com.leo.bookself.model.BookRecord
 import com.leo.bookself.model.normalizedFinished
 import com.leo.bookself.model.homeShelfSections
+import com.leo.bookself.model.pdfProgressForPage
 import com.leo.bookself.services.HomeIndex
 import com.leo.bookself.services.HomeIndexEntry
 import com.leo.bookself.ui.screens.readingStartForOpen
@@ -24,12 +26,15 @@ import org.junit.Test
  * 与 `LibraryStore.restoredProgress` 的口径）：
  *
  * 1. 完成前快照只接受 `0..<1`（末页自动完成不能把 1.0 存成快照）；
- * 2. 取消已读完不回到 1.0 / 100%（快照无效 → 取消前进度 → 0.99）；
- * 3. 迟到的 100% 记录不反杀取消（按记录自身完成事件时间决胜）；
+ * 2. 取消已读完不回到 1.0 / 100%（快照无效 → 取消前进度 → 兜底 0，与 iOS 同口径）；
+ * 3. 迟到的 100% 记录不反杀取消（只认记录自身的完成事件时间；缺事件时间一律陈旧）；
  * 4. `homeIndexFromBooks` 不再拿 `lastOpened` 冒充 `updatedAt`；
  * 5. 首页 / 卡片按「progress >= 1 = 已读完」归一，真实 186 本不再落在
  *    「继续阅读 · 100%」；
- * 6. 取消落进记录时带独立 `cancelled` 事实 + 取消事件时间，空进度也不会被清掉。
+ * 6. 取消落进记录时带独立 `cancelled` 事实 + 取消事件时间，空进度也不会被清掉；
+ * 7. 取消记录的页码对齐 iOS `ceil` 且 `progress < 1` 不落末页（否则 PDF 重开
+ *    保存一次就自动重新完成）；
+ * 8. 开书时本机取消 pending 优先于服务器还停在 100% 的旧标量（`preferCanceledPending`）。
  */
 class FinishedBadgeTest {
 
@@ -197,11 +202,11 @@ class FinishedBadgeTest {
         val cancelled = cancelFinishedBookState(invalidSnapshot, stamp = 745_000_200.0)
 
         assertFalse(cancelled.isFinished)
-        assertEquals("1.0 快照无效 → 兜底 0.99，绝不回到 100%", 0.99, cancelled.progress, 0.0)
+        assertEquals("1.0 快照无效 → 兜底 0（回到第 1 页），绝不回到 100%", 0.0, cancelled.progress, 0.0)
         assertNotEquals(1.0, cancelled.progress, 0.0)
         assertNull(cancelled.progressBeforeFinish)
         assertEquals("取消时间戳必须独立落盘", 745_000_200.0, cancelled.finishedUpdatedAt!!, 0.0)
-        assertEquals("99%", cancelled.progressText)
+        assertEquals("未读", cancelled.progressText)
 
         // 有效快照优先恢复。
         val valid = cancelFinishedBookState(invalidSnapshot.copy(progressBeforeFinish = 0.42), 745_000_300.0)
@@ -238,10 +243,21 @@ class FinishedBadgeTest {
     }
 
     @Test
-    fun cancelFallbackIsNeverOneHundred() {
-        // 快照 1.0 / 取消前进度 1.0 都无效 → 兜底 0.99（绝不回 1.0）。
-        assertEquals(0.99, restoredProgressAfterCancel(null, 1.0), 0.0)
-        assertEquals(0.99, restoredProgressAfterCancel(1.0, 1.0), 0.0)
+    fun cancelFallbackIsZeroNotNinetyNine() {
+        // 快照 1.0 / 取消前进度 1.0 都无效 → 兜底 0（iOS `restoredProgress` 已废弃 99%
+        // 兜底：点「标记为未读」反而比直接打开更接近书末，还会污染 home.json 对端）。
+        assertEquals(0.0, restoredProgressAfterCancel(null, 1.0), 0.0)
+        assertEquals(0.0, restoredProgressAfterCancel(1.0, 1.0), 0.0)
+        // 远端取消条目自带的真实 <1 位置优先，不被本机旧快照 / 旧进度盖掉（remoteProgress）。
+        assertEquals(0.4, restoredProgressAfterCancel(0.42, 1.0, remoteProgress = 0.4), 0.0)
+        assertEquals(
+            "另一端取消后落在 0，就跟着 0（不能再显示本机旧 42%）",
+            0.0,
+            restoredProgressAfterCancel(0.42, 0.6, remoteProgress = 0.0),
+            0.0,
+        )
+        // 远端 1.0 不是可恢复位置，退回本机有效快照。
+        assertEquals(0.42, restoredProgressAfterCancel(0.42, 1.0, remoteProgress = 1.0), 0.0)
         // 有效快照 > 取消前真实 <1 进度 > 兜底。
         assertEquals(0.42, restoredProgressAfterCancel(0.42, 0.9), 0.0)
         assertEquals(0.4, restoredProgressAfterCancel(null, 0.4), 0.0)
@@ -311,6 +327,35 @@ class FinishedBadgeTest {
         assertTrue(afterLater.isFinished)
         assertEquals(1.0, afterLater.progress, 0.0)
         assertEquals("完成前位置留给取消恢复", 0.42, afterLater.progressBeforeFinish!!, 0.0)
+    }
+
+    @Test
+    fun lateHundredWithoutEventTimeCannotReverseCancel() {
+        val cancelStamp = refSeconds("2026-12-12T10:00:00Z")
+        val cancelled = cancelFinishedBookState(
+            serverBook("c", "/c.epub", progress = 1.0, lastOpened = "2026-12-12T09:00:00Z",
+                isFinished = true, finishedAt = "2026-12-11T09:00:00Z").copy(progressBeforeFinish = 0.42),
+            cancelStamp,
+        )
+
+        // P0：旧客户端（1.1 之前没有 finishedChangedAt）在取消之后才推送它的 1.0。
+        // 记录写入时刻晚于取消（10:05 > 10:00），但写入时刻不是完成事件时刻 ——
+        // 缺事件时间的 1.0 一律按陈旧丢弃，不能把徽标翻回「已读完」。
+        val legacyLate = BookRecord(
+            bookKey = "k", relativePath = "/c.epub", title = "c",
+            progress = 1.0, page = 100,
+            updatedAt = "2026-12-12T10:05:00Z",
+        )
+        val afterLegacy = shelfBookAfterRecord(cancelled, legacyLate)
+        assertFalse("缺事件时间的 1.0 不许反杀取消", afterLegacy.isFinished)
+        assertEquals(0.42, afterLegacy.progress, 0.0)
+        assertEquals("取消前的页码也不能写回", cancelled.currentPage, afterLegacy.currentPage)
+
+        // 同一形态的旧 PDF 侧车（没有事件时间、写入时刻更晚）同样不能反杀。
+        val legacyPdf = legacyLate.copy(page = 30)
+        val afterPdf = shelfBookAfterRecord(cancelled, legacyPdf)
+        assertFalse(afterPdf.isFinished)
+        assertEquals(0.42, afterPdf.progress, 0.0)
     }
 
     @Test
@@ -442,8 +487,77 @@ class FinishedBadgeTest {
     @Test
     fun cancelRecordPageFollowsRestoredProgress() {
         val book = serverBook("p", "/p.epub", progress = 0.5, lastOpened = null, pageCount = 100)
-        assertEquals(43, recordPageForProgress(book, 0.42))
+        // iOS `recordPage(for:)` 口径：ceil(progress * pageCount)，0.42/100 → 42（不是 43）。
+        assertEquals(42, recordPageForProgress(book, 0.42))
         assertNull("总页数未知时不能沿用旧末页", recordPageForProgress(book.copy(pageCount = 0), 0.42))
+        assertNull("0 进度没有可落的位置", recordPageForProgress(book, 0.0))
+        assertEquals("真读到 100% 才落末页", 100, recordPageForProgress(book, 1.0))
+    }
+
+    @Test
+    fun canceledPageNeverLandsOnLastPage() {
+        // P1-3：取消记录落末页 → PDF 重开停在最后一页 → 一次标注 / 跳页就把
+        // progress 写成 1.0 → shouldAutoFinish → 刚取消的「已读完」又被翻回去。
+        for (pages in listOf(100, 50, 10)) {
+            val book = serverBook(
+                "p$pages", "/p$pages.pdf", progress = 0.99, lastOpened = null, pageCount = pages,
+            ).copy(format = BookFormat.pdf)
+            val page = recordPageForProgress(book, 0.99)!!
+            assertTrue("pages=$pages：0.99 的页码必须小于总页数（实际 $page）", page < pages)
+            // 重开落在这页：0 基第 page-1 页算出的进度仍 < 1，不会自动重新完成。
+            val reopenedProgress = pdfProgressForPage(page - 1, pages)
+            assertFalse(
+                "pages=$pages：落末页后保存会重新完成（progress=$reopenedProgress）",
+                shouldAutoFinish(reopenedProgress, isFinished = false),
+            )
+        }
+        // 只有一页的 PDF 没有「非末页」可写 → 不写页码，交给 progress 落页。
+        assertNull(recordPageForProgress(
+            serverBook("one", "/one.pdf", progress = 0.5, lastOpened = null, pageCount = 1),
+            0.5,
+        ))
+    }
+
+    @Test
+    fun openingRecordKeepsLocalCancelAgainstStaleServerHundred() {
+        // P1-2：本机刚点「标记为未读」，服务器记录还停在 100%（旧客户端 / 延迟推送）。
+        // 开书时服务器标量不能无条件优先，否则取消事实在本次读取结果里就没了。
+        val remote = BookRecord(
+            bookKey = "k", relativePath = "/c.epub", title = "c",
+            progress = 1.0, page = 100, locator = "ep:99:0",
+            updatedAt = "2026-12-12T10:30:00Z",
+        )
+        val pending = BookRecord(
+            bookKey = "k", relativePath = "/c.epub", title = "c",
+            progress = 0.0, page = null, locator = null,
+            updatedAt = "2026-12-12T10:00:00Z",
+            finishedChangedAt = "2026-12-12T10:00:00Z",
+            cancelled = true,
+            bookmarks = listOf(BookBookmark(locator = "ep:4:0", label = "书签")),
+        )
+
+        val chosen = chooseRecordOnOpen(remote = remote, local = pending).record!!
+        assertEquals("取消事实优先于服务器旧 1.0", 0.0, chosen.progress, 0.0)
+        assertNull("旧末页页码不能带进本次阅读", chosen.page)
+        assertNull(chosen.locator)
+        assertTrue(chosen.isCancelFact)
+        assertEquals("2026-12-12T10:00:00Z", chosen.finishedChangedAt)
+        assertEquals("服务器集合仍要并集进来", 1, chosen.bookmarks.size)
+
+        // 服务器带着比本机取消更晚的真实完成事件（另一端取消后又读完了）→ 服务器赢。
+        val serverWins = chooseRecordOnOpen(remote.copy(finishedChangedAt = "2026-12-12T11:00:00Z"), pending).record!!
+        assertEquals(1.0, serverWins.progress, 0.0)
+        assertNull(serverWins.cancelled)
+
+        // 普通 pending（没有取消事实）→ 维持「服务器标量优先」，不能被本机旧进度盖掉。
+        val plainPending = pending.copy(cancelled = null, finishedChangedAt = null, progress = 0.42)
+        val plainChosen = chooseRecordOnOpen(remote, plainPending).record!!
+        assertEquals(1.0, plainChosen.progress, 0.0)
+
+        // 服务器不在 100%（已经记下取消）→ 不需要这套优先规则。
+        val alreadyCancelledRemote = remote.copy(progress = 0.42, page = 42, cancelled = true)
+        val merged = chooseRecordOnOpen(alreadyCancelledRemote, pending).record!!
+        assertEquals(0.42, merged.progress, 0.0)
     }
 
     @Test

@@ -1767,17 +1767,21 @@ internal data class OpenRecord(val record: BookRecord?, val source: OpenRecordSo
  *    刻意不比较 `updatedAt`：跨设备时钟偏差会让本机旧进度看起来更新，而开书是
  *    「回到最后一次阅读位置」，应以共享服务器为准。用户仍可通过卡片「同步阅读记录」
  *    的冲突弹窗主动选择保留本机（见 `RecordSyncCoordinator.syncNow` + `ConflictChoice`）。
+ *  - 例外（P1-2）：本机刚写下的「取消已读完」是取消事实，服务器还停在 100% 时本机
+ *    标量优先，见 [openingRecordForPending] / [preferCanceledPending]（对齐 iOS
+ *    `SidecarStore.preferCanceledPending`）。否则开书会在本次读取结果里抹掉取消。
  *  - 服务器没有记录 → 本机是唯一副本，用本机。
  *  - 两边都没有 → null。
  *
  * `mergeRecords(local, remote)` 以 `remote` 为底：progress/page/locator/updatedAt/deviceName
- * 都来自服务器，`bookmarks/notes/highlights`（含删除墓碑）按 id 并集。
+ * 都来自服务器（取消事实成立时改由 [BookRecordSyncPlanner.withScalars] 取本机），
+ * `bookmarks/notes/highlights`（含删除墓碑）按 id 并集。
  */
 internal fun chooseRecordOnOpen(remote: BookRecord?, local: BookRecord?): OpenRecord = when {
     remote == null && local == null -> OpenRecord(null, OpenRecordSource.NONE)
     remote == null -> OpenRecord(local, OpenRecordSource.LOCAL)
     local == null -> OpenRecord(remote, OpenRecordSource.SERVER)
-    else -> OpenRecord(mergeRecords(local, remote), OpenRecordSource.SERVER)
+    else -> OpenRecord(openingRecordForPending(remote, local), OpenRecordSource.SERVER)
 }
 
 /**

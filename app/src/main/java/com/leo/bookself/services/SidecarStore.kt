@@ -844,6 +844,32 @@ object BookRecordSyncPlanner {
     ): SyncPlan {
         if (remote == null) return SyncPlan.Push(local)
 
+        // ── 取消事实不可被 Pull 覆盖（对齐 iOS `BookRecordSyncPlanner.plan`）──────────
+        // `recordForSave` 的取消短路只保护直写；阅读记录的主保存路径走
+        // `plan → saveRecordPreferScalars`，这里没有裁决。服务器上一条更早写出、
+        // 但所在设备时钟更快（或延迟推送）的旧 1.0 会让 `isBodyNewer` 判远端新 →
+        // `Pull(remote)` → `commitSynced` 清掉取消 pending，取消事实从记录层消失
+        //（实测 `plan(取消, 服务器 1.0, base=null) -> Pull`）。
+        //
+        // 与 `recordForSave` 逐条同构的四条判据（字段映射见下）：
+        //  1. `local.isCancelFact` —— 本机记录**明确**带 `cancelled=true`。旧记录没有这个
+        //     键（`cancelled == null`）时 isCancelFact 为 false，走原来的合并路径：不能把
+        //     「0 进度」或「有事件时间」本身当成取消证据，否则会把一次普通阅读判成取消；
+        //  2. `finishedChangedAt != null` —— 本机取消事件时间。缺它无法与服务器比较，
+        //     不能退回 `updatedAt`（那是写入时刻，见 `BookRecord.finishedChangedAt` 注释）；
+        //  3. `!remote.isCancelFact` —— 服务器不是取消事实（两端都取消时不需要保护）；
+        //  4. 服务器**没有更晚**的完成事件：缺事件时间（旧客户端写出的 1.0）一律不能
+        //     推翻本机取消；只有「取消之后另一台设备确实重新读完」才让服务器赢。
+        // 命中时标量取本机、集合仍按并集 —— 与 iOS `merged(local: remote, remote: local)`
+        // 同构（Kotlin 的 `mergeRecords(remote, local)` 以第二个参数为标量底）。
+        if (local.isCancelFact && !remote.isCancelFact) {
+            val cancelAt = iso8601Parse(local.finishedChangedAt)
+            val remoteFinish = iso8601Parse(remote.finishedChangedAt)
+            if (cancelAt != null && (remoteFinish == null || remoteFinish <= cancelAt)) {
+                return SyncPlan.Push(mergeRecords(remote, local))
+            }
+        }
+
         if (base == null) {
             val chosen =
                 if (isBodyNewer(local, remote)) mergeRecords(remote, local) else mergeRecords(local, remote)
@@ -891,14 +917,22 @@ object BookRecordSyncPlanner {
         locator = scalars.locator,
         updatedAt = scalars.updatedAt,
         deviceName = scalars.deviceName.ifBlank { base.deviceName },
+        // 完成状态事件时间属于标量：标量取谁，它就跟谁走；否则一次合并会把
+        // 「用户真正读完 / 取消的时刻」换成另一端的写入时刻。
+        finishedChangedAt = scalars.finishedChangedAt,
+        // 取消事实同样属于标量：合并 / 打开书重写 pending 时不能丢，否则
+        // 0 进度的取消记录会退化成「空记录」被清掉。
+        cancelled = scalars.cancelled,
     )
 
-    /** 标量（进度 / 页码 / 位置）是否有差异。进度用极小 epsilon 抵御浮点噪声。 */
+    /** 标量（进度 / 页码 / 位置 / 完成事件）是否有差异。进度用极小 epsilon 抵御浮点噪声。 */
     fun scalarDiffers(a: BookRecord, b: BookRecord): Boolean {
         val progressDelta = kotlin.math.abs(a.progress - b.progress)
         return progressDelta > 1e-9 ||
             a.page != b.page ||
-            (a.locator ?: "") != (b.locator ?: "")
+            (a.locator ?: "") != (b.locator ?: "") ||
+            a.finishedChangedAt != b.finishedChangedAt ||
+            a.cancelled != b.cancelled
     }
 
     /** 墓碑集合是否相同（顺序无关，按 kind/id/deletedAt 排序后逐项比）。 */
@@ -940,6 +974,30 @@ const val TOMBSTONE_SUPPRESSED_REASON: String =
  * `docs/AGENT-ANDROID-SERVER-PROGRESS-REPORT.md`「时钟偏差限制」。
  */
 const val TOMBSTONE_REBUILD_TOLERANCE_MS: Long = 2_000L
+
+/**
+ * 空记录判定：这条记录没有任何可保留的内容（标量 + 全部集合 / 墓碑）。
+ *
+ * 对齐 iOS `BookRecordSyncer.isEmptyBody` 的 9 项，外加一条**取消事实例外**（iOS 用
+ * 调用侧的 `isCancelFact` 守卫实现同一效果）：真实 186 本取消后进度就是 0、
+ * page/locator 都是 nil，但它是带取消事件时间的持久事实，判成空记录会被直写守卫
+ * 当成「服务器可以覆盖」而清掉。
+ *
+ * 只看集合里的 `pdfMarks` / `deletions` / `pdfMarkDeletions` 是本轮补的：旧实现漏了这三项，
+ * 于是一条只有 PDF 划线或删除墓碑的记录会被判成空记录，写前守卫放弃「服务器已被抢先」
+ * 的判定、直接覆盖另一端刚画的线。
+ */
+internal fun isEmptyRecordBody(record: BookRecord): Boolean =
+    !record.isCancelFact &&
+        record.progress == 0.0 &&
+        record.page == null &&
+        record.locator == null &&
+        record.bookmarks.isEmpty() &&
+        record.notes.isEmpty() &&
+        record.highlights.isEmpty() &&
+        record.allDeletions.isEmpty() &&
+        record.pdfMarks.isEmpty() &&
+        record.allPdfMarkDeletions.isEmpty()
 
 /**
  * 可接线的同步执行器。典型接线（阅读器 / 书库）：
@@ -1214,13 +1272,7 @@ class BookRecordSyncer(
         }
     }
 
-    private fun isEmptyBody(record: BookRecord): Boolean =
-        record.progress == 0.0 &&
-            record.page == null &&
-            record.locator == null &&
-            record.bookmarks.isEmpty() &&
-            record.notes.isEmpty() &&
-            record.highlights.isEmpty()
+    private fun isEmptyBody(record: BookRecord): Boolean = isEmptyRecordBody(record)
 
     @Synchronized
     private fun setConflict(bookKey: String, conflict: SyncConflict) {

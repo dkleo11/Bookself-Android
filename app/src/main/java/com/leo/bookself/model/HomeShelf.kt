@@ -100,6 +100,10 @@ private data class Classified(
     val stateAt: Instant?,
 )
 
+/** Instant → RefDate 秒数（只用于 [normalizedFinished] 的「打开过」证据）。 */
+private fun refSecondsOf(instant: Instant): Double =
+    instant.epochSecond + instant.nano / 1_000_000_000.0 - RefDate.toMillis(0.0) / 1000.0
+
 private fun classify(
     book: Book,
     index: HomeIndex?,
@@ -110,11 +114,21 @@ private fun classify(
     val entry = path?.let { byPath[it] ?: byKey[SidecarStore.bookKeyForRelativePath(it)] }
     if (entry != null) {
         val progress = if (entry.progress.isFinite()) entry.progress.coerceIn(0.0, 1.0) else 0.0
-        return Classified(
-            book = book,
-            progress = progress,
+        val openedAt = iso8601Parse(entry.lastOpened)
+        // 100% 一律已读完：旧 home.json / 旧记录里大量 progress=1.0、
+        // isFinished=false 的条目（真实书库 186 本，pageCount 全是 0）不能继续
+        // 落在「继续阅读 · 100%」。唯一排除 0 页且从未打开的纯占位。
+        val finished = normalizedFinished(
             isFinished = entry.isFinished,
-            openedAt = iso8601Parse(entry.lastOpened),
+            progress = progress,
+            pageCount = book.pageCount,
+            lastOpened = book.lastOpened ?: openedAt?.let { refSecondsOf(it) },
+        )
+        return Classified(
+            book = if (finished != book.isFinished) book.copy(isFinished = finished) else book,
+            progress = progress,
+            isFinished = finished,
+            openedAt = openedAt,
             stateAt = iso8601Parse(entry.updatedAt),
         )
     }
@@ -124,7 +138,14 @@ private fun classify(
         val openedAt = book.lastOpened?.let { Instant.ofEpochMilli(RefDate.toMillis(it)) }
         val stateAt = book.finishedUpdatedAt?.let { Instant.ofEpochMilli(RefDate.toMillis(it)) }
             ?: book.lastOpened?.takeIf { book.isFinished }?.let { Instant.ofEpochMilli(RefDate.toMillis(it)) }
-        return Classified(book, progress, book.isFinished, openedAt, stateAt)
+        val finished = normalizedFinished(book.isFinished, progress, book.pageCount, book.lastOpened)
+        return Classified(
+            book = if (finished != book.isFinished) book.copy(isFinished = finished) else book,
+            progress = progress,
+            isFinished = finished,
+            openedAt = openedAt,
+            stateAt = stateAt,
+        )
     }
     // 记录存在但这本书没有条目：从未打开过，留在「待读」。
     return Classified(book, 0.0, false, null, null)

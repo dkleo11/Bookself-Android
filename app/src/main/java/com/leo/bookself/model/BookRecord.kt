@@ -42,6 +42,23 @@ data class BookRecord(
     var updatedAt: String = iso8601Now(),
     var deviceName: String = "",
     /**
+     * 完成状态的**事件**时间（用户真正到达末页 / 取消已读完的时刻），ISO-8601 与
+     * 其它日期同格式。iOS 1.1 起同名键；旧侧车缺键 → null，比较时退回 [updatedAt]。
+     *
+     * 不能用 [updatedAt] 代替：它是队列写入 / 推送时刻，离线读完延迟上传会晚于
+     * 另一台设备的取消，用写入时间决胜等于让旧完成反杀新取消。
+     */
+    var finishedChangedAt: String? = null,
+    /**
+     * 「取消已读完」的持久事实标记（与 [finishedChangedAt] 的取消时刻配套）。
+     *
+     * 独立于 progress 标量存在：取消后进度可能落在 0，单看 progress 这条记录会被
+     * 「空记录」判定（[mirrorNeedsPush] / `BookRecordSyncer.isEmptyBody`）清掉，
+     * 取消就丢了。true 表示这条记录代表一次取消事件。
+     * Optional + 默认 null 保证旧侧车 JSON 可解码，旧客户端也会忽略这个键。
+     */
+    var cancelled: Boolean? = null,
+    /**
      * 删除墓碑（书签 / 笔记 / 标注）。iOS 1.0.1 起写入；旧客户端不认识这个字段会忽略。
      *
      * 不带它就参与不了「并集合并」：另一端删掉的标注会被自己的旧副本重新加回来，
@@ -59,6 +76,9 @@ data class BookRecord(
 ) {
     val allDeletions: List<RecordDeletion> get() = deletions ?: emptyList()
     val allPdfMarkDeletions: List<String> get() = pdfMarkDeletions ?: emptyList()
+
+    /** 这条记录是否代表一次「取消已读完」事件（不依赖 progress 标量）。 */
+    val isCancelFact: Boolean get() = cancelled == true
 }
 
 /** 一条删除墓碑：kind + id + 删除时刻（ISO-8601 无小数秒，与 iOS 同一线格式）。 */

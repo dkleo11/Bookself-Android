@@ -150,8 +150,9 @@ internal fun resolveReadingPage(
  * 记录里的 100% / 末页：这样「重新阅读」从上次读到的地方继续，不会一开书就
  * 停在最后一页。已读完但没有快照（旧数据）时退回记录本身。
  *
- * 取消已读完不在这里做：打开书本身不算重新阅读，只有用户真的翻页 / 写进度
- * （`progress < 1`）才由 `LibraryRepository.markOpened` 自动取消。
+ * 未读完但记录仍是 100%（刚取消已读完、服务器/队列里还留着取消前的旧副本）时，
+ * 不能再按记录落末页：有 [progressBeforeFinish] 或书架进度 [bookProgress] 就用它，
+ * 否则保持旧行为。取消本身仍由 `LibraryRepository.markOpened` 在用户真正翻页时做。
  */
 internal data class ReaderStartPosition(
     val page: Int?,
@@ -165,15 +166,26 @@ internal fun readingStartForOpen(
     recordPage: Int?,
     recordProgress: Double,
     recordLocator: String?,
+    bookProgress: Double? = null,
 ): ReaderStartPosition {
-    val resume = progressBeforeFinish
-        ?.takeIf { isFinished && it.isFinite() && it >= 0.0 && it <= 1.0 }
-    return if (resume != null) {
-        // 旧记录里的 page / locator 指向「读完」的位置（末页），重读时一并弃用。
-        ReaderStartPosition(page = null, progress = resume, locator = null)
-    } else {
-        ReaderStartPosition(page = recordPage, progress = recordProgress, locator = recordLocator)
+    val valid = { value: Double? ->
+        value?.takeIf { it.isFinite() && it >= 0.0 && it < 1.0 }
     }
+    val resume = progressBeforeFinish
+        ?.takeIf { isFinished && it.isFinite() && it >= 0.0 && it < 1.0 }
+    if (resume != null) {
+        // 旧记录里的 page / locator 指向「读完」的位置（末页），重读时一并弃用。
+        return ReaderStartPosition(page = null, progress = resume, locator = null)
+    }
+    // 记录 100% 但书未读完：这是取消前的旧副本（取消已把书架进度恢复到 <1）。
+    // 按书架/快照进度落页，避免重开又回到「100% / 末页」。
+    if (!isFinished && recordProgress.isFinite() && recordProgress >= 1.0) {
+        val restored = valid(progressBeforeFinish) ?: valid(bookProgress)
+        if (restored != null) {
+            return ReaderStartPosition(page = null, progress = restored, locator = null)
+        }
+    }
+    return ReaderStartPosition(page = recordPage, progress = recordProgress, locator = recordLocator)
 }
 
 /**

@@ -1418,16 +1418,23 @@ class RecordSyncCoordinatorChainTest {
         assertEquals(0.95, remote.current!!.progress, 0.0)
     }
 
-    // ------------------------------------------- P1-4（flush 与 pull 的锁序）
+    // ------------------------------------------- P0-1（flush 不再等 bookLock）
 
     /**
-     * P1-4：退出 flush 与 pullRecords 的保留分支必须共用 bookLock。
+     * P0-1：退出 flush **不再等待** pullRecords 的 bookLock（旧契约已废弃）。
+     *
+     * 旧实现用 `runBlocking { bookLock.withLock { ... } }` 串行 flush 与 pull：NAS 睡眠时
+     * 后台同步持锁 30–300s，onDispose / ON_STOP 在**主线程**被挂住 → Input dispatching
+     * timed out（ANR）；且被杀时镜像与 pending 都还没写，恰好丢掉这次要保的那一页。
+     *
+     * 新语义：flush 在调用线程同步落盘（KB 级原子写，0–2ms），不碰任何协程锁。与 pull 的
+     * 交叉改由**写入代次**判决 —— pull 在 SMB 读之前取号，flush 写入推进代次，pull 写回前
+     * 发现号变了就放弃本轮写（那份内容 + pending 会在下一轮被推送）。最终盘上仍是退出页 0.96。
+     *
      * 交错：pull 读到 0.95 并准备重写 mirror/pending；flush 写入退出页 0.96。
-     * 旧实现 flush 不持锁 → pull 用 0.95 覆盖 mirror 与 pending，进程在 drain 推走之前
-     * 被杀就丢这一页。持锁后 flush 必须等 pull 释放，最终盘上是 0.96。
      */
     @Test
-    fun flushDuringPull_waitsForBookLockAndKeepsNewestPage() = runBlocking {
+    fun flushDuringPull_doesNotWaitForBookLockAndStillKeepsNewestPage() = runBlocking {
         val root = tempRoot()
         val base = rec(0.9, 90, "2026-01-20T00:00:00Z")
         val localMirror = rec(0.95, 95, "2026-01-22T00:00:00Z")
@@ -1452,8 +1459,10 @@ class RecordSyncCoordinatorChainTest {
             flushDone.countDown()
         }
         flushThread.start()
-        assertFalse(
-            "退出 flush 必须等 pullRecords 的 bookLock，不能带外写 mirror/pending",
+        // P0-1（旧契约已废弃）：旧断言要求「flush 必须等 bookLock、400ms 内完不成」——
+        // 那正是主线程 ANR 的来源。新语义：flush 立刻落盘，不碰协程锁。
+        assertTrue(
+            "P0-1 新契约：退出 flush 必须立刻落盘，不能等 pullRecords 的 bookLock（否则主线程 ANR）",
             flushDone.await(400, java.util.concurrent.TimeUnit.MILLISECONDS),
         )
 
@@ -1711,5 +1720,102 @@ class RecordSyncCoordinatorChainTest {
         assertEquals("不回退到旧远端，仍以 baseline 回写书架", 0.9, applied!!.progress, 0.0)
         assertEquals(0.9, readMirror(root)!!.progress, 0.0)
         assertEquals(0, remote.saves)
+    }
+
+    // ================================================= P0-1 不变量（flush 不再等 bookLock）
+
+    /**
+     * I4 纯函数部分：只有盘上记录**严格更新**时才拦截写入。
+     * 解析失败不阻止新内容落盘（宁可写，也不能因为一条坏时间戳永久卡住进度）。
+     */
+    @Test
+    fun mirrorSupersedesOnlyWhenDiskIsStrictlyNewer() {
+        val older = rec(0.5, 50, "2026-01-20T00:00:00Z")
+        val newer = rec(0.9, 90, "2026-01-21T00:00:00Z")
+        val coordinator = coordinator(tempRoot(), MemoryRemote())
+
+        assertFalse("盘上没有记录 → 不拦截", coordinator.mirrorSupersedes(null, newer))
+        assertTrue("盘上更新 → 拦截", coordinator.mirrorSupersedes(newer, older))
+        assertFalse("盘上更旧 → 允许写入", coordinator.mirrorSupersedes(older, newer))
+        assertFalse("同一时刻 → 允许写入", coordinator.mirrorSupersedes(newer, newer))
+        assertFalse(
+            "时间戳不可解析 → 允许写入",
+            coordinator.mirrorSupersedes(older.copy(updatedAt = "not-a-date"), newer),
+        )
+    }
+
+    /**
+     * I9 / I12：退出 flush 在**调用线程**同步落盘，不等 SMB、不等协程锁。
+     *
+     * 远端两个闸门全程挂住（模拟 NAS 睡眠 / SMB 往返 60s）。旧实现在这里 `runBlocking`
+     * 等 bookLock，主线程被挂住 → ANR。新实现必须毫秒级返回，且镜像与 pending 已在盘上。
+     */
+    @Test
+    fun flushReturnsImmediatelyWithoutTouchingSMB() = runBlocking {
+        val root = tempRoot()
+        val base = rec(0.5, 50, "2026-01-20T00:00:00Z")
+        seed(root, base, mirror = base)
+        val remote = MemoryRemote(base).apply {
+            loadGate = CompletableDeferred()
+            gate = CompletableDeferred()
+        }
+        val coordinator = coordinator(root, remote, null)
+
+        val startedAt = System.nanoTime()
+        coordinator.enqueueSave(book(), rec(0.6, 60, "2026-01-22T00:00:00Z"), flush = true)
+        val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000
+
+        assertTrue(
+            "P0-1：退出 flush 必须立即返回（实测 ${elapsedMs}ms），不能等 SMB / 协程锁",
+            elapsedMs < 20,
+        )
+        assertEquals("镜像必须已落盘", 0.6, readMirror(root)!!.progress, 0.0)
+        assertNotNull("pending 必须已落盘（下次前台重试）", meta(root).readPending(bookKey))
+        // 注意：不断言 `remote.loads == 0`。flush 返回后异步 drain 会立刻发起 SMB 读 ——
+        // 那是设计意图（flush 只保证「落盘 + 不阻塞」，远端推送仍走后台）。
+        // 这条用例只锁「不阻塞」和「返回时已落盘」两件事。
+    }
+
+    /**
+     * I4 端到端：用一条 `updatedAt` 更旧的记录 flush，不能把盘上更新的镜像覆盖掉
+     * （典型：perform 拿到锁后 SMB 走了 60s，期间用户退出写了更新的一页）。
+     */
+    @Test
+    fun flushWithOlderRecordDoesNotClobberNewerMirror() = runBlocking {
+        val root = tempRoot()
+        val newer = rec(0.96, 96, "2026-01-22T00:00:05Z")
+        seed(root, newer, mirror = newer)
+        val coordinator = coordinator(root, MemoryRemote(newer), null)
+
+        coordinator.enqueueSave(book(), rec(0.50, 50, "2026-01-22T00:00:00Z"), flush = true)
+
+        assertEquals("更旧的记录不能覆盖更新镜像", 0.96, readMirror(root)!!.progress, 0.0)
+    }
+
+    /**
+     * I7：同一本书并发 flush 只留「最新一份」，且文件永远可解析（原子替换，无半份 JSON）。
+     */
+    @Test
+    fun concurrentFlushKeepsNewestRecordAndParseableFile() = runBlocking {
+        val root = tempRoot()
+        val base = rec(0.0, 0, "2026-01-20T00:00:00Z")
+        seed(root, base, mirror = base)
+        val coordinator = coordinator(root, MemoryRemote(base), null)
+
+        val threads = (1..8).map { i ->
+            Thread {
+                coordinator.enqueueSave(
+                    book(),
+                    rec(i / 10.0, i * 10, "2026-01-22T00:00:0${i}Z"),
+                    flush = true,
+                )
+            }
+        }
+        threads.forEach { it.start() }
+        threads.forEach { it.join(5_000) }
+
+        val mirror = readMirror(root)
+        assertNotNull("并发写后文件必须仍可解析（不能出现半份 JSON）", mirror)
+        assertEquals("最终必须是 updatedAt 最大的那一份", 0.8, mirror!!.progress, 0.0)
     }
 }

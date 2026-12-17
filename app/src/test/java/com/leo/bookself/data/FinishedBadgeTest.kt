@@ -843,4 +843,158 @@ class FinishedBadgeTest {
         // 取消事实（0 进度、无集合）不是空记录（iOS 用调用侧 isCancelFact 守卫同效）。
         assertFalse(isEmptyRecordBody(plain.copy(cancelled = true, finishedChangedAt = "2026-12-12T10:00:00Z")))
     }
+
+    // MARK: - ⑪ 同步后进度显示（对齐 iOS 1.1.2：P1-7 闪回 / home 只增不退 / P2-A 取消同秒）
+
+    @Test
+    fun pulledBelowOneWithoutCancelDoesNotRegressFinishedProgress() {
+        // P1-7：已读完 + 非取消的 <1 记录 = 别处写下的旧阅读位置。旧实现照写 progress/page，
+        // 书架变成「50% + 已读完」（progressText 仍是已读完，内部进度/progressBeforeFinish
+        // 恢复落点已经错位）。与 iOS applyReadingRecord 一致：这条记录连进度/页码都不写。
+        val finished = serverBook(
+            "f", "/f.epub", progress = 1.0, lastOpened = "2026-12-12T09:00:00Z",
+            isFinished = true, finishedAt = "2026-12-12T09:30:00Z",
+        ).copy(progressBeforeFinish = 0.42, currentPage = 100)
+        val staleBelowOne = BookRecord(
+            bookKey = "k", relativePath = "/f.epub", title = "f",
+            progress = 0.5, page = 50, locator = "page:50",
+            updatedAt = "2026-12-12T10:00:00Z",
+        )
+
+        val after = shelfBookAfterRecord(finished, staleBelowOne)
+
+        assertTrue(after.isFinished)
+        assertEquals("非取消 <1 记录不得把已读完整改进度写回 50%", 1.0, after.progress, 0.0)
+        assertEquals("页码也不能回退", 100, after.currentPage)
+        assertEquals("已读完", after.progressText)
+        assertEquals("完成前位置保持不变", 0.42, after.progressBeforeFinish!!, 0.0)
+        assertTrue("对象保持不变，避免同步白落盘", after === finished)
+    }
+
+    @Test
+    fun homeOlderProgressDoesNotRegressSidecarAuthority() {
+        // 对齐 iOS applyHomeIndex「home 镜像不倒退本机已确定进度」：sidecar 已经把卡片
+        // 推进到 66%，另一台设备/旧 home 条目只是更晚打开过（2% 或仅打开过的 0%），
+        // 不能在新一轮 home 合并后把卡片打回 2% —— 这就是「同步后进度显示不对」的翻转。
+        val book = serverBook("b", "/b.epub", progress = 0.66, lastOpened = "2026-12-12T10:00:00Z")
+        val stale = entry(
+            "/b.epub", progress = 0.02, lastOpened = "2026-12-12T10:05:00Z",
+            updatedAt = "", isFinished = false,
+        )
+
+        val after = homeIndexBookAfter(book, stale)
+
+        assertEquals("home 条目只能把本机未读（0）填上，不能倒退", 0.66, after.progress, 0.0)
+        assertEquals("66%", after.progressText)
+        assertEquals(
+            "最近打开时间仍可前进",
+            refSeconds("2026-12-12T10:05:00Z"), after.lastOpened!!, 0.0,
+        )
+
+        // 仅打开过（0 进度）的新条目同样不能把进度清零。
+        val merelyOpened = stale.copy(progress = 0.0)
+        assertEquals(0.66, homeIndexBookAfter(book, merelyOpened).progress, 0.0)
+
+        // 正常向前的新进度仍必须采纳，且本机未读（0）时照旧填充。
+        val ahead = entry("/b.epub", progress = 0.8, lastOpened = "2026-12-12T10:06:00Z")
+        assertEquals(0.8, homeIndexBookAfter(book, ahead).progress, 0.0)
+        val unread = serverBook("u", "/u.epub", progress = 0.0, lastOpened = null)
+        val touched = entry("/u.epub", progress = 0.12, lastOpened = "2026-12-12T10:07:00Z")
+        assertEquals(0.12, homeIndexBookAfter(unread, touched).progress, 0.0)
+    }
+
+    @Test
+    fun homeNewerCancelStillBeatsLocalAuthority() {
+        // 该守卫的例外：本机已读完、远端是「更晚的取消」且带真实 <1 进度 —— 必须让取消
+        // 的进度落下来（不能被 100% 的 hasAuthority 挡掉）。与 iOS
+        // testNewerUnfinishedEntryDoesNotLeaveHundredPercent 同口径。
+        val finished = serverBook(
+            "h", "/h.epub", progress = 1.0, lastOpened = "2026-12-12T09:00:00Z",
+            isFinished = true, finishedAt = "2026-12-12T09:30:00Z",
+        )
+        val cancel = entry(
+            "/h.epub", progress = 0.4, lastOpened = "2026-12-12T13:00:00Z",
+            updatedAt = "2026-12-12T13:00:00Z", isFinished = false,
+        )
+
+        val after = homeIndexBookAfter(finished, cancel)
+
+        assertFalse(after.isFinished)
+        assertEquals(0.4, after.progress, 0.0)
+        assertEquals("40%", after.progressText)
+        assertNull(after.progressBeforeFinish)
+    }
+
+    @Test
+    fun sameSecondCancelRecordBeatsFinishedState() {
+        // P2-A（对齐 iOS cancelNotStale）：本机完成状态时间是带亚秒的 RefDate.now()
+        // （如 05.6），取消记录的 finishedChangedAt 是整秒（05.0）。旧实现用严格 `<=`
+        // 判陈旧 → 同一秒内的取消被判「不更新」静默输掉。取消侧整秒不早于即赢。
+        val finishStamp = refSeconds("2026-12-12T10:00:05Z") + 0.6
+        val finished = serverBook(
+            "s", "/s.epub", progress = 1.0, lastOpened = "2026-12-12T10:00:04Z",
+            isFinished = true,
+        ).copy(progressBeforeFinish = 0.42, currentPage = 100, finishedUpdatedAt = finishStamp)
+        val cancel = BookRecord(
+            bookKey = "k", relativePath = "/s.epub", title = "s",
+            progress = 0.3, page = 30,
+            updatedAt = "2026-12-12T10:00:06Z",
+            finishedChangedAt = "2026-12-12T10:00:05Z",
+            cancelled = true,
+        )
+
+        val after = shelfBookAfterRecord(finished, cancel)
+
+        assertFalse("同一整秒的取消必须赢", after.isFinished)
+        assertEquals(0.3, after.progress, 0.0)
+        assertEquals("30%", after.progressText)
+        assertEquals("同秒取消不把状态时间往回挪", finishStamp, after.finishedUpdatedAt!!, 0.0)
+
+        // 同一份旧完成（100%）同秒到达侧必须判陈旧（整秒严格更晚才能反杀取消），
+        // 否则同一份 1.0 记录每轮拉取都会重新反杀取消。
+        val cancelled = finished.copy(isFinished = false, progress = 0.42, progressBeforeFinish = null)
+        val sameSecondHundred = BookRecord(
+            bookKey = "k", relativePath = "/s.epub", title = "s",
+            progress = 1.0, page = 100,
+            updatedAt = "2026-12-12T10:00:07Z",
+            finishedChangedAt = "2026-12-12T10:00:05Z",
+        )
+        val afterHundred = shelfBookAfterRecord(cancelled, sameSecondHundred)
+        assertFalse("同秒的 100% 记录不能反杀取消", afterHundred.isFinished)
+        assertEquals(0.42, afterHundred.progress, 0.0)
+    }
+
+    @Test
+    fun sameSecondCancelHomeEntryBeatsFinishedState() {
+        // 同 P2-A 的 home 通道：完成状态 05.6（本机亚秒），取消条目 updatedAt=05:05（整秒）
+        // —— 旧实现 stateStamp > knownState 为假，取消条目不生效，卡片一直显示已读完。
+        val finishStamp = refSeconds("2026-12-12T10:00:05Z") + 0.6
+        val finished = serverBook(
+            "s", "/s.epub", progress = 1.0, lastOpened = "2026-12-12T10:00:04Z",
+            isFinished = true,
+        ).copy(progressBeforeFinish = 0.42, finishedUpdatedAt = finishStamp)
+        val cancel = entry(
+            "/s.epub", progress = 0.42, lastOpened = "2026-12-12T10:00:06Z",
+            updatedAt = "2026-12-12T10:00:05Z", isFinished = false,
+        )
+
+        val after = homeIndexBookAfter(finished, cancel)
+
+        assertFalse("同一整秒的 home 取消条目必须生效", after.isFinished)
+        assertEquals(0.42, after.progress, 0.0)
+        assertEquals("42%", after.progressText)
+        assertNull(after.progressBeforeFinish)
+
+        // 反面：同秒的旧「已读完」条目仍不能反杀取消（完成侧必须严格更晚）。
+        // lastOpened 用同刻（不晚于本机），避免位置块把 100% 条目进度写进来 ——
+        // 这里只验证完成状态的同秒口径。
+        val cancelled = finished.copy(isFinished = false, progress = 0.42, progressBeforeFinish = null)
+        val sameSecondFinish = entry(
+            "/s.epub", progress = 1.0, lastOpened = "2026-12-12T10:00:04Z",
+            updatedAt = "2026-12-12T10:00:05Z", isFinished = true,
+        )
+        val afterFinish = homeIndexBookAfter(cancelled, sameSecondFinish)
+        assertFalse("同秒的旧完成条目不能把取消翻回已读完", afterFinish.isFinished)
+        assertEquals(0.42, afterFinish.progress, 0.0)
+    }
 }

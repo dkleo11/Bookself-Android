@@ -2406,12 +2406,6 @@ internal fun homeIndexBookAfter(book: Book, entry: HomeIndexEntry): Book {
     var updated = book
     val incomingProgress = if (entry.progress.isFinite()) entry.progress.coerceIn(0.0, 1.0) else null
     val opened = refSecondsFromIsoOrNull(entry.lastOpened)
-    if (opened != null && opened > (book.lastOpened ?: Double.NEGATIVE_INFINITY)) {
-        updated = updated.copy(
-            lastOpened = opened,
-            progress = incomingProgress ?: book.progress,
-        )
-    }
     val entryFinished = normalizedFinished(
         isFinished = entry.isFinished,
         progress = incomingProgress ?: 0.0,
@@ -2425,6 +2419,32 @@ internal fun homeIndexBookAfter(book: Book, entry: HomeIndexEntry): Book {
     val knownState = book.finishedUpdatedAt
         ?: book.lastOpened?.takeIf { book.isFinished }
         ?: Double.NEGATIVE_INFINITY
+    // P2-A（对齐 iOS `applyHomeIndex` 的 `entryHasNewerState`）：时间戳是整秒。取消
+    // （未读完条目）按整秒「不早于即赢」——同一秒内先写下已读完、随后取消，取消不能
+    // 被严格 `>` 判成「不更新」；完成条目仍要求整秒严格更晚，否则同一份旧完成条目
+    // 每轮合并都会重新反杀取消（同一事件重复到达永不尽头）。
+    val entryHasNewerState = stateStamp != null && if (entryFinished) {
+        finishBeatsCancel(stateStamp, knownState)
+    } else {
+        cancelNotStale(stateStamp, knownState)
+    }
+    // 1) 阅读位置：只接受比本机更晚打开的时间；进度只增不退（对齐 iOS `applyHomeIndex`）。
+    //    服务器记录（sidecar）才是进度的权威；home 镜像是各设备上报的合并结果，可能带着
+    //    旧进度——另一台设备刚读到的 66% 不能被旧的 2%（或仅打开过的 0%）打回，否则
+    //    每次 home 合并都会让卡片进度倒退，形成「同步后进度显示不对」的翻转。
+    //    例外：本机已读完、这条是「更晚的远端取消」且带着真实 <1 进度——取消的进度
+    //    必须落下来，不能被本机 100% 的权威挡掉。
+    if (opened != null && opened > (book.lastOpened ?: Double.NEGATIVE_INFINITY)) {
+        updated = updated.copy(lastOpened = opened)
+        if (incomingProgress != null) {
+            val cancelsLocalFinish = updated.isFinished &&
+                !entryFinished && entryHasNewerState && incomingProgress < 1.0
+            val hasAuthority = book.progress.isFinite() && book.progress > 0.0 && !cancelsLocalFinish
+            if (!hasAuthority || incomingProgress >= book.progress - 1e-9) {
+                updated = updated.copy(progress = incomingProgress)
+            }
+        }
+    }
     // 本机正在重新阅读（未读完、读到一半，且最后一次打开不早于这条记录）：另一台
     // 设备更早写下的「已读完」不能把本机打回 100%。与 iOS `keepsLocalResumeState`
     // 同口径，把本机状态时间抬到这条记录之后，真正更晚的远端完成状态仍能覆盖。
@@ -2433,7 +2453,7 @@ internal fun homeIndexBookAfter(book: Book, entry: HomeIndexEntry): Book {
         book.progress.isFinite() && book.progress > 0.0 && book.progress < 1.0 &&
         entryFinished && localOpened != null && opened != null &&
         localOpened >= opened
-    if (stateStamp != null && stateStamp > knownState) {
+    if (stateStamp != null && entryHasNewerState) {
         if (localResuming) {
             updated = updated.copy(finishedUpdatedAt = stateStamp + 1.0)
         } else if (updated.isFinished != entryFinished) {
@@ -2504,13 +2524,21 @@ internal fun shelfBookAfterRecord(book: Book, record: BookRecord): Book {
     var statusBook = book
     if (record.isCancelFact) {
         val stateEventAt = eventAt ?: writtenAt
-        if (knownState != null && (stateEventAt == null || stateEventAt <= knownState)) return book
+        // P2-A：取消侧按整秒「不早于即赢」——同一秒内先完成、随后取消，不能拿取消的
+        // 整秒时间（如 .000）去比本机带亚秒的状态时间（如 .750）而被判成陈旧。
+        if (knownState != null && (stateEventAt == null || !cancelNotStale(stateEventAt, knownState))) {
+            return book
+        }
         statusBook = statusBook.copy(
             isFinished = false,
             progressBeforeFinish = null,
             // 取消成为持久事实：用取消**事件**时间记录状态时间，绝不用同步时刻伪造，
-            // 否则另一台设备更晚的取消会被这条旧记录盖掉。
-            finishedUpdatedAt = if (stateEventAt != null && stateEventAt != knownState) {
+            // 否则另一台设备更晚的取消会被这条旧记录盖掉。只在取消事件整秒严格更晚时
+            // 推进：同一事件重复到达（整秒取消时间 vs 本机亚秒状态时间同秒）不能把
+            // 状态时间往回挪，那只会削弱后面旧 100% 记录的陈旧判定。
+            finishedUpdatedAt = if (stateEventAt != null &&
+                (knownState == null || finishBeatsCancel(stateEventAt, knownState))
+            ) {
                 stateEventAt
             } else {
                 statusBook.finishedUpdatedAt
@@ -2519,16 +2547,25 @@ internal fun shelfBookAfterRecord(book: Book, record: BookRecord): Book {
     }
 
     if (clamped >= 1.0 && !statusBook.isFinished && !record.isCancelFact && knownState != null &&
-        (eventAt == null || eventAt <= knownState)
+        (eventAt == null || !finishBeatsCancel(eventAt, knownState))
     ) {
         // 取消/完成之后才到达的旧 100%：此记录的进度与页码都是取消前的位置，丢弃。
         // 缺事件时间的 1.0 无法证明「比本机已知状态更新」，同样丢弃（P0）。
+        // 完成侧必须是整秒**严格更晚**：同秒并列判陈旧，取消赢（P2-A）。
         return statusBook
+    }
+    // P1-7（对齐 iOS `applyReadingRecord`）：已读完 + 非取消的 <1 记录只可能是别处
+    // 写下的**旧阅读位置**（另一台设备改了记录、Footnote/文案迁移刷新 mtime，都会让
+    // 记录晚于本机的完成事件到达）。直接写回就得到「50% + 已读完」的自相矛盾状态，
+    // 之后点「取消已读完」的恢复落点也基于这个错进度。完成状态只能由取消事实或 home
+    // 条目翻掉：没有取消标记的 0 / 50% 记录既不改进度也不改页码。
+    if (statusBook.isFinished && clamped < 1.0 && !record.isCancelFact) {
+        return book
     }
     val page = record.page?.coerceAtLeast(0) ?: statusBook.currentPage
     var updated = statusBook.copy(progress = clamped, currentPage = page)
     if (clamped >= 1.0 && !updated.isFinished &&
-        (knownState == null || (eventAt != null && eventAt > knownState))
+        (knownState == null || (eventAt != null && finishBeatsCancel(eventAt, knownState)))
     ) {
         updated = updated.copy(
             isFinished = true,
@@ -2599,6 +2636,32 @@ internal fun refSecondsFromIsoOrNull(value: String?): Double? {
     val offsetSeconds = RefDate.toMillis(0.0) / 1000.0
     return instant.epochSecond + instant.nano / 1_000_000_000.0 - offsetSeconds
 }
+
+/**
+ * 「已读完 / 取消」状态事件时间比较（对齐 iOS `SidecarStore.stateEventOrder`，P2-A）。
+ *
+ * 侧车记录与 home.json 的时间戳是 ISO-8601 **整秒**（无小数秒）；本机
+ * `finishedUpdatedAt` 是带亚秒的 `RefDate.now()`。比较前必须先压到同一精度，否则
+ * 「同一秒内先读完、随后取消」会拿服务器 `.000` 去比本机 `.750`，取消被判成
+ * 「不更新」而静默输掉。返回 -1（更早）/ 0（同一整秒）/ 1（更晚）。
+ */
+internal fun stateEventOrder(incoming: Double, known: Double): Int {
+    val a = kotlin.math.floor(incoming)
+    val b = kotlin.math.floor(known)
+    return when {
+        a < b -> -1
+        a > b -> 1
+        else -> 0
+    }
+}
+
+/** 取消事件是否整秒**不早于**已知完成状态时间（同一秒并列算取消赢，取消幂等）。 */
+internal fun cancelNotStale(cancelAt: Double, knownStateAt: Double): Boolean =
+    stateEventOrder(cancelAt, knownStateAt) >= 0
+
+/** 完成 / 取消事件是否整秒**严格更晚**于已知状态时间（完成侧同秒判陈旧，防止反复反杀）。 */
+internal fun finishBeatsCancel(eventAt: Double, knownStateAt: Double): Boolean =
+    stateEventOrder(eventAt, knownStateAt) > 0
 
 /**
  * 「打开书 / 写进度」的纯状态迁移，[LibraryRepository.markOpened] 使用：

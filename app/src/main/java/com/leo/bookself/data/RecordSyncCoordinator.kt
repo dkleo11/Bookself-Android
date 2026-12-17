@@ -609,6 +609,17 @@ class RecordSyncCoordinator internal constructor(
                         performAndHandle(book, toSync, null, fromQueue = true, automatic = true)
                     }
                 } catch (e: CancellationException) {
+                    // P2-2：等 bookLock 期间被取消不会进入 performAndHandle，取消兜底必须
+                    // 覆盖这段等待：仍在 IN_PROGRESS 时落回「未同步，稍后重试」再重抛。
+                    if (_ui.value[book.id]?.state == BookSyncState.IN_PROGRESS) {
+                        publish(
+                            book.id,
+                            RecordSyncUi(
+                                BookSyncState.NOT_SYNCED,
+                                reason = "同步被中断，进度已保存在本机，稍后重试",
+                            ),
+                        )
+                    }
                     throw e
                 } catch (e: Exception) {
                     val reason = e.message ?: e.javaClass.simpleName

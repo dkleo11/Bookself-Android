@@ -2498,7 +2498,14 @@ internal fun homeIndexBookAfter(book: Book, entry: HomeIndexEntry): Book {
     //    必须落下来，不能被本机 100% 的权威挡掉。
     if (opened != null && opened > (book.lastOpened ?: Double.NEGATIVE_INFINITY)) {
         updated = updated.copy(lastOpened = opened)
-        if (incomingProgress != null) {
+        // P1-1（对齐 iOS `applyHomeIndex` 的陈旧完成条目守卫）：陈旧完成条目（完成事件
+        // 不晚于本机已知状态、且本机已有状态时间）可以推进 lastOpened，但绝不能拿它的
+        // incomingProgress 覆盖本机进度——本机取消后（isFinished=false, progress=0/0.42）
+        // 同秒旧 100% 条目 lastOpened 更晚时，位置块曾先把 progress 写成 1.0，状态块
+        // 又因条目陈旧跳过，卡片经 normalizedFinished 重新显示「已读完」。
+        val staleFinishedEntry = entryFinished && !entryHasNewerState &&
+            knownState != Double.NEGATIVE_INFINITY
+        if (incomingProgress != null && !staleFinishedEntry) {
             val cancelsLocalFinish = updated.isFinished &&
                 !entryFinished && entryHasNewerState && incomingProgress < 1.0
             val hasAuthority = book.progress.isFinite() && book.progress > 0.0 && !cancelsLocalFinish
@@ -2626,7 +2633,9 @@ internal fun shelfBookAfterRecord(book: Book, record: BookRecord): Book {
     }
     val page = record.page?.coerceAtLeast(0) ?: statusBook.currentPage
     var updated = statusBook.copy(progress = clamped, currentPage = page)
-    if (clamped >= 1.0 && !updated.isFinished &&
+    // P2-1（对齐 iOS `LibraryStore.swift:805` 的 `!recordCancelled`）：取消事实 + 异常
+    // 的 progress=1.0 输入不能被完成归一再翻回「已读完」。
+    if (clamped >= 1.0 && !updated.isFinished && !record.isCancelFact &&
         (knownState == null || (eventAt != null && finishBeatsCancel(eventAt, knownState)))
     ) {
         updated = updated.copy(

@@ -997,4 +997,60 @@ class FinishedBadgeTest {
         assertFalse("同秒的旧完成条目不能把取消翻回已读完", afterFinish.isFinished)
         assertEquals(0.42, afterFinish.progress, 0.0)
     }
+
+    @Test
+    fun staleSameSecondFinishedHomeEntryWithNewerLastOpenedDoesNotRevertCancel() {
+        // P1-1：本机已取消（进度 0.42 或无快照恢复 0），home 里同秒旧 100% 条目的
+        // lastOpened 更晚。状态块正确判它陈旧，但位置块曾先把 progress 写成 1.0，
+        // 随后 normalizedFinished / progressText 又把卡片显示成「已读完」。
+        val finishStamp = refSeconds("2026-12-12T10:00:05Z") + 0.6
+        val cancelled = serverBook(
+            "s", "/s.epub", progress = 0.42, lastOpened = "2026-12-12T10:00:04Z",
+            isFinished = false,
+        ).copy(progressBeforeFinish = null, finishedUpdatedAt = finishStamp)
+        val staleFinish = entry(
+            "/s.epub", progress = 1.0, lastOpened = "2026-12-12T10:00:06Z",
+            updatedAt = "2026-12-12T10:00:05Z", isFinished = true,
+        )
+
+        val after = homeIndexBookAfter(cancelled, staleFinish)
+
+        assertFalse("同秒旧完成条目不能把取消翻回已读完", after.isFinished)
+        assertEquals("陈旧完成条目的进度不能覆盖取消后的位置", 0.42, after.progress, 0.0)
+        assertEquals("42%", after.progressText)
+        assertEquals(
+            "陈旧完成条目仍可推进最近打开时间",
+            refSeconds("2026-12-12T10:00:06Z"), after.lastOpened!!, 0.0,
+        )
+        assertEquals("状态时间不能被陈旧条目改写", finishStamp, after.finishedUpdatedAt!!, 0.0)
+
+        // 从 100% 取消且无有效快照 → 恢复 0：同样不能被旧 100% 条目写回 1.0。
+        val restoredZero = cancelled.copy(progress = 0.0)
+        val afterZero = homeIndexBookAfter(restoredZero, staleFinish)
+        assertFalse("恢复 0 的取消不能被旧 100% 条目翻回已读完", afterZero.isFinished)
+        assertEquals("恢复 0 的取消进度不能被写成 100%", 0.0, afterZero.progress, 0.0)
+    }
+
+    @Test
+    fun cancelRecordWithFullProgressStaysUnfinished() {
+        // P2-1（对齐 iOS `LibraryStore.swift:805` 的 `!recordCancelled`）：异常输入
+        // `cancelled=true` 且 `progress=1.0` 时，完成归一不得再把它翻回「已读完」。
+        val fresh = serverBook("c", "/c.epub", progress = 0.5, lastOpened = "2026-12-12T09:00:00Z")
+        val cancelAtFull = BookRecord(
+            bookKey = "k", relativePath = "/c.epub", title = "c",
+            progress = 1.0, page = 100,
+            updatedAt = "2026-12-12T10:00:06Z",
+            finishedChangedAt = "2026-12-12T10:00:05Z",
+            cancelled = true,
+        )
+
+        val after = shelfBookAfterRecord(fresh, cancelAtFull)
+
+        assertFalse("取消事实 + progress=1.0 不能被完成归一翻回已读完", after.isFinished)
+
+        // 本机已有更早状态时间（已知状态非空）同样不能被这条取消记录翻成已读完。
+        val earlierState = fresh.copy(finishedUpdatedAt = refSeconds("2026-12-12T10:00:02Z"))
+        val afterKnown = shelfBookAfterRecord(earlierState, cancelAtFull)
+        assertFalse("已知更早状态时取消记录仍必须保持未完成", afterKnown.isFinished)
+    }
 }

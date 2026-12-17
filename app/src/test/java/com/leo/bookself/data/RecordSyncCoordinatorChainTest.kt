@@ -2022,6 +2022,52 @@ class RecordSyncCoordinatorChainTest {
     }
 
     /**
+     * P2-2：worker 先 publish(IN_PROGRESS) 再等 bookLock；若在等锁期间被取消，
+     * 旧实现绕过 performAndHandle 的取消兜底，状态永久停在 IN_PROGRESS。
+     */
+    @Test
+    fun cancellationWhileWaitingForBookLockClearsInProgressInsteadOfStuckSpinner() = runBlocking {
+        val root = tempRoot()
+        val base = rec(0.66, 66, "2026-01-01T00:00:00Z")
+        seed(root, base, base)
+        val remote = MemoryRemote(base).apply { loadGate = CompletableDeferred() }
+        val modified = Instant.parse(base.updatedAt).toEpochMilli() + 10_000L
+        val job = SupervisorJob()
+        val scope = CoroutineScope(job + Dispatchers.Default)
+        val coordinator = coordinator(root, remote, modified = modified, scope = scope)
+        val b = book().copy(progress = 0.66)
+
+        // pullRecords 占住 bookLock 并挂在远端读上。
+        val pullScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val pull = pullScope.async { coordinator.pullRecords(listOf(b)) }
+        withTimeout(2_000) { remote.loadStarted.await() }
+
+        // enqueueSave 拉起 worker：它 publish(IN_PROGRESS) 后阻塞在 bookLock 等待上。
+        coordinator.enqueueSave(b, rec(0.7, 70, "2026-01-01T00:00:07Z"), flush = true)
+        withTimeout(2_000) {
+            while (coordinator.stateOf(b.id)?.state != BookSyncState.IN_PROGRESS) delay(5)
+        }
+        delay(50) // 让 worker 走到 bookLock.lock() 挂起（远端读仍被 loadGate 挂住）
+
+        job.cancel()
+        withTimeout(2_000) {
+            while (coordinator.stateOf(b.id)?.state == BookSyncState.IN_PROGRESS) delay(5)
+        }
+        val after = coordinator.stateOf(b.id)!!
+        assertEquals(
+            "等 bookLock 期间取消也必须收敛成 NOT_SYNCED，不能停在 IN_PROGRESS",
+            BookSyncState.NOT_SYNCED,
+            after.state,
+        )
+        assertTrue("原因要能提示稍后重试：${after.reason}", after.reason.orEmpty().contains("中断"))
+
+        pullScope.cancel()
+        remote.loadGate?.complete(Unit)
+        runCatching { withTimeout(2_000) { pull.await() } }
+        Unit
+    }
+
+    /**
      * `handle` 的书架回写回调抛错：旧实现从 handle 直接冒出 drain worker → 状态永远
      * IN_PROGRESS。修复后落 FAILED（不谎报 UP_TO_DATE），worker 被清掉可继续重试。
      */

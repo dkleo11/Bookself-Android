@@ -85,7 +85,6 @@ import com.leo.bookself.data.LibraryRepository
 import com.leo.bookself.data.RemoteState
 import com.leo.bookself.design.BooksTheme
 import com.leo.bookself.model.ServerSettingsStore
-import com.leo.bookself.services.SidecarStore
 import com.leo.bookself.services.SmbClient
 import com.leo.bookself.model.CacheLimitOption
 import com.leo.bookself.model.ServerSettings
@@ -314,7 +313,7 @@ fun SettingsScreen(
                 onActivate = { profile ->
                     settingsStore.activate(profile.profileID)
                     library.activeServerChanged()
-                    scope.launch { library.refreshRemoteLibrary() }
+                    library.startRefreshRemoteLibrary()
                     profiles = settingsStore.profiles
                     activeProfileID = settingsStore.activeProfileID
                     settings = settingsStore.settings
@@ -323,7 +322,7 @@ fun SettingsScreen(
                     settingsStore.deleteProfile(profile.profileID)
                     library.activeServerChanged()
                     if (settingsStore.activeProfileID != activeProfileID) {
-                        scope.launch { library.refreshRemoteLibrary() }
+                        library.startRefreshRemoteLibrary()
                     }
                     profiles = settingsStore.profiles
                     activeProfileID = settingsStore.activeProfileID
@@ -353,18 +352,10 @@ fun SettingsScreen(
                     val activeNow = settingsStore.activeProfileID == draft.profileID
                     if (activeNow) {
                         library.activeServerChanged()
-                        scope.launch {
-                            if (draft.isConfigured) {
-                                runCatching {
-                                    SidecarStore(
-                                        library.smb,
-                                        draft,
-                                        secret,
-                                    ).ensureContainer()
-                                }
-                            }
-                            library.refreshRemoteLibrary()
-                        }
+                        // 容器确保 + 列表刷新都在仓库 scope：保存后立刻离开设置页也不会取消（P2-5）。
+                        library.startRefreshRemoteLibrary(
+                            ensureContainerFor = if (draft.isConfigured) draft to secret else null,
+                        )
                     }
                     profiles = settingsStore.profiles
                     activeProfileID = settingsStore.activeProfileID
@@ -498,7 +489,7 @@ fun SettingsScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clickable(enabled = settings.isConfigured && !syncStatus.running) {
-                            scope.launch { library.fullSync() }
+                            library.startFullSync()
                         }
                         .padding(horizontal = 16.dp, vertical = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -580,7 +571,7 @@ fun SettingsScreen(
                                     profiles = settingsStore.profiles
                                     activeProfileID = settingsStore.activeProfileID
                                     settings = settingsStore.settings
-                                    scope.launch { library.refreshRemoteLibrary() }
+                                    library.startRefreshRemoteLibrary()
                                 }
                                 .padding(horizontal = 16.dp, vertical = 13.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -661,8 +652,9 @@ fun SettingsScreen(
                             .fillMaxWidth()
                             .clickable(enabled = remote !is RemoteState.Loading && !syncStatus.running) {
                                 // 与「立即同步」同一链路：刷新列表的同时推送/拉取记录、
-                                // 阅读计划、home.json 与收藏夹，不再只换列表。
-                                scope.launch { library.fullSync() }
+                                // 阅读计划、home.json 与收藏夹，不再只换列表；同样交给
+                                // 仓库长生命周期 scope，切 Tab / 旋转不会取消（P1-1）。
+                                library.startFullSync()
                             }
                             .padding(horizontal = 16.dp, vertical = 14.dp),
                         verticalAlignment = Alignment.CenterVertically,

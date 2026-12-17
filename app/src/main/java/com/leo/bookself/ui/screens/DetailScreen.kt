@@ -70,6 +70,21 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
+ * 详情页主按钮文案：完成状态一律读归一化后的 [Book.isFinishedResolved]（P1-2），
+ * 与 MetaRow 的 progressText 同口径，不再出现「已读完」文案配「继续阅读」按钮。
+ */
+internal fun detailActionTitle(book: Book, downloading: Boolean): String = when {
+    downloading -> "正在下载…"
+    book.isFinishedResolved -> "重新阅读"
+    book.progress > 0.0 -> "继续阅读"
+    else -> "阅读"
+}
+
+/** >85% 且按归一化口径尚未读完时才给「标记为已读完」收尾入口（P1-2）。 */
+internal fun shouldOfferMarkFinished(book: Book): Boolean =
+    !book.isFinishedResolved && book.progress > 0.85
+
+/**
  * 详情 — cover over a cover-tinted gradient, centred title, filled capsule
  * read button, blurb, metadata card, back + finished toggle header buttons.
  */
@@ -100,12 +115,7 @@ fun DetailScreen(
     val downloadStates by library.downloadStates.collectAsState()
     val downloadState = downloadStates[book.id] ?: LibraryRepository.DownloadState.IDLE
     val downloading = downloadState == LibraryRepository.DownloadState.RUNNING
-    val actionTitle = when {
-        downloading -> "正在下载…"
-        current.isFinished -> "重新阅读"
-        current.progress > 0.0 -> "继续阅读"
-        else -> "阅读"
-    }
+    val actionTitle = detailActionTitle(current, downloading)
     // 下载成功后本地立即放行阅读，不依赖 library 状态流是否恰好发射（封面未变时
     // StateFlow 会合并相等值，needsDownload 就永远不会重算）。
     val downloadError = if (downloadState == LibraryRepository.DownloadState.FAILED) {
@@ -257,9 +267,9 @@ fun DetailScreen(
                         fontWeight = FontWeight.SemiBold,
                     )
                 }
-                // 读到 >85% 还没标记时给一个收尾入口：点击走与头部勾选相同的
+                // 读到 >85% 还没（按归一化口径）读完时给一个收尾入口：点击走与头部勾选相同的
                 // toggleFinished，进度记为 100%，首页/详情随之显示「已读完」。
-                if (!current.isFinished && current.progress > 0.85) {
+                if (shouldOfferMarkFinished(current)) {
                     Column(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -379,16 +389,18 @@ fun DetailScreen(
                 onClick = onBack,
             )
             Spacer(Modifier.weight(1f))
-            val checkIcon = if (current.isFinished) {
+            // 完成状态统一读 isFinishedResolved，与 MetaRow 的 progressText 同口径（P1-2）。
+            val finished = current.isFinishedResolved
+            val checkIcon = if (finished) {
                 Icons.Filled.CheckCircle
             } else {
                 Icons.Outlined.CheckCircle
             }
             HeaderCircleButton(
                 icon = checkIcon,
-                contentDescription = if (current.isFinished) "标记为未读" else "标记已读完",
+                contentDescription = if (finished) "标记为未读" else "标记已读完",
                 onClick = { library.toggleFinished(current) },
-                tint = if (current.isFinished) {
+                tint = if (finished) {
                     BooksTheme.accent
                 } else {
                     MaterialTheme.colorScheme.onBackground

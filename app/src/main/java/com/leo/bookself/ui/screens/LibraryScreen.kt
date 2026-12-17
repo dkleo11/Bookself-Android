@@ -101,13 +101,14 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.floor
 
-private enum class ShelfFilter(val label: String) {
+/** 书库筛选：完成状态一律读归一化后的 [Book.isFinishedResolved]，与 progressText 同口径（P1-2）。 */
+internal enum class ShelfFilter(val label: String) {
     ALL("全部"), FINISHED("已读完"), UNFINISHED("未读完"), PDF("PDF"), EPUB("EPUB");
 
     fun matches(book: Book): Boolean = when (this) {
         ALL -> true
-        FINISHED -> book.isFinished
-        UNFINISHED -> !book.isFinished
+        FINISHED -> book.isFinishedResolved
+        UNFINISHED -> !book.isFinishedResolved
         PDF -> book.format == BookFormat.pdf
         EPUB -> book.format == BookFormat.epub
     }
@@ -161,6 +162,7 @@ fun LibraryScreen(
 
     // 阅读记录同步：状态图标 / 手动同步 / 失败与冲突弹窗。
     val syncUi by library.recordSync.collectAsState()
+    val syncStatus by library.syncStatus.collectAsState()
     var conflictPrompt by remember { mutableStateOf<Pair<Book, SyncConflict>?>(null) }
     var failurePrompt by remember { mutableStateOf<Triple<Book, String, Boolean>?>(null) }
     var conflictBusy by remember { mutableStateOf(false) }
@@ -452,7 +454,7 @@ fun LibraryScreen(
         if (usingServer && library.booksForCurrentServer(uiState.books).isEmpty() &&
             uiState.remote is RemoteState.Idle
         ) {
-            library.refreshRemoteLibrary()
+            library.startRefreshRemoteLibrary()
         }
     }
 
@@ -561,10 +563,13 @@ fun LibraryScreen(
                                     DropdownMenuItem(
                                         text = { Text("从服务器刷新书库", fontSize = 15.sp) },
                                         enabled = library.settingsStore.settings.isConfigured &&
-                                            uiState.remote !is RemoteState.Loading,
+                                            uiState.remote !is RemoteState.Loading &&
+                                            !syncStatus.running,
                                         onClick = {
                                             showImportMenu = false
-                                            scope.launch { library.refreshRemoteLibrary() }
+                                            // 与设置页同名入口一致：走仓库级全量同步，
+                                            // 并跑在仓库长生命周期 scope（P1-3 / P1-1）。
+                                            library.startFullSync()
                                         },
                                     )
                                     if (!library.settingsStore.settings.isConfigured) {

@@ -31,7 +31,6 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -58,7 +57,6 @@ import com.leo.bookself.ui.screens.PdfReaderScreen
 import com.leo.bookself.ui.screens.ReaderScreen
 import com.leo.bookself.ui.screens.SearchScreen
 import com.leo.bookself.ui.screens.SettingsScreen
-import kotlinx.coroutines.launch
 
 private data class Tab(val route: String, val label: String, val icon: ImageVector)
 
@@ -85,7 +83,6 @@ fun BookselfRoot(
             ?.takeIf { saved -> Tabs.any { it.route == saved } }
             ?: "home"
     }
-    val scope = rememberCoroutineScope()
     val backStack by nav.currentBackStackEntryAsState()
     val route = backStack?.destination?.route
     val showTabs = route == null || route in Tabs.map { it.route }
@@ -201,7 +198,7 @@ fun BookselfRoot(
                             val settings = repository.settingsStore.settings
                             repository.settingsStore.settings = settings.copy(folderPath = path)
                             nav.popBackStack()
-                            scope.launch { repository.refreshRemoteLibrary() }
+                            repository.startRefreshRemoteLibrary()
                         },
                     )
                 }

@@ -37,6 +37,7 @@ import org.junit.Test
 import java.io.File
 import java.nio.file.Files
 import java.time.Instant
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -188,6 +189,7 @@ class RecordSyncCoordinatorChainTest {
         touchMirror: ((File) -> Boolean)? = null,
         deleteLocal: (String) -> Unit = {},
         onApplied: ((String, BookRecord) -> Unit)? = null,
+        password: (ServerSettings) -> String = { "" },
     ): RecordSyncCoordinator {
         val runtime = RecordSyncRuntime(
             filesDir = root,
@@ -197,7 +199,7 @@ class RecordSyncCoordinatorChainTest {
             deleteLocal = deleteLocal,
             currentSettings = { settings },
             profiles = { listOf(settings) },
-            passwordFor = { "" },
+            passwordFor = password,
             smb = null,
             listEntries = { _, _, _ ->
                 if (modified == null) emptyList() else listOf(
@@ -1636,7 +1638,7 @@ class RecordSyncCoordinatorChainTest {
         val remoteRecord = rec(0.6553, 154, "2026-01-15T00:00:00Z")
         val remote = MemoryRemote(remoteRecord)
         var applied: BookRecord? = null
-        val coordinator = coordinator(root, remote) { _, record -> applied = record }
+        val coordinator = coordinator(root, remote, onApplied = { _, record -> applied = record })
 
         val outcome = coordinator.prepareOnOpen(book().copy(progress = 0.02))
 
@@ -1932,6 +1934,243 @@ class RecordSyncCoordinatorChainTest {
             "对方在窗口内加的书签不能丢（集合走并集）",
             1,
             remote.current.bookmarks.count { it.id == "bm-other" },
+        )
+    }
+
+    // ======================================= 同步状态收敛（IN_PROGRESS 不许永久残留）
+
+    /** 测试夹具：把协调器状态强制设成指定 RecordSyncUi（模拟历史遗留 / 竞态遗留的 IN_PROGRESS）。 */
+    private fun forceUiState(coordinator: RecordSyncCoordinator, bookId: String, ui: RecordSyncUi) {
+        val method = RecordSyncCoordinator::class.java.getDeclaredMethod(
+            "publish",
+            String::class.java,
+            RecordSyncUi::class.java,
+        )
+        method.isAccessible = true
+        method.invoke(coordinator, bookId, ui)
+    }
+
+    /**
+     * 未预期异常（例：加密配置读取 / 远端构造抛错）此前会直接从 `perform` 冒出 drain
+     * 协程：worker 死在 IN_PROGRESS、`workers` 仍留着已结束的 Job，之后这本书保存不再
+     * 拉起新 worker，pull 对账又把 IN_PROGRESS 当「同步器在跑」跳过 —— 卡片一直转圈且
+     * 进度永不再同步。修复后：落 FAILED 终态 + 清掉 worker，下一次保存可重新同步成功。
+     */
+    @Test
+    fun drainUnexpectedExceptionPublishesFailedAndCleansWorkerForNextSave() = runBlocking {
+        val root = tempRoot()
+        val remote = MemoryRemote(null)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        var broken = true
+        val applied = mutableListOf<Double>()
+        val coordinator = coordinator(
+            root,
+            remote,
+            scope = scope,
+            password = { if (broken) throw IllegalStateException("keystore unavailable") else "" },
+            onApplied = { _, record -> synchronized(applied) { applied += record.progress } },
+        )
+        val b = book()
+
+        coordinator.enqueueSave(b, rec(0.2, 2, "2026-01-01T00:00:02Z"), flush = true)
+        withTimeout(3_000) {
+            while (coordinator.stateOf(b.id)?.state != BookSyncState.FAILED) delay(5)
+        }
+        val failed = coordinator.stateOf(b.id)!!
+        assertTrue(
+            "异常原因必须写进可见状态：${failed.reason}",
+            failed.reason.orEmpty().contains("keystore unavailable"),
+        )
+        assertTrue("本机镜像已落盘，远端装配失败不能丢这一页", 0.2 == readMirror(root)!!.progress)
+
+        broken = false
+        coordinator.enqueueSave(b, rec(0.9, 9, "2026-01-01T00:00:09Z"), flush = true)
+        withTimeout(3_000) {
+            while (coordinator.stateOf(b.id)?.state != BookSyncState.UP_TO_DATE) delay(5)
+        }
+        assertEquals("worker 必须被清掉，下一次保存能重新拉起并推上去", 0.9, remote.current?.progress ?: 0.0, 0.0)
+        assertEquals(0.9, synchronized(applied) { applied.last() }, 0.0)
+        scope.cancel()
+    }
+
+    /**
+     * 协程取消（作用域关闭）不是同步失败：worker 被取消后状态必须从 IN_PROGRESS 落到
+     * 「未同步，稍后重试」，不能留在转圈态。旧实现没有 finally，取消后 IN_PROGRESS 永久残留。
+     */
+    @Test
+    fun drainCancellationClearsInProgressInsteadOfStuckSpinner() = runBlocking {
+        val root = tempRoot()
+        val remote = MemoryRemote(null).apply { loadGate = CompletableDeferred() }
+        val job = SupervisorJob()
+        val scope = CoroutineScope(job + Dispatchers.Default)
+        val coordinator = coordinator(root, remote, scope = scope)
+        val b = book()
+
+        coordinator.enqueueSave(b, rec(0.2, 2, "2026-01-01T00:00:02Z"), flush = true)
+        withTimeout(2_000) { remote.loadStarted.await() }
+        withTimeout(2_000) {
+            while (coordinator.stateOf(b.id)?.state != BookSyncState.IN_PROGRESS) delay(5)
+        }
+
+        job.cancel()
+        withTimeout(2_000) {
+            while (coordinator.stateOf(b.id)?.state == BookSyncState.IN_PROGRESS) delay(5)
+        }
+        val after = coordinator.stateOf(b.id)!!
+        assertEquals(BookSyncState.NOT_SYNCED, after.state)
+        assertTrue("原因要能提示稍后重试：${after.reason}", after.reason.orEmpty().contains("中断"))
+    }
+
+    /**
+     * P2-2：worker 先 publish(IN_PROGRESS) 再等 bookLock；若在等锁期间被取消，
+     * 旧实现绕过 performAndHandle 的取消兜底，状态永久停在 IN_PROGRESS。
+     */
+    @Test
+    fun cancellationWhileWaitingForBookLockClearsInProgressInsteadOfStuckSpinner() = runBlocking {
+        val root = tempRoot()
+        val base = rec(0.66, 66, "2026-01-01T00:00:00Z")
+        seed(root, base, base)
+        val remote = MemoryRemote(base).apply { loadGate = CompletableDeferred() }
+        val modified = Instant.parse(base.updatedAt).toEpochMilli() + 10_000L
+        val job = SupervisorJob()
+        val scope = CoroutineScope(job + Dispatchers.Default)
+        val coordinator = coordinator(root, remote, modified = modified, scope = scope)
+        val b = book().copy(progress = 0.66)
+
+        // pullRecords 占住 bookLock 并挂在远端读上。
+        val pullScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val pull = pullScope.async { coordinator.pullRecords(listOf(b)) }
+        withTimeout(2_000) { remote.loadStarted.await() }
+
+        // enqueueSave 拉起 worker：它 publish(IN_PROGRESS) 后阻塞在 bookLock 等待上。
+        coordinator.enqueueSave(b, rec(0.7, 70, "2026-01-01T00:00:07Z"), flush = true)
+        withTimeout(2_000) {
+            while (coordinator.stateOf(b.id)?.state != BookSyncState.IN_PROGRESS) delay(5)
+        }
+        delay(50) // 让 worker 走到 bookLock.lock() 挂起（远端读仍被 loadGate 挂住）
+
+        job.cancel()
+        withTimeout(2_000) {
+            while (coordinator.stateOf(b.id)?.state == BookSyncState.IN_PROGRESS) delay(5)
+        }
+        val after = coordinator.stateOf(b.id)!!
+        assertEquals(
+            "等 bookLock 期间取消也必须收敛成 NOT_SYNCED，不能停在 IN_PROGRESS",
+            BookSyncState.NOT_SYNCED,
+            after.state,
+        )
+        assertTrue("原因要能提示稍后重试：${after.reason}", after.reason.orEmpty().contains("中断"))
+
+        pullScope.cancel()
+        remote.loadGate?.complete(Unit)
+        runCatching { withTimeout(2_000) { pull.await() } }
+        Unit
+    }
+
+    /**
+     * `handle` 的书架回写回调抛错：旧实现从 handle 直接冒出 drain worker → 状态永远
+     * IN_PROGRESS。修复后落 FAILED（不谎报 UP_TO_DATE），worker 被清掉可继续重试。
+     */
+    @Test
+    fun drainOnAppliedFailurePublishesFailedInsteadOfStuckInProgress() = runBlocking {
+        val root = tempRoot()
+        val remote = MemoryRemote(null)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val attempts = AtomicInteger(0)
+        val coordinator = coordinator(root, remote, scope = scope, onApplied = { _, _ ->
+            attempts.incrementAndGet()
+            throw IllegalStateException("shelf write failed")
+        })
+        val b = book()
+
+        coordinator.enqueueSave(b, rec(0.3, 3, "2026-01-01T00:00:03Z"), flush = true)
+        withTimeout(3_000) {
+            while (coordinator.stateOf(b.id)?.state != BookSyncState.FAILED) delay(5)
+        }
+        val failed = coordinator.stateOf(b.id)!!
+        assertTrue("原因要指明回写书架失败：${failed.reason}", failed.reason.orEmpty().contains("回写书架失败"))
+        assertEquals("远端已写入的记录必须保留", 0.3, remote.current?.progress ?: 0.0, 0.0)
+
+        coordinator.enqueueSave(b, rec(0.5, 5, "2026-01-01T00:00:05Z"), flush = true)
+        withTimeout(3_000) { while (attempts.get() < 2) delay(5) }
+        scope.cancel()
+    }
+
+    /**
+     * `syncNow`（手动同步 / 推送扫描入口）遇到 `perform` 外层的未预期异常时，旧实现
+     * 直接把异常抛给调用方（UI 协程崩溃、状态不收敛）；修复后返回 `SyncOutcome.Failed`
+     * 并把状态落成 FAILED。
+     */
+    @Test
+    fun syncNowUnexpectedExceptionReturnsFailedInsteadOfThrowing() = runBlocking {
+        val root = tempRoot()
+        val remote = MemoryRemote(null)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val coordinator = coordinator(
+            root,
+            remote,
+            scope = scope,
+            password = { throw IllegalStateException("keystore unavailable") },
+        )
+        val b = book()
+
+        val outcome = coordinator.syncNow(b)
+
+        assertTrue("未预期异常必须收敛成 SyncOutcome.Failed", outcome is SyncOutcome.Failed)
+        val ui = coordinator.stateOf(b.id)!!
+        assertEquals(BookSyncState.FAILED, ui.state)
+        assertTrue(ui.reason.orEmpty().contains("keystore unavailable"))
+        scope.cancel()
+    }
+
+    /**
+     * pull 对账不能永远跳过 IN_PROGRESS：没有存活 worker 的 IN_PROGRESS 是 worker 异常 /
+     * 取消退出后的遗留转圈态，必须按磁盘证据重算（这里镜像==基线 → UP_TO_DATE）。
+     */
+    @Test
+    fun pullRecordsReconcileHealsStaleInProgressWithoutWorker() = runBlocking {
+        val root = tempRoot()
+        val base = rec(0.66, 66, "2026-01-01T00:00:00Z")
+        seed(root, base, base)
+        val modified = Instant.parse(base.updatedAt).toEpochMilli()
+        val remote = MemoryRemote(base)
+        val coordinator = coordinator(root, remote, modified = modified)
+        val b = book().copy(progress = 0.66)
+
+        forceUiState(coordinator, b.id, RecordSyncUi(BookSyncState.IN_PROGRESS))
+        val pull = coordinator.pullRecords(listOf(b))
+
+        assertEquals(0, pull.pulled)
+        assertEquals(
+            "无 worker 的 IN_PROGRESS 必须被对账收敛成终态，不能一直转圈",
+            BookSyncState.UP_TO_DATE,
+            coordinator.stateOf(b.id)?.state,
+        )
+    }
+
+    /**
+     * 冷启动 `seed` 只允许保留「有存活 worker」的 IN_PROGRESS：旧实现无条件保留
+     * IN_PROGRESS，若 worker 已死（异常 / 取消），种子扫描不会清掉它 → 永久转圈。
+     */
+    @Test
+    fun seedDoesNotKeepStaleInProgressWithoutWorker() = runBlocking {
+        val root = tempRoot()
+        val mirror = rec(0.42, 42, "2026-01-01T00:00:00Z")
+        seed(root, base = null, mirror = mirror)
+        val remote = MemoryRemote(null)
+        val coordinator = coordinator(root, remote)
+        val b = book()
+
+        forceUiState(coordinator, b.id, RecordSyncUi(BookSyncState.IN_PROGRESS))
+        coordinator.seed(listOf(b))
+        withTimeout(2_000) {
+            while (coordinator.stateOf(b.id)?.state == BookSyncState.IN_PROGRESS) delay(5)
+        }
+
+        assertEquals(
+            "没有存活 worker 的 IN_PROGRESS 必须按磁盘证据重算成未同步",
+            BookSyncState.NOT_SYNCED,
+            coordinator.stateOf(b.id)?.state,
         )
     }
 }

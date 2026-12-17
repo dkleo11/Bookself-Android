@@ -43,7 +43,7 @@ import com.leo.bookself.services.ConflictChoice
 import com.leo.bookself.services.SyncConflict
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
-import kotlin.math.roundToInt
+import kotlin.math.floor
 
 /**
  * 阅读记录同步的 UI 部件（书库卡片 / 阅读器共用）：
@@ -62,11 +62,23 @@ fun syncMomentText(iso: String): String {
     return runCatching { SyncMomentFormat.format(instant) }.getOrDefault(iso)
 }
 
-/** 「已读 50% · 第 12 页」；页码缺失时只显示百分比。 */
+/**
+ * 冲突弹窗里的进度文案（P2-9）：与主 UI [Book.progressText] 同口径。
+ *  - 非有限 / <=0 → 「未读」；
+ *  - >= 100% → 「已读完」，不再显示「已读 100%」；
+ *  - 0 < progress < 1 → 「已读 N%」（四舍五入用 floor(x * 100 + 0.5)，0.5 进位；
+ *    不足半个百分点显示「<1%」），有页码时追加「 · 第 N 页」。
+ */
 fun syncProgressText(record: BookRecord): String {
-    val percent = (record.progress.coerceIn(0.0, 1.0) * 100).roundToInt()
+    val progress = record.progress
+    if (!progress.isFinite()) return "未读"
+    if (progress >= 1.0) return "已读完"
+    val clamped = progress.coerceIn(0.0, 1.0)
+    if (clamped <= 0.0) return "未读"
+    val percent = floor(clamped * 100 + 0.5).toInt()
+    val percentText = if (percent <= 0) "<1%" else "$percent%"
     val page = record.page
-    return if (page == null) "已读 $percent%" else "已读 $percent% · 第 $page 页"
+    return if (page == null) "已读 $percentText" else "已读 $percentText · 第 $page 页"
 }
 
 fun syncSourceText(record: BookRecord): String =

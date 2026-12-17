@@ -564,47 +564,129 @@ class RecordSyncCoordinator internal constructor(
     }
 
     private suspend fun drain(book: Book, wakeup: Channel<Unit>) {
-        while (true) {
-            val snapshot = synchronized(guard) {
-                Triple(queued.containsKey(book.id), book.id in flushNow, queued[book.id])
-            }
-            val (hasWork, immediate, current) = snapshot
-            if (!hasWork) {
-                // 收尾时再查一次，避免「判空」与「入队」之间丢记录。
-                val finished = synchronized(guard) {
-                    if (queued.containsKey(book.id)) false
-                    else {
-                        workers.remove(book.id)
-                        debounceSignals.remove(book.id)
-                        // P1-4：bookLock 不能在这里移除 —— pullRecords / 退出 flush 与
-                        // drain 是并发调用方，删掉 map 条目后同一本书会存在两把不同的
-                        // Mutex，串行化失效（旧代码正是这样产生「带外写互相覆盖」）。
-                        // 条目数上限就是书架里同步书的数量，可以接受。
-                        true
-                    }
+        try {
+            while (true) {
+                val snapshot = synchronized(guard) {
+                    Triple(queued.containsKey(book.id), book.id in flushNow, queued[book.id])
                 }
-                if (finished) return
-                continue
+                val (hasWork, immediate, current) = snapshot
+                if (!hasWork) {
+                    // 收尾时再查一次，避免「判空」与「入队」之间丢记录。
+                    val finished = synchronized(guard) {
+                        if (queued.containsKey(book.id)) false
+                        else {
+                            workers.remove(book.id)
+                            debounceSignals.remove(book.id)
+                            // P1-4：bookLock 不能在这里移除 —— pullRecords / 退出 flush 与
+                            // drain 是并发调用方，删掉 map 条目后同一本书会存在两把不同的
+                            // Mutex，串行化失效（旧代码正是这样产生「带外写互相覆盖」）。
+                            // 条目数上限就是书架里同步书的数量，可以接受。
+                            true
+                        }
+                    }
+                    if (finished) return
+                    continue
+                }
+                if (!immediate) {
+                    // 防抖等待可被 flush 打断：醒来后下一轮会看到 flushNow，立即同步。
+                    withTimeoutOrNull(DEBOUNCE_MS) { wakeup.receive() }
+                }
+                val toSync = synchronized(guard) {
+                    val latest = queued.remove(book.id) ?: current
+                    flushNow.remove(book.id)
+                    latest
+                } ?: continue
+                publish(book.id, RecordSyncUi(BookSyncState.IN_PROGRESS))
+                // P1-2：handle 必须与 perform 同一把 bookLock（与 syncNow 一致）。它在
+                // Conflict 分支会写 pending、在镜像写回失败时置失败位；锁外执行时，
+                // 与 pullRecords / 下一轮 perform 的「读 mirror → 改写」交叉，两边都可能
+                // 用自己那份过期快照覆盖对方。
+                //
+                // 状态收敛：performAndHandle 把未预期异常落成 FAILED 终态、取消落回
+                // NOT_SYNCED；这里再兜一层，绝不让 worker 无声死在 IN_PROGRESS。
+                try {
+                    bookLock(book.id).withLock {
+                        performAndHandle(book, toSync, null, fromQueue = true, automatic = true)
+                    }
+                } catch (e: CancellationException) {
+                    // P2-2：等 bookLock 期间被取消不会进入 performAndHandle，取消兜底必须
+                    // 覆盖这段等待：仍在 IN_PROGRESS 时落回「未同步，稍后重试」再重抛。
+                    if (_ui.value[book.id]?.state == BookSyncState.IN_PROGRESS) {
+                        publish(
+                            book.id,
+                            RecordSyncUi(
+                                BookSyncState.NOT_SYNCED,
+                                reason = "同步被中断，进度已保存在本机，稍后重试",
+                            ),
+                        )
+                    }
+                    throw e
+                } catch (e: Exception) {
+                    val reason = e.message ?: e.javaClass.simpleName
+                    runtime.logE("阅读记录同步 worker 异常（${book.title}）：$reason", e)
+                    if (_ui.value[book.id]?.state == BookSyncState.IN_PROGRESS) {
+                        publish(
+                            book.id,
+                            RecordSyncUi(BookSyncState.FAILED, reason = "同步异常：$reason"),
+                        )
+                    }
+                    runCatching { markFailure(book.id) }
+                }
             }
-            if (!immediate) {
-                // 防抖等待可被 flush 打断：醒来后下一轮会看到 flushNow，立即同步。
-                withTimeoutOrNull(DEBOUNCE_MS) { wakeup.receive() }
-            }
-            val toSync = synchronized(guard) {
-                val latest = queued.remove(book.id) ?: current
-                flushNow.remove(book.id)
-                latest
-            } ?: continue
-            publish(book.id, RecordSyncUi(BookSyncState.IN_PROGRESS))
-            // P1-2：handle 必须与 perform 同一把 bookLock（与 syncNow 一致）。它在
-            // Conflict 分支会写 pending、在镜像写回失败时置失败位；锁外执行时，
-            // 与 pullRecords / 下一轮 perform 的「读 mirror → 改写」交叉，两边都可能
-            // 用自己那份过期快照覆盖对方。
-            bookLock(book.id).withLock {
-                val (namespace, outcome) = perform(book, toSync, null, fromQueue = true)
-                handle(book, namespace, outcome, automatic = true)
+        } finally {
+            // 异常 / 取消退出时 worker 还留在 `workers` 里 → 这本书以后再也不会有新
+            // worker（enqueueSave 看到非空就不再拉起），对账也会把 IN_PROGRESS 当
+            // 「同步器在跑」跳过。只清自己这一代：按每代唯一的 wakeup Channel 识别，
+            // 避免误删刚接手的新 worker。
+            synchronized(guard) {
+                if (debounceSignals[book.id] === wakeup) {
+                    workers.remove(book.id)
+                    debounceSignals.remove(book.id)
+                }
             }
         }
+    }
+
+    /**
+     * `perform + handle` 在 bookLock 内的统一收口（drain / syncNow 共用）。
+     *
+     * 同步状态机必须永远收敛到终态：未预期异常（例如读取加密配置失败、远端构造失败、
+     * 回写书架回调抛错）若直接从 drain 协程抛出，worker 会死在 IN_PROGRESS 且
+     * `workers` 还留着已结束的 Job → 之后这本书保存不再入队、pull 对账跳过 IN_PROGRESS，
+     * 卡片一直转圈、进度也不再同步。这里把异常落成 FAILED 终态并把结果交回调用方。
+     *
+     * 协程取消（作用域关闭）不是同步失败：不写 pending / 不打失败标记，只把仍在
+     * IN_PROGRESS 的条目落回「未同步，稍后重试」后原样抛出，让 worker finally 清掉表项。
+     */
+    private suspend fun performAndHandle(
+        book: Book,
+        local: BookRecord,
+        choice: ConflictChoice?,
+        fromQueue: Boolean,
+        automatic: Boolean,
+    ): SyncOutcome = try {
+        val (namespace, outcome) = perform(book, local, choice, fromQueue)
+        handle(book, namespace, outcome, automatic)
+        outcome
+    } catch (e: CancellationException) {
+        if (_ui.value[book.id]?.state == BookSyncState.IN_PROGRESS) {
+            publish(
+                book.id,
+                RecordSyncUi(
+                    BookSyncState.NOT_SYNCED,
+                    reason = "同步被中断，进度已保存在本机，稍后重试",
+                ),
+            )
+        }
+        throw e
+    } catch (e: Exception) {
+        val reason = e.message ?: e.javaClass.simpleName
+        runtime.logE("阅读记录同步异常（${book.title}）：$reason", e)
+        publish(book.id, RecordSyncUi(BookSyncState.FAILED, reason = "同步异常：$reason"))
+        runCatching { markFailure(book.id) }.onFailure {
+            runtime.logW("写入同步失败标记失败（${book.title}）：${it.message}", it)
+        }
+        SyncOutcome.Failed(reason)
     }
 
     // --------------------------------------------------------- manual sync
@@ -630,9 +712,13 @@ class RecordSyncCoordinator internal constructor(
                     queuedLatest ?: localMirror(book) ?: pendingConflict?.local
                         ?: baselineRecord(book) ?: stubRecord(book)
                 }
-                val (namespace, outcome) = perform(book, localRecord, choice, fromQueue = queuedLatest != null)
-                handle(book, namespace, outcome, automatic)
-                outcome
+                performAndHandle(
+                    book,
+                    localRecord,
+                    choice,
+                    fromQueue = queuedLatest != null,
+                    automatic = automatic,
+                )
             }
         }
         return deferred.await()
@@ -1280,15 +1366,16 @@ class RecordSyncCoordinator internal constructor(
                 if (!isSyncable(book)) continue
                 val key = keyFor(book) ?: continue
                 val current = _ui.value[book.id]?.state
-                if (current == BookSyncState.CONFLICT ||
-                    current == BookSyncState.IN_PROGRESS ||
-                    book.id in unconfirmedBookIds
-                ) {
+                if (current == BookSyncState.CONFLICT || book.id in unconfirmedBookIds) {
                     continue
                 }
                 // 正在跑的 worker：它自己会发布 IN_PROGRESS → 最终状态，对账此时下结论
                 // 会把刚推完的书短暂打回「未同步」。
                 if (synchronized(guard) { workers.containsKey(book.id) }) continue
+                // 没有活着的 worker 却停在 IN_PROGRESS：worker 异常 / 取消退出后遗留的
+                // 转圈状态。不能按旧实现那样把 IN_PROGRESS 一律当「同步器在跑」跳过，
+                // 否则它会永远留在卡片上；继续按下面的磁盘证据重新定状态（一致 →
+                // UP_TO_DATE / 无记录 → 移除 / 有待推改动 → NOT_SYNCED）。
                 val pending = runCatching { meta.readPending(key) }.getOrNull()
                 val queuedNow = synchronized(guard) { queued.containsKey(book.id) }
                 if (pending != null || queuedNow) {
@@ -1359,11 +1446,12 @@ class RecordSyncCoordinator internal constructor(
             // 以磁盘上的命名空间为准重建状态：切换服务器/目录后旧书不再残留图标。
             // 只允许覆盖比扫描起点旧的条目：扫描期间刚同步完并发布的状态优先。
             val liveIds = books.mapTo(HashSet()) { it.id }
+            val activeWorkers = synchronized(guard) { workers.keys.toSet() }
             _ui.update { current ->
                 val keepNewer = current.filterKeys { id ->
                     id in liveIds && (
                         (stateRevs[id] ?: 0L) > startRev ||
-                            current[id]?.state == BookSyncState.IN_PROGRESS
+                            (id in activeWorkers && current[id]?.state == BookSyncState.IN_PROGRESS)
                         )
                 }
                 seeded + keepNewer
@@ -1532,9 +1620,27 @@ class RecordSyncCoordinator internal constructor(
             is SyncOutcome.Synchronized -> {
                 // P1-2：镜像写回已由 [perform] 在 bookLock + 写入代次内完成。这里不再写：
                 // 锁外重写会把「SMB 往返期间用户又翻到的那一页」覆盖成过期快照。
-                onApplied(book.id, outcome.record)
-                clearFailure(book.id)
-                publish(book.id, RecordSyncUi(BookSyncState.UP_TO_DATE))
+                //
+                // 回写书架回调不允许把状态机带崩：旧实现直接调用，回调抛错会让 drain
+                // worker 死在 IN_PROGRESS（且 workers 表残留已结束 Job → 再也不重试）。
+                // 失败时如实落 FAILED 终态并打失败标记，不谎报 UP_TO_DATE。
+                val applied = runCatching { onApplied(book.id, outcome.record) }
+                if (applied.isFailure) {
+                    val error = applied.exceptionOrNull()
+                    val reason = error?.message ?: error?.javaClass?.simpleName ?: "未知错误"
+                    runtime.logW("同步成功但回写书架失败：$reason", error)
+                    runCatching { markFailure(book.id) }
+                    publish(
+                        book.id,
+                        RecordSyncUi(
+                            BookSyncState.FAILED,
+                            reason = "同步成功但回写书架失败：$reason",
+                        ),
+                    )
+                } else {
+                    clearFailure(book.id)
+                    publish(book.id, RecordSyncUi(BookSyncState.UP_TO_DATE))
+                }
             }
             is SyncOutcome.Conflict -> {
                 // 自动路径（阅读器保存 / 重试 / 前台同步）不能弹面板：把本机这一份

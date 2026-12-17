@@ -213,6 +213,13 @@ fun EmptyShelf(
 }
 
 /**
+ * 「更多」菜单的完成切换文案：与卡片 progressText / 筛选同口径，
+ * 一律读归一化后的 [Book.isFinishedResolved]（P1-2）。
+ */
+internal fun toggleFinishedMenuLabel(book: Book): String =
+    if (book.isFinishedResolved) "标记为未读" else "标记已读完"
+
+/**
  * Ellipsis button with the only implemented shelf action — toggling the
  * finished flag. No "remove from library" entry: that operation does not exist.
  * 服务器书额外显示「同步阅读记录 / 重试同步 / 处理进度冲突」，`extraMenu` 供书库
@@ -254,7 +261,7 @@ fun BookOverflowMenu(
         }
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             DropdownMenuItem(
-                text = { Text(if (book.isFinished) "标记为未读" else "标记已读完") },
+                text = { Text(toggleFinishedMenuLabel(book)) },
                 onClick = {
                     expanded = false
                     onToggleFinished(book)

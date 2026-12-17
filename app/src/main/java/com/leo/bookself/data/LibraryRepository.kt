@@ -140,6 +140,43 @@ data class LibraryUiState(
 )
 
 /**
+ * 全量同步被取消时写进 [SyncStatus.lastSummary] 的摘要（P1-1）。
+ * 明确告诉用户这次没有完成，而不是把半成品计数冒充成功摘要。
+ */
+internal const val SYNC_CANCELLED_SUMMARY = "同步已取消"
+
+/**
+ * 「立即同步」收尾后的同步状态（P1-1）：
+ *  - 正常完成 / 普通异常：记录本次完成时间与摘要；
+ *  - 被取消：保留上次成功时间（不更新 lastSyncAt），摘要写「同步已取消」。
+ */
+internal fun fullSyncStatusAfter(
+    current: SyncStatus,
+    report: FullSyncReport,
+    cancelled: Boolean,
+    finishedAt: Long,
+): SyncStatus = if (cancelled) {
+    current.copy(running = false, lastSummary = SYNC_CANCELLED_SUMMARY)
+} else {
+    current.copy(
+        running = false,
+        lastSyncAt = finishedAt,
+        lastSummary = report.summary,
+    )
+}
+
+/**
+ * 「立即同步」收尾要写入 SharedPreferences 的 (lastSyncAt, lastSummary)（P1-1）。
+ * 取消时返回 null 时间表示不覆盖上次成功时间，只持久化取消摘要。
+ */
+internal fun fullSyncPrefsAfter(
+    cancelled: Boolean,
+    report: FullSyncReport,
+    finishedAt: Long,
+): Pair<Long?, String> =
+    if (cancelled) null to SYNC_CANCELLED_SUMMARY else finishedAt to report.summary
+
+/**
  * Single source of truth for the shelf. Owns all services so the UI layer only
  * talks to this class (and to ServerSettingsStore/BookCache/ReadingPlan).
  */
@@ -1192,6 +1229,22 @@ class LibraryRepository(val context: Context) {
         }
     }
 
+    /**
+     * 页面触发的服务器书库刷新：跑在仓库的长生命周期 scope 上，
+     * 切 Tab / 旋转 / 离开设置页都不会取消（P2-5）。
+     * [ensureContainerFor] 非空时先尽力确保服务器上的 `.bookself` 容器存在，再刷新列表。
+     */
+    fun startRefreshRemoteLibrary(ensureContainerFor: Pair<ServerSettings, String>? = null) {
+        scope.launch {
+            ensureContainerFor?.let { (settings, password) ->
+                if (settings.isConfigured) {
+                    runCatching { SidecarStore(smb, settings, password).ensureContainer() }
+                }
+            }
+            refreshRemoteLibrary()
+        }
+    }
+
     /** Merge-not-replace: only the server group is rebuilt; local books stay. */
     suspend fun refreshRemoteLibrary() {
         if (!settingsStore.settings.isConfigured) {
@@ -1372,11 +1425,21 @@ class LibraryRepository(val context: Context) {
     }
 
     /**
+     * 页面触发的「立即同步」：由仓库长生命周期 scope 启动（P1-1），
+     * 设置页切 Tab / 旋转只取消组合，不会取消正在跑的全量同步。
+     */
+    fun startFullSync() {
+        scope.launch { fullSync() }
+    }
+
+    /**
      * 「立即同步」：刷新服务器书库 → 推本机待重试记录 → 阅读计划 → home.json →
      * 拉服务器记录（全量）→ 读取收藏夹。任何一步失败都不阻断后面的步骤，
      * 结果写进 [syncStatus] 供设置页显示。
      *
      * 同一时刻只允许一次；重复点击立即返回「正在同步，请稍候」，不排队。
+     * 被取消时（例如仓库 scope 随进程销毁）摘要写「同步已取消」且不更新
+     * lastSyncAt，半成品不得冒充一次成功同步。
      */
     suspend fun fullSync(): FullSyncReport {
         val report = FullSyncReport()
@@ -1386,9 +1449,11 @@ class LibraryRepository(val context: Context) {
             return report
         }
         _syncStatus.update { it.copy(running = true) }
+        var cancelled = false
         try {
             performFullSync(report)
         } catch (e: CancellationException) {
+            cancelled = true
             throw e
         } catch (e: Exception) {
             if (report.libraryError == null) {
@@ -1396,17 +1461,14 @@ class LibraryRepository(val context: Context) {
             }
         } finally {
             report.finishedAt = System.currentTimeMillis()
-            _syncStatus.update {
-                it.copy(
-                    running = false,
-                    lastSyncAt = report.finishedAt,
-                    lastSummary = report.summary,
-                )
+            _syncStatus.update { current ->
+                fullSyncStatusAfter(current, report, cancelled, report.finishedAt)
             }
-            prefs.edit()
-                .putLong(KEY_LAST_SYNC_AT, report.finishedAt)
-                .putString(KEY_LAST_SYNC_SUMMARY, report.summary)
-                .apply()
+            val (lastSyncAt, lastSummary) =
+                fullSyncPrefsAfter(cancelled, report, report.finishedAt)
+            val editor = prefs.edit().putString(KEY_LAST_SYNC_SUMMARY, lastSummary)
+            if (lastSyncAt != null) editor.putLong(KEY_LAST_SYNC_AT, lastSyncAt)
+            editor.apply()
             syncRunMutex.unlock()
         }
         return report

@@ -1047,10 +1047,73 @@ class FinishedBadgeTest {
         val after = shelfBookAfterRecord(fresh, cancelAtFull)
 
         assertFalse("取消事实 + progress=1.0 不能被完成归一翻回已读完", after.isFinished)
+        assertTrue("取消事实 + progress=1.0 必须恢复 <1 进度", after.progress < 1.0)
+        assertEquals("无有效快照时回退到取消前进度", 0.5, after.progress, 0.0)
+        assertFalse("取消事实不能被 isFinishedResolved 判成已读完", after.isFinishedResolved)
+        assertNotEquals("取消事实的进度文案不能是已读完", "已读完", after.progressText)
+        assertFalse(
+            "载入归一后也不能翻回已读完",
+            normalizeShelfFinished(listOf(after))[0].isFinished,
+        )
 
         // 本机已有更早状态时间（已知状态非空）同样不能被这条取消记录翻成已读完。
         val earlierState = fresh.copy(finishedUpdatedAt = refSeconds("2026-12-12T10:00:02Z"))
         val afterKnown = shelfBookAfterRecord(earlierState, cancelAtFull)
         assertFalse("已知更早状态时取消记录仍必须保持未完成", afterKnown.isFinished)
+        assertTrue("已知更早状态时必须恢复 <1 进度", afterKnown.progress < 1.0)
+        assertFalse("已知更早状态时不能被 isFinishedResolved 判成已读完", afterKnown.isFinishedResolved)
+        assertNotEquals("已知更早状态时进度文案不能是已读完", "已读完", afterKnown.progressText)
+        assertFalse(
+            "已知更早状态时载入归一后也不能翻回已读完",
+            normalizeShelfFinished(listOf(afterKnown))[0].isFinished,
+        )
+
+        // 取消前本身就是 100% 且没有有效快照 / <1 回退值 → 恢复 0，而不是留在 1.0。
+        val fullBook = serverBook("c2", "/c2.epub", progress = 1.0, lastOpened = "2026-12-12T09:00:00Z")
+        val afterFull = shelfBookAfterRecord(fullBook, cancelAtFull)
+        assertFalse(afterFull.isFinished)
+        assertEquals("无合法 <1 位置时取消恢复 0", 0.0, afterFull.progress, 0.0)
+        assertFalse(afterFull.isFinishedResolved)
+        assertNotEquals("已读完", afterFull.progressText)
+        assertFalse(normalizeShelfFinished(listOf(afterFull))[0].isFinished)
+    }
+
+    @Test
+    fun combinedHomeIndexWithCancelAndStaleFullProgressStaysUnfinishedOnFreshDevice() {
+        // P2-1：取消条目（updatedAt 同秒、progress 0.42）与陈旧完成条目（lastOpened
+        // 更晚、progress 1.0）合并时，状态取取消，但位置块曾把 1.0 进度拼进来。
+        // 全新设备（knownState=-inf）应用合并结果后会重新归一成「已读完」。
+        val cancelEntry = entry(
+            "/s.epub", progress = 0.42, lastOpened = "2026-12-12T10:00:04Z",
+            updatedAt = "2026-12-12T10:00:05Z", isFinished = false,
+        )
+        val staleFinish = entry(
+            "/s.epub", progress = 1.0, lastOpened = "2026-12-12T10:00:06Z",
+            updatedAt = "2026-12-12T10:00:05Z", isFinished = true,
+        )
+        val merged = HomeIndex.merged(
+            HomeIndex(1, listOf(cancelEntry), "a"),
+            HomeIndex(1, listOf(staleFinish), "b"),
+        ).books.single()
+        val mergedReverse = HomeIndex.merged(
+            HomeIndex(1, listOf(staleFinish), "b"),
+            HomeIndex(1, listOf(cancelEntry), "a"),
+        ).books.single()
+
+        assertFalse("合并状态必须是取消", merged.isFinished)
+        assertTrue("陈旧完成条目的 1.0 进度不能拼进合并结果", merged.progress < 1.0)
+        assertEquals("取消条目的进度应保留", 0.42, merged.progress, 0.0)
+        assertEquals("合并结果与参数顺序无关", merged.progress, mergedReverse.progress, 0.0)
+        assertEquals(merged.isFinished, mergedReverse.isFinished)
+        assertEquals("2026-12-12T10:00:06Z", merged.lastOpened)
+        assertEquals("2026-12-12T10:00:05Z", merged.updatedAt)
+
+        // 全新设备（没有本机状态时间）应用合并结果后仍必须是未读完。
+        val freshBook = serverBook("s", "/s.epub", progress = 0.0, lastOpened = null)
+        val applied = homeIndexBookAfter(freshBook, merged)
+        assertFalse("全新设备应用合并结果后仍为未读完", applied.isFinished)
+        assertFalse("全新设备不能显示已读完徽标", applied.isFinishedResolved)
+        assertEquals("42%", applied.progressText)
+        assertTrue("应用后进度必须 <1", applied.progress < 1.0)
     }
 }

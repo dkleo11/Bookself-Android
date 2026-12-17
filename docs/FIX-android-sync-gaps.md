@@ -8,7 +8,7 @@
 ## P1-1 陈旧 100% home 条目经位置块反杀取消
 
 - **位置**：`app/src/main/java/com/leo/bookself/data/LibraryRepository.kt:2499-2517`（`homeIndexBookAfter` 位置块）。
-- **改法**：在位置块内计算 `staleFinishedEntry = entryFinished && !entryHasNewerState && knownState != Double.NEGATIVE_INFINITY`；陈旧完成条目仍更新 `lastOpened`，但 `incomingProgress` 一律不写入（`if (incomingProgress != null && !staleFinishedEntry)`）。状态块原本就按 `entryHasNewerState` 跳过陈旧完成条目，因此最终保持本机取消后的进度（如 0.42 / 0），不再被写成 1.0，`normalizedFinished` / `progressText` 不会重新显示「已读完」。
+- **改法**：在位置块内参照 iOS `applyReadingRecord` 的 `staleHundredRecord` 模式并补齐 home 通道（iOS 1.1.2 的 `applyHomeIndex` 本身没有这条守卫）：计算 `staleFinishedEntry = entryFinished && !entryHasNewerState && knownState != Double.NEGATIVE_INFINITY`；陈旧完成条目仍更新 `lastOpened`，但 `incomingProgress` 一律不写入（`if (incomingProgress != null && !staleFinishedEntry)`）。状态块原本就按 `entryHasNewerState` 跳过陈旧完成条目，因此最终保持本机取消后的进度（如 0.42 / 0），不再被写成 1.0，`normalizedFinished` / `progressText` 不会重新显示「已读完」。
 - **新增测试**：`app/src/test/java/com/leo/bookself/data/FinishedBadgeTest.kt:1002` `staleSameSecondFinishedHomeEntryWithNewerLastOpenedDoesNotRevertCancel`，覆盖取消后 0.42 与无快照恢复 0 两种本机状态，条目 `lastOpened` 比本机更晚、同秒旧 100% 完成；断言 `isFinished=false`、`progress=0.42/0.0`、`progressText="42%"`、`lastOpened` 前进、状态时间不变。
 - **变异（改回 `if (incomingProgress != null)`）**：定向 102 tests，**2 红**（本修复测试 1 红 + 无关计时用例 `concurrentFlushKeepsNewestRecordAndParseableFile` 1 红）：
   - `staleSameSecondFinishedHomeEntryWithNewerLastOpenedDoesNotRevertCancel`：`java.lang.AssertionError: 陈旧完成条目的进度不能覆盖取消后的位置 expected:<0.42> but was:<1.0>`

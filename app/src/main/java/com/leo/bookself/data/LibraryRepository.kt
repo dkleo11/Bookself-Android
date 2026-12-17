@@ -2541,7 +2541,8 @@ internal fun homeIndexBookAfter(book: Book, entry: HomeIndexEntry): Book {
     //    必须落下来，不能被本机 100% 的权威挡掉。
     if (opened != null && opened > (book.lastOpened ?: Double.NEGATIVE_INFINITY)) {
         updated = updated.copy(lastOpened = opened)
-        // P1-1（对齐 iOS `applyHomeIndex` 的陈旧完成条目守卫）：陈旧完成条目（完成事件
+        // P1-1（参照 iOS `applyReadingRecord` 的 `staleHundredRecord` 模式并补齐 home
+        // 通道；iOS 1.1.2 的 `applyHomeIndex` 本身没有这条守卫）：陈旧完成条目（完成事件
         // 不晚于本机已知状态、且本机已有状态时间）可以推进 lastOpened，但绝不能拿它的
         // incomingProgress 覆盖本机进度——本机取消后（isFinished=false, progress=0/0.42）
         // 同秒旧 100% 条目 lastOpened 更晚时，位置块曾先把 progress 写成 1.0，状态块
@@ -2674,8 +2675,26 @@ internal fun shelfBookAfterRecord(book: Book, record: BookRecord): Book {
     if (statusBook.isFinished && clamped < 1.0 && !record.isCancelFact) {
         return book
     }
-    val page = record.page?.coerceAtLeast(0) ?: statusBook.currentPage
-    var updated = statusBook.copy(progress = clamped, currentPage = page)
+    // P1（本轮审查）：取消事实 + 异常 progress=1.0 时，progress 本身也不能落成 1.0。
+    // 单靠下面完成归一里的 `!record.isCancelFact` 只能保住裸 isFinished=false；Android
+    // 的 isFinishedResolved / progressText 按「100% 即已读完」归一，下次载入
+    // normalizeShelfFinished 仍会翻回 true。按取消恢复口径落一个 <1 的位置。
+    val cancelFullProgress = record.isCancelFact && clamped >= 1.0
+    val effectiveProgress = if (cancelFullProgress) {
+        restoredProgressAfterCancel(
+            snapshot = book.progressBeforeFinish,
+            fallback = book.progress,
+            remoteProgress = null,
+        )
+    } else {
+        clamped
+    }
+    val page = if (cancelFullProgress) {
+        recordPageForProgress(statusBook, effectiveProgress) ?: statusBook.currentPage
+    } else {
+        record.page?.coerceAtLeast(0) ?: statusBook.currentPage
+    }
+    var updated = statusBook.copy(progress = effectiveProgress, currentPage = page)
     // P2-1（对齐 iOS `LibraryStore.swift:805` 的 `!recordCancelled`）：取消事实 + 异常
     // 的 progress=1.0 输入不能被完成归一再翻回「已读完」。
     if (clamped >= 1.0 && !updated.isFinished && !record.isCancelFact &&

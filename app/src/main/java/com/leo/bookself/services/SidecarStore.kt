@@ -88,7 +88,20 @@ data class HomeIndex(
             if (entry.relativePath.isBlank()) entry = entry.copy(relativePath = other.relativePath)
             if (entry.title.isBlank()) entry = entry.copy(title = other.title)
             if (entry.bookKey.isBlank()) entry = entry.copy(bookKey = other.bookKey)
-            val progress = if (entry.progress.isFinite()) entry.progress.coerceIn(0.0, 1.0) else 0.0
+            val positionProgress = if (entry.progress.isFinite()) entry.progress.coerceIn(0.0, 1.0) else 0.0
+            val stateProgress = if (state.progress.isFinite()) state.progress.coerceIn(0.0, 1.0) else 0.0
+            // P2-1：位置块可能来自一条陈旧完成条目（isFinished=true, progress=1.0），
+            // 状态块却是另一条取消条目（isFinished=false）。两者状态字段不同时，位置块的
+            // 100% 不能拼进合并结果——否则全新设备（无本机状态时间）应用后会重新归一成
+            // 已读完。改为取状态获胜（取消）条目的 <1 进度，没有合法值则兜底 0。
+            val positionStateDiffers = position.isFinished != entry.isFinished ||
+                (iso8601Parse(position.updatedAt) ?: Instant.MIN) !=
+                (iso8601Parse(entry.updatedAt) ?: Instant.MIN)
+            val progress = if (!entry.isFinished && positionProgress >= 1.0 && positionStateDiffers) {
+                if (stateProgress < 1.0) stateProgress else 0.0
+            } else {
+                positionProgress
+            }
             return entry.copy(progress = progress)
         }
 

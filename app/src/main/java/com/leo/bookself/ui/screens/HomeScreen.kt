@@ -133,7 +133,7 @@ fun HomeScreen(
     // 以前只有进「书库」页才会触发刷新，首页会一直显示空书架。
     LaunchedEffect(loaded, settings.serverURLText, settings.normalizedFolderPath(), uiState.activeServerID) {
         if (loaded && settings.isConfigured && serverBooks.isEmpty() && uiState.remote is RemoteState.Idle) {
-            library.refreshRemoteLibrary()
+            library.startRefreshRemoteLibrary()
         }
     }
     // 服务器书的真实封面按需拉取（首页展示的这几本）。

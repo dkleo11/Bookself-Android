@@ -203,6 +203,8 @@ class LibraryRepository(val context: Context) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val refreshMutex = Mutex()
+    /** 页面触发的刷新去重：已有一次排队/进行中时直接忽略新的请求。 */
+    private val remoteRefreshInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
     private val recordSaveMutex = Mutex()
     private val homeSyncMutex = Mutex()
     private var homeSyncJob: Job? = null
@@ -638,11 +640,9 @@ class LibraryRepository(val context: Context) {
     fun toggleFinished(book: Book) {
         val existing = bookById(book.id) ?: book
         val stamp = RefDate.now()
-        val updated = if (existing.isFinished) {
-            cancelFinishedBookState(existing, stamp)
-        } else {
-            finishedBookState(existing, stamp)
-        }
+        // 与 UI 文案同口径：progress=1.0 且 isFinished=false 的旧数据按已读完处理，
+        // 点「标记为未读 / 重新阅读」必须立刻走取消分支，不能先执行一次「标记已读完」。
+        val updated = toggledFinishedBookState(existing, stamp)
         update(updated, immediate = true)
         // 取消必须成为**记录**里的持久事实，不能只改 library.json：记录里残留的
         // progress=1.0 会在打开书 / 记录同步时被 applyRecordToShelf 重新应用成已读完。
@@ -714,7 +714,13 @@ class LibraryRepository(val context: Context) {
      */
     fun markFinished(book: Book, previousProgress: Double? = null) {
         val existing = bookById(book.id) ?: book
-        if (existing.isFinished) return
+        // 显式 previousProgress 来自阅读器末页自动完成（先 markOpened(1.0) 再调用），
+        // 此时 resolved 已为 true 仍要继续写完成状态与快照。
+        if (existing.isFinished ||
+            (previousProgress == null && existing.isFinishedResolved)
+        ) {
+            return
+        }
         val updated = finishedBookState(existing, RefDate.now(), previousProgress)
         update(updated, immediate = true)
         if (updated.originResolved == BookOrigin.server) {
@@ -1235,13 +1241,24 @@ class LibraryRepository(val context: Context) {
      * [ensureContainerFor] 非空时先尽力确保服务器上的 `.bookself` 容器存在，再刷新列表。
      */
     fun startRefreshRemoteLibrary(ensureContainerFor: Pair<ServerSettings, String>? = null) {
+        // 去重：配置切换 / 页面自动刷新叠加时只保留第一次请求，避免排队多次 listBooks()。
+        if (!remoteRefreshInFlight.compareAndSet(false, true)) return
         scope.launch {
-            ensureContainerFor?.let { (settings, password) ->
-                if (settings.isConfigured) {
-                    runCatching { SidecarStore(smb, settings, password).ensureContainer() }
+            try {
+                ensureContainerFor?.let { (settings, password) ->
+                    if (settings.isConfigured) {
+                        try {
+                            SidecarStore(smb, settings, password).ensureContainer()
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                        }
+                    }
                 }
+                refreshRemoteLibrary()
+            } finally {
+                remoteRefreshInFlight.set(false)
             }
-            refreshRemoteLibrary()
         }
     }
 
@@ -1387,13 +1404,16 @@ class LibraryRepository(val context: Context) {
 
     private suspend fun runPassiveSync() {
         if (!settingsStore.settings.isConfigured) return
-        // 手动全量正在跑：让出一条路，避免两条 home.json「读→合并→写」交错。
-        if (_syncStatus.value.running) return
         if (!passiveRunning.compareAndSet(false, true)) return
-        // 本轮开跑即算节流窗口起点：刚同步完的保存不必立即再来一轮。
-        passiveWakeThrottle.markRan(SystemClock.elapsedRealtime())
-        _syncStatus.update { it.copy(passiveRunning = true) }
+        // 与手动全量同步共用同一把闸门：拿不到说明全量正在跑，本轮让出，下一轮再试。
+        if (!syncRunMutex.tryLock()) {
+            passiveRunning.set(false)
+            return
+        }
         try {
+            // 本轮开跑即算节流窗口起点：刚同步完的保存不必立即再来一轮。
+            passiveWakeThrottle.markRan(SystemClock.elapsedRealtime())
+            _syncStatus.update { it.copy(passiveRunning = true) }
             // 候选必须用「home 应用之前」的书快照比较，否则 lastOpened 已被服务器值覆盖。
             val booksBefore = accessibleBooks()
             syncQueue.pushAllPending(booksBefore)
@@ -1410,8 +1430,12 @@ class LibraryRepository(val context: Context) {
         } catch (e: Exception) {
             Log.w("Bookself", "前台被动同步失败（下一轮重试）：${e.message}", e)
         } finally {
-            _syncStatus.update { it.copy(passiveRunning = false) }
-            passiveRunning.set(false)
+            try {
+                _syncStatus.update { it.copy(passiveRunning = false) }
+            } finally {
+                passiveRunning.set(false)
+                syncRunMutex.unlock()
+            }
         }
     }
 
@@ -1448,9 +1472,19 @@ class LibraryRepository(val context: Context) {
             report.finishedAt = System.currentTimeMillis()
             return report
         }
-        _syncStatus.update { it.copy(running = true) }
+        // 解锁放在最外层 finally：即使状态更新 / prefs 落盘抛异常，也不会永久占用闸门。
+        try {
+            runFullSyncLocked(report)
+        } finally {
+            syncRunMutex.unlock()
+        }
+        return report
+    }
+
+    private suspend fun runFullSyncLocked(report: FullSyncReport) {
         var cancelled = false
         try {
+            _syncStatus.update { it.copy(running = true) }
             performFullSync(report)
         } catch (e: CancellationException) {
             cancelled = true
@@ -1469,9 +1503,7 @@ class LibraryRepository(val context: Context) {
             val editor = prefs.edit().putString(KEY_LAST_SYNC_SUMMARY, lastSummary)
             if (lastSyncAt != null) editor.putLong(KEY_LAST_SYNC_AT, lastSyncAt)
             editor.apply()
-            syncRunMutex.unlock()
         }
-        return report
     }
 
     private suspend fun performFullSync(report: FullSyncReport) {
@@ -2359,7 +2391,9 @@ internal fun dedupeServerBooks(books: List<Book>, fallbackIdentity: String?): Li
  * 快照只接受 `0..<1`：1.0 作为「完成前位置」没有意义，恢复它等于取消后仍显示 100%。
  */
 internal fun finishedBookState(book: Book, stamp: Double, previousProgress: Double? = null): Book {
-    if (book.isFinished) return book
+    // 只按裸标志幂等；旧数据 100% + false 由 UI/取消口径处理（toggleFinished 走取消分支）。
+    // 显式 previousProgress 是末页自动完成的信号：此时 progress 已先写成 1.0，仍要落快照。
+    if (book.isFinished || (previousProgress == null && book.isFinishedResolved)) return book
     val snapshot = previousProgress ?: book.progress
     return book.copy(
         isFinished = true,
@@ -2392,6 +2426,15 @@ internal fun restoredProgressAfterCancel(
     if (fallback.isFinite() && fallback >= 0.0 && fallback < 1.0) return fallback
     return 0.0
 }
+
+/**
+ * 点击「标记已读完 / 标记为未读」的状态迁移：分支只看与 UI 同口径的
+ * [Book.isFinishedResolved]，`progress = 1.0 && isFinished = false` 的旧数据也会
+ * 一次点击就走取消分支，不会先执行无效的「标记已读完」并清掉恢复快照。
+ */
+internal fun toggledFinishedBookState(book: Book, stamp: Double): Book =
+    if (book.isFinishedResolved) cancelFinishedBookState(book, stamp)
+    else finishedBookState(book, stamp)
 
 /** 「取消已读完」的书架状态迁移：取消时间戳独立落盘，不依赖恢复出来的进度标量。 */
 internal fun cancelFinishedBookState(book: Book, stamp: Double): Book = book.copy(

@@ -18,3 +18,8 @@ hs_err_pid*.log
 
 *.apk
 *.idsig
+
+# 签名密钥绝不入库（AND-P2-09：keystore 只存在家目录与离线归档 / 未来 CI Secret）
+*.jks
+*.keystore
+keystore.properties

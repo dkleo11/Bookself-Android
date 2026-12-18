@@ -2,8 +2,11 @@ package com.leo.bookself.services
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
+import kotlin.io.path.createTempDirectory
 
 /**
  * 更新检查的纯逻辑回归测试：版本 / 构建号比较、渠道匹配、一次性提示键、节流。
@@ -272,5 +275,181 @@ class UpdateCheckerTest {
     fun feedWithoutAppsThrows() {
         val error = runCatching { UpdateFeed.latest("""{"name":"x"}""", UpdateChannel.ANDROID, "com.leo.bookself") }
         assertTrue(error.exceptionOrNull() is UpdateFeedError.Unreadable)
+    }
+
+    // MARK: 一键下载安装（源字段解析、官网白名单、文件头与大小校验）
+
+    @Test
+    fun feedParsesDownloadUrlAndSize() {
+        val json = """
+            {
+              "apps": [
+                {
+                  "androidPackageName": "com.leo.bookself",
+                  "versions": [
+                    {
+                      "version": "1.1.4",
+                      "buildVersion": "8",
+                      "downloadURL": "https://github.com/dkleo11/Bookself-Android/releases/download/v1.1.4/Bookself-1.1.4.apk",
+                      "size": 34383323,
+                      "localizedDescription": "一键更新"
+                    }
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+        val latest = UpdateFeed.latest(json, UpdateChannel.ANDROID, "com.leo.bookself")
+        assertEquals("https://github.com/dkleo11/Bookself-Android/releases/download/v1.1.4/Bookself-1.1.4.apk", latest.downloadUrl)
+        assertEquals(34383323L, latest.sizeBytes)
+    }
+
+    @Test
+    fun feedPicksNewestEvenWhenVersionsUnsorted() {
+        val json = """
+            {
+              "apps": [
+                {
+                  "androidPackageName": "com.leo.bookself",
+                  "versions": [
+                    { "version": "1.1.2", "buildVersion": "6", "downloadURL": "https://github.com/dkleo11/Bookself-Android/releases/download/v1.1.2/Bookself-1.1.2.apk" },
+                    { "version": "1.1.4", "buildVersion": "8", "downloadURL": "https://github.com/dkleo11/Bookself-Android/releases/download/v1.1.4/Bookself-1.1.4.apk" },
+                    { "version": "1.1.3", "buildVersion": "7" }
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+        val latest = UpdateFeed.latest(json, UpdateChannel.ANDROID, "com.leo.bookself")
+        assertEquals("1.1.4", latest.version)
+        assertEquals("8", latest.build)
+    }
+
+    @Test
+    fun trustedDownloadUrlAllowlist() {
+        assertTrue(
+            UpdateLogic.isTrustedDownloadUrl(
+                "https://github.com/dkleo11/Bookself-Android/releases/download/v1.1.3/Bookself-1.1.3.apk",
+            ),
+        )
+        assertFalse(
+            "HTTP 明文地址必须拒绝",
+            UpdateLogic.isTrustedDownloadUrl(
+                "http://github.com/dkleo11/Bookself-Android/releases/download/v1.1.3/Bookself-1.1.3.apk",
+            ),
+        )
+        assertFalse(
+            "非 github.com 域名必须拒绝",
+            UpdateLogic.isTrustedDownloadUrl(
+                "https://evil.example.com/dkleo11/Bookself-Android/releases/download/v1.1.3/Bookself-1.1.3.apk",
+            ),
+        )
+        assertFalse(
+            "其他仓库地址必须拒绝",
+            UpdateLogic.isTrustedDownloadUrl(
+                "https://github.com/other/Repo/releases/download/v1.1.3/Bookself-1.1.3.apk",
+            ),
+        )
+        assertFalse(
+            "路径穿越必须拒绝",
+            UpdateLogic.isTrustedDownloadUrl(
+                "https://github.com/dkleo11/Bookself-Android/releases/download/v1.1.3/../../evil/a.apk",
+            ),
+        )
+        assertFalse(
+            "非 apk 文件必须拒绝",
+            UpdateLogic.isTrustedDownloadUrl(
+                "https://github.com/dkleo11/Bookself-Android/releases/download/v1.1.3/Bookself-1.1.3.zip",
+            ),
+        )
+        assertFalse(UpdateLogic.isTrustedDownloadUrl(null))
+    }
+
+    @Test
+    fun trustedRedirectUrlAllowlist() {
+        assertTrue(
+            UpdateLogic.isTrustedRedirectUrl(
+                "https://objects.githubusercontent.com/github-production-release-asset-2e65be/123/456",
+            ),
+        )
+        assertTrue(
+            UpdateLogic.isTrustedRedirectUrl(
+                "https://release-assets.githubusercontent.com/github-production-release-asset-2e65be/123",
+            ),
+        )
+        assertTrue(
+            UpdateLogic.isTrustedRedirectUrl(
+                "https://github-releases.githubusercontent.com/123/456",
+            ),
+        )
+        assertTrue(
+            UpdateLogic.isTrustedRedirectUrl(
+                "https://github.com/dkleo11/Bookself-Android/releases/download/v1.1.3/Bookself-1.1.3.apk",
+            ),
+        )
+        assertFalse(
+            UpdateLogic.isTrustedRedirectUrl(
+                "http://objects.githubusercontent.com/asset.apk",
+            ),
+        )
+        assertFalse(
+            UpdateLogic.isTrustedRedirectUrl(
+                "https://cdn.evil.example.com/Bookself.apk",
+            ),
+        )
+    }
+
+    @Test
+    fun apkFileNameSanitizesUnsafeCharacters() {
+        assertEquals("Bookself-1.1.3-7.apk", UpdateLogic.apkFileName("1.1.3", "7"))
+        val sanitized = UpdateLogic.apkFileName("../1.2/3", "8/9")
+        assertFalse(sanitized.contains(".."))
+        assertFalse(sanitized.contains("/"))
+        assertEquals("Bookself-_1.2_3-8_9.apk", sanitized)
+    }
+
+    @Test
+    fun validateDownloadedFileChecksHeaderAndSize() {
+        val dir = createTempDirectory("bookself-update-test").toFile()
+        try {
+            val valid = File(dir, "valid.apk").apply {
+                writeBytes(byteArrayOf(0x50, 0x4B, 0x03, 0x04, 0x14, 0x00))
+            }
+            assertNull(UpdateLogic.validateDownloadedFile(valid, expectedSizeBytes = 6L))
+            assertNull(UpdateLogic.validateDownloadedFile(valid, expectedSizeBytes = null))
+            assertTrue(UpdateLogic.validateDownloadedFile(valid, expectedSizeBytes = 100L) != null)
+
+            val badHeader = File(dir, "bad.apk").apply {
+                writeBytes("<html>404</html>".toByteArray())
+            }
+            assertTrue(UpdateLogic.validateDownloadedFile(badHeader, expectedSizeBytes = null) != null)
+
+            val empty = File(dir, "empty.apk").apply { writeBytes(ByteArray(0)) }
+            assertTrue(UpdateLogic.validateDownloadedFile(empty, expectedSizeBytes = null) != null)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun promptCanDirectInstallChecksOfficialUrl() {
+        val trusted = UpdateChecker.Prompt(
+            version = "1.1.4",
+            build = "8",
+            notes = "notes",
+            downloadUrl = "https://github.com/dkleo11/Bookself-Android/releases/download/v1.1.4/Bookself-1.1.4.apk",
+            sizeBytes = 1234L,
+        )
+        assertTrue(trusted.canDirectInstall)
+
+        val untrusted = UpdateChecker.Prompt(
+            version = "1.1.4",
+            build = "8",
+            notes = "notes",
+            downloadUrl = "https://example.com/evil.apk",
+            sizeBytes = 1234L,
+        )
+        assertFalse(untrusted.canDirectInstall)
+        assertNull(untrusted.trustedDownloadUrl)
     }
 }

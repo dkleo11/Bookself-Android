@@ -1,15 +1,20 @@
 package com.leo.bookself
 
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
+import android.content.Intent
+import android.net.Uri
+import android.text.format.Formatter
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.Home
@@ -20,6 +25,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -240,41 +246,202 @@ private fun MissingBookRoute(onBack: () -> Unit) {
     }
 }
 
-/// 「发现新版本」弹窗：只提示，不下载。「前往下载」固定跳官方发布页。
+/// 「发现新版本」弹窗：支持一键下载并安装，也可降级跳转官方发布页。
 @Composable
 private fun UpdateAlert(checker: UpdateChecker) {
     val context = LocalContext.current
     val prompt by checker.prompt.collectAsState()
+    val downloadState by checker.downloadState.collectAsState()
     val item = prompt ?: return
-    val message = buildString {
-        if (item.notes.isNotBlank()) {
-            append(item.notes)
-            append("\n\n")
+
+    fun openReleasePage() {
+        runCatching {
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(item.releasePageUrl)))
         }
-        append("在侧载工具 / 应用商店里更新，也可以点「前往下载」打开发布页。")
-        append("\n\n")
-        append("新版本 ${item.version}（构建 ${item.build}）。")
     }
+
     AlertDialog(
         onDismissRequest = { checker.clearPrompt() },
         title = { Text("发现新版本 ${item.version}") },
-        text = { Text(message) },
-        confirmButton = {
-            TextButton(onClick = {
-                val url = item.releasePageUrl
-                checker.clearPrompt()
-                runCatching {
-                    context.startActivity(
-                        android.content.Intent(
-                            android.content.Intent.ACTION_VIEW,
-                            android.net.Uri.parse(url),
-                        ),
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 360.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                val meta = buildString {
+                    append("版本 ${item.version}（构建 ${item.build}）")
+                    item.sizeBytes?.let { bytes ->
+                        append(" · ${Formatter.formatFileSize(context, bytes)}")
+                    }
+                }
+                Text(
+                    text = meta,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (item.notes.isNotBlank()) {
+                    Text(
+                        text = item.notes,
+                        style = MaterialTheme.typography.bodyMedium,
                     )
                 }
-            }) { Text("前往下载") }
+                when (val state = downloadState) {
+                    is UpdateChecker.DownloadState.Idle -> {
+                        if (item.canDirectInstall) {
+                            Text(
+                                text = "可点击下方「一键下载并安装」直接在应用内更新。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            TextButton(
+                                onClick = {
+                                    checker.clearPrompt()
+                                    openReleasePage()
+                                },
+                            ) {
+                                Text("或前往 GitHub 发布页手动下载")
+                            }
+                        } else {
+                            Text(
+                                text = "点击「前往下载」打开发布页获取安装包。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    is UpdateChecker.DownloadState.Downloading -> {
+                        val ratio = state.progress
+                        if (ratio != null) {
+                            LinearProgressIndicator(
+                                progress = { ratio },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        } else {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        }
+                        val progressText = if (state.totalBytes > 0L && ratio != null) {
+                            val pct = (ratio * 100f).toInt().coerceIn(0, 100)
+                            "正在下载：${Formatter.formatFileSize(context, state.downloadedBytes)} / ${Formatter.formatFileSize(context, state.totalBytes)} ($pct%)"
+                        } else {
+                            "正在下载：${Formatter.formatFileSize(context, state.downloadedBytes)}"
+                        }
+                        Text(
+                            text = progressText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    is UpdateChecker.DownloadState.Verifying -> {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        Text(
+                            text = "正在校验安装包…",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    is UpdateChecker.DownloadState.NeedsInstallPermission -> {
+                        Text(
+                            text = "安装包已下载完成，需先开启「允许安装未知应用」权限。开启后返回本应用会自动弹出安装界面。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    is UpdateChecker.DownloadState.ReadyToInstall -> {
+                        Text(
+                            text = "安装包已准备就绪，请在系统安装界面完成更新。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    is UpdateChecker.DownloadState.Failed -> {
+                        Text(
+                            text = state.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            when (downloadState) {
+                is UpdateChecker.DownloadState.Idle -> {
+                    if (item.canDirectInstall) {
+                        Button(onClick = { checker.startDownloadAndInstall(item) }) {
+                            Text("一键下载并安装")
+                        }
+                    } else {
+                        TextButton(onClick = {
+                            checker.clearPrompt()
+                            openReleasePage()
+                        }) {
+                            Text("前往下载")
+                        }
+                    }
+                }
+                is UpdateChecker.DownloadState.Downloading -> {
+                    TextButton(onClick = { checker.clearPrompt() }) {
+                        Text("后台下载")
+                    }
+                }
+                is UpdateChecker.DownloadState.Verifying -> {
+                    TextButton(onClick = { checker.clearPrompt() }) {
+                        Text("后台运行")
+                    }
+                }
+                is UpdateChecker.DownloadState.NeedsInstallPermission -> {
+                    Button(onClick = { checker.openUnknownSourcesSettings(context) }) {
+                        Text("前往授权")
+                    }
+                }
+                is UpdateChecker.DownloadState.ReadyToInstall -> {
+                    Button(onClick = { checker.launchInstallerNow(context) }) {
+                        Text("立即安装")
+                    }
+                }
+                is UpdateChecker.DownloadState.Failed -> {
+                    Button(onClick = { checker.startDownloadAndInstall(item) }) {
+                        Text("重试")
+                    }
+                }
+            }
         },
         dismissButton = {
-            TextButton(onClick = { checker.clearPrompt() }) { Text("以后再说") }
+            when (downloadState) {
+                is UpdateChecker.DownloadState.Downloading -> {
+                    TextButton(onClick = { checker.cancelDownload() }) {
+                        Text("取消下载")
+                    }
+                }
+                is UpdateChecker.DownloadState.Verifying -> Unit
+                is UpdateChecker.DownloadState.NeedsInstallPermission -> {
+                    TextButton(onClick = { checker.clearPrompt() }) {
+                        Text("稍后安装")
+                    }
+                }
+                is UpdateChecker.DownloadState.ReadyToInstall -> {
+                    TextButton(onClick = { checker.clearPrompt() }) {
+                        Text("关闭")
+                    }
+                }
+                is UpdateChecker.DownloadState.Failed -> {
+                    TextButton(onClick = {
+                        checker.resetDownloadState()
+                        checker.clearPrompt()
+                        openReleasePage()
+                    }) {
+                        Text("打开发布页")
+                    }
+                }
+                is UpdateChecker.DownloadState.Idle -> {
+                    TextButton(onClick = { checker.clearPrompt() }) {
+                        Text("以后再说")
+                    }
+                }
+            }
         },
     )
 }

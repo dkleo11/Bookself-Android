@@ -49,10 +49,11 @@ class MainActivity : ComponentActivity() {
         super.onStop()
     }
 
-    /// 启动与每次回到前台都走一遍自动检查；内部按两小时节流，并尊重「自动检查更新」开关。
+    /// 启动与每次回到前台都走一遍自动检查；若授权「安装未知应用」后返回，继续拉起系统安装器。
     override fun onResume() {
         super.onResume()
         val checker = (application as BookselfApp).updateChecker
+        checker.resumePendingInstallIfPermitted()
         lifecycleScope.launch { checker.checkIfDue() }
     }
 }

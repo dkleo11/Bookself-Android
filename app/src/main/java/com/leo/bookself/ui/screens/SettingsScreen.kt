@@ -1,5 +1,7 @@
 package com.leo.bookself.ui.screens
 
+import android.content.Intent
+import android.net.Uri
 import android.text.format.Formatter
 import android.widget.Toast
 import androidx.compose.foundation.background
@@ -36,6 +38,8 @@ import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -44,6 +48,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -170,12 +175,14 @@ fun SettingsScreen(
         }.getOrDefault(0L)
     }
 
-    // 软件更新：开关、立即检查的即时反馈。软件源 / 发布页为官方地址，不可修改。
+    // 软件更新：开关、立即检查的即时反馈与一键下载安装状态。软件源 / 发布页为官方地址，不可修改。
     var autoUpdateCheck by remember { mutableStateOf(updateChecker.autoCheckEnabled) }
     var manualChecking by remember { mutableStateOf(false) }
     var manualMessage by remember { mutableStateOf<String?>(null) }
     var manualMessageIsError by remember { mutableStateOf(false) }
     val updateOutcome by updateChecker.lastOutcome.collectAsState()
+    val availableUpdate by updateChecker.latestAvailable.collectAsState()
+    val downloadState by updateChecker.downloadState.collectAsState()
 
     fun applySettings(next: ServerSettings) {
         settings = next
@@ -988,6 +995,186 @@ fun SettingsScreen(
                     },
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
                 )
+                val targetUpdate = availableUpdate
+                val activeDownload = downloadState
+                if (targetUpdate != null || activeDownload !is UpdateChecker.DownloadState.Idle) {
+                    HorizontalDivider(
+                        modifier = Modifier.padding(start = 16.dp),
+                        color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f),
+                    )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        val headerText = if (targetUpdate != null) {
+                            buildString {
+                                append("可用更新：v${targetUpdate.version}（构建 ${targetUpdate.build}）")
+                                targetUpdate.sizeBytes?.let { bytes ->
+                                    append(" · ${Formatter.formatFileSize(context, bytes)}")
+                                }
+                            }
+                        } else {
+                            "软件更新"
+                        }
+                        Text(
+                            text = headerText,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        fun openReleasePage() {
+                            runCatching {
+                                context.startActivity(
+                                    Intent(Intent.ACTION_VIEW, Uri.parse(UpdateChecker.OFFICIAL_RELEASE_PAGE_URL)),
+                                )
+                            }
+                        }
+                        when (activeDownload) {
+                            is UpdateChecker.DownloadState.Idle -> if (targetUpdate != null) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Button(
+                                        onClick = {
+                                            if (targetUpdate.canDirectInstall) {
+                                                updateChecker.startDownloadAndInstall(targetUpdate)
+                                            } else {
+                                                openReleasePage()
+                                            }
+                                        },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = BooksTheme.accent,
+                                            contentColor = Color.White,
+                                        ),
+                                    ) {
+                                        Text(
+                                            text = if (targetUpdate.canDirectInstall) "一键下载并安装" else "打开发布页",
+                                            fontWeight = FontWeight.Medium,
+                                        )
+                                    }
+                                    if (targetUpdate.canDirectInstall) {
+                                        TextButton(onClick = { openReleasePage() }) {
+                                            Text("发布页")
+                                        }
+                                    }
+                                }
+                            }
+                            is UpdateChecker.DownloadState.Downloading -> {
+                                val ratio = activeDownload.progress
+                                if (ratio != null) {
+                                    LinearProgressIndicator(
+                                        progress = { ratio },
+                                        modifier = Modifier.fillMaxWidth(),
+                                        color = BooksTheme.accent,
+                                    )
+                                } else {
+                                    LinearProgressIndicator(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        color = BooksTheme.accent,
+                                    )
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    val desc = if (activeDownload.totalBytes > 0L && ratio != null) {
+                                        val pct = (ratio * 100f).toInt().coerceIn(0, 100)
+                                        "正在下载：${Formatter.formatFileSize(context, activeDownload.downloadedBytes)} / ${Formatter.formatFileSize(context, activeDownload.totalBytes)} ($pct%)"
+                                    } else {
+                                        "正在下载：${Formatter.formatFileSize(context, activeDownload.downloadedBytes)}"
+                                    }
+                                    Text(
+                                        text = desc,
+                                        fontSize = 12.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    TextButton(onClick = { updateChecker.cancelDownload() }) {
+                                        Text("取消")
+                                    }
+                                }
+                            }
+                            is UpdateChecker.DownloadState.Verifying -> {
+                                LinearProgressIndicator(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    color = BooksTheme.accent,
+                                )
+                                Text(
+                                    text = "正在校验安装包…",
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            is UpdateChecker.DownloadState.NeedsInstallPermission -> {
+                                Text(
+                                    text = "安装包已下载完成，请先允许安装未知应用；开启后返回本页面将自动安装。",
+                                    fontSize = 13.sp,
+                                    lineHeight = 18.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Button(
+                                    onClick = { updateChecker.openUnknownSourcesSettings(context) },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = BooksTheme.accent,
+                                        contentColor = Color.White,
+                                    ),
+                                ) {
+                                    Text("前往授权")
+                                }
+                            }
+                            is UpdateChecker.DownloadState.ReadyToInstall -> {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = "安装包已就绪，点击继续系统安装。",
+                                        fontSize = 13.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Button(
+                                        onClick = { updateChecker.launchInstallerNow(context) },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = BooksTheme.accent,
+                                            contentColor = Color.White,
+                                        ),
+                                    ) {
+                                        Text("立即安装")
+                                    }
+                                }
+                            }
+                            is UpdateChecker.DownloadState.Failed -> {
+                                Text(
+                                    text = activeDownload.message,
+                                    fontSize = 13.sp,
+                                    lineHeight = 18.sp,
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    if (targetUpdate != null && targetUpdate.canDirectInstall) {
+                                        Button(
+                                            onClick = { updateChecker.startDownloadAndInstall(targetUpdate) },
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = BooksTheme.accent,
+                                                contentColor = Color.White,
+                                            ),
+                                        ) {
+                                            Text("重试")
+                                        }
+                                    }
+                                    TextButton(onClick = { openReleasePage() }) {
+                                        Text("打开发布页")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 HorizontalDivider(
                     modifier = Modifier.padding(start = 16.dp),
                     color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f),
@@ -1030,7 +1217,7 @@ fun SettingsScreen(
                     modifier = Modifier.padding(16.dp),
                 )
             }
-            SettingsFooter("开启后每次打开 App 会自动检查（两小时节流），同一版本只提示一次；只提示，不会自动下载或安装。软件源与发布页为官方地址，不可修改。")
+            SettingsFooter("开启后每次打开 App 会自动检查（两小时节流），同一版本只自动弹窗一次；发现新版本后可手动一键下载并安装。软件源与发布页为官方地址，不可修改。")
         }
 
         if (showClearConfirm) {

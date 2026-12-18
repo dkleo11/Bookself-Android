@@ -123,6 +123,9 @@ fun DetailScreen(
     } else null
     // 未下载探测不能在组合里做 File.isFile（每次重组一次主线程磁盘 IO，还会误 touch
     // 缓存 LRU）；用 produceState 在 IO 上按书/封面/下载状态重算一次。
+    // AND-P1-10：只认磁盘命中——旧实现在 downloadState == DONE 时直接短路成 false，
+    // 缓存被「清除设备缓存」或 LRU 淘汰后按钮仍隐藏「下载到本机」，点阅读才报错。
+    // CONTRACT-AND-P1-10: 待主代理接线 cacheGeneration（缓存清除/淘汰后要触发重算）。
     val needsDownload by produceState(
         initialValue = false,
         current.id,
@@ -130,9 +133,7 @@ fun DetailScreen(
         current.coverName,
         downloadState,
     ) {
-        value = if (downloadState == LibraryRepository.DownloadState.DONE) {
-            false
-        } else if (current.originResolved != BookOrigin.server) {
+        value = if (current.originResolved != BookOrigin.server) {
             false
         } else {
             withContext(Dispatchers.IO) {

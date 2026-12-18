@@ -2,6 +2,8 @@ package com.leo.bookself.ui.screens
 
 import android.graphics.Bitmap
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
@@ -102,6 +104,7 @@ import com.leo.bookself.model.pdfSelectionRange
 import com.leo.bookself.model.pdfSelectionRects
 import com.leo.bookself.model.pdfSelectionText
 import com.leo.bookself.model.pdfWordRangeAt
+import com.leo.bookself.services.EinkMotion
 import com.leo.bookself.services.PdfPageBitmapCache
 import com.leo.bookself.services.PdfPageShape
 import com.leo.bookself.services.PdfRenderService
@@ -128,7 +131,6 @@ fun PdfReaderScreen(
     onClose: () -> Unit,
 ) {
     val context = LocalContext.current
-    val dark = androidx.compose.foundation.isSystemInDarkTheme()
     val book = remember(bookId) { repo.bookById(bookId) }
     if (book == null) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("找不到这本书") }
@@ -141,6 +143,9 @@ fun PdfReaderScreen(
     }
 
     val prefs = remember { context.getSharedPreferences("bookself", android.content.Context.MODE_PRIVATE) }
+    // AND-P1-09：PDF 阅读器与 EPUB 共用外观偏好（bookself.reader.appearance = system/light/dark），
+    // 不再固定跟随系统深色。
+    val dark = pdfReaderDark(prefs)
     val serverBook = repo.records.isServerBook(book)
 
     var preparing by remember { mutableStateOf(true) }
@@ -156,7 +161,15 @@ fun PdfReaderScreen(
         // 服务器书沿用现有「服务器记录优先」开书逻辑：进度/页码以服务器为准，
         // 本机只补集合（书签/笔记/标注/PDF 划线并集）。
         val syncOutcome = if (serverBook) {
-            runCatching { repo.prepareRecordOnOpen(book) }.getOrNull()
+            // AND-P1-17：CancellationException 必须继续抛出——离开/重组取消协程时
+            // 不能把它当成「没同步到」吞掉，否则协程取消语义被破坏。
+            try {
+                repo.prepareRecordOnOpen(book)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                null
+            }
         } else {
             null
         }
@@ -168,8 +181,15 @@ fun PdfReaderScreen(
             syncedRecord
         } else {
             // P1-1：兜底分支的 SMB 读同样限时，超时按「读不到」退回本机镜像。
+            // AND-P1-09：真正读到服务器时以服务器记录为进度权威（chooseRecordOnOpen）；
+            // 退回本机副本时（usedLocalFallback）两份都是本机数据，按「较新一份」取，
+            // 否则离线打开会被旧的本机镜像（或未同步的侧车）回退进度。
             val loadAttempt = repo.loadRecordForOpen(book)
-            chooseRecordOnOpen(loadAttempt?.record, repo.localRecordMirror(book)).record
+            if (loadAttempt?.usedLocalFallback == true) {
+                preferFreshestRecord(loadAttempt.record, repo.localRecordMirror(book))
+            } else {
+                chooseRecordOnOpen(loadAttempt?.record, repo.localRecordMirror(book)).record
+            }
         }
         val record = loadedRecord ?: BookRecord(
             bookKey = if (serverBook) com.leo.bookself.services.SidecarStore
@@ -302,7 +322,8 @@ private fun PdfReaderBody(
     val serverBook = repo.records.isServerBook(book)
     val pageCount = service.pageCount
     val pageShapes = service.pageShapes
-    val dark = androidx.compose.foundation.isSystemInDarkTheme()
+    val dark = pdfReaderDark(prefs)
+    val eInk = EinkMotion.enabled
     val surrounding = readerSurround(dark)
     val chromeText = if (dark) Color(0xFFEDEDED) else Color(0xFF1A1A1A)
 
@@ -460,7 +481,15 @@ private fun PdfReaderBody(
     LaunchedEffect(tool) {
         if (tool == PdfTool.highlight && textLoader == null && textLayerState != TextLayerState.loading) {
             textLayerState = TextLayerState.loading
-            val loader = runCatching { PdfTextLayerLoader.open(file) }.getOrNull()
+            // AND-P1-17：runCatching 会把 CancellationException 一起吞成 null；
+            // 取消离开时继续抛出，只有真正的打开失败才降级成「无文本层」。
+            val loader = try {
+                PdfTextLayerLoader.open(file)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                null
+            }
             if (loader == null) {
                 textLayerState = TextLayerState.unavailable
                 showHint("文本层加载失败，可以改用「手划」划线")
@@ -534,12 +563,31 @@ private fun PdfReaderBody(
         }
     }
 
+    // AND-P1-09：阅读时长与 EPUB 阅读器同口径按秒累计（PdfReaderScreen 以前完全不计时）。
+    // 进入起表、ON_STOP 结算停表、ON_START（回前台）重新起表、退出时结算。
+    var readingStartedAt by remember { mutableStateOf<Long?>(System.currentTimeMillis()) }
+    fun settleReadingTime() {
+        val started = readingStartedAt ?: return
+        val seconds = (System.currentTimeMillis() - started) / 1000
+        if (seconds > 0) {
+            repo.readingPlan.addSeconds(seconds)
+            repo.requestReadingPlanSync(force = true, delayMs = 0L)
+        }
+        readingStartedAt = null
+    }
+
     // 退出/退后台 flush（与 EPUB 阅读器的生命周期口径一致）：只有用户真的改动过才写，
     // 避免「打开即退出」把服务器上的旧进度改写成当前落页。
     DisposableEffect(lifecycleOwner, book.id) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == androidx.lifecycle.Lifecycle.Event.ON_STOP && dirty) {
-                persistCurrent(flush = true)
+            for (action in readerLifecycleActions(event.name)) {
+                when (action) {
+                    ReaderLifecycleAction.SettleReadingTime -> settleReadingTime()
+                    ReaderLifecycleAction.FlushRecord -> if (dirty) persistCurrent(flush = true)
+                    ReaderLifecycleAction.StartReadingClock -> if (readingStartedAt == null) {
+                        readingStartedAt = System.currentTimeMillis()
+                    }
+                }
             }
         }
         lifecycleOwner?.lifecycle?.addObserver(observer)
@@ -550,6 +598,8 @@ private fun PdfReaderBody(
             // 正在 SMB 往返时可达数秒），实测触发过 Input dispatching timed out ANR。
             // 非 flush 保存仍进仓库长生命周期队列：先落本机镜像，最后一次翻页不会丢；
             // 真正退后台时由上面的 ON_STOP 分支做阻塞 flush。
+            // AND-P1-09：退出时结算本次 PDF 阅读时长（与 EPUB 阅读器一致）。
+            settleReadingTime()
             if (dirty) persistCurrent(flush = false)
         }
     }
@@ -633,8 +683,9 @@ private fun PdfReaderBody(
         // ---------------------------------------------------------- top chrome
         AnimatedVisibility(
             visible = chromeVisible,
-            enter = fadeIn(),
-            exit = fadeOut(),
+            // AND-P1-09：E-Ink 下顶栏直切，不做淡入淡出（整屏刷新才能显出来）。
+            enter = if (eInk) EnterTransition.None else fadeIn(),
+            exit = if (eInk) ExitTransition.None else fadeOut(),
             modifier = Modifier.align(Alignment.TopCenter),
         ) {
             Surface(color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f), shadowElevation = 2.dp) {
@@ -742,8 +793,9 @@ private fun PdfReaderBody(
         // ------------------------------------------------------- bottom progress
         AnimatedVisibility(
             visible = chromeVisible,
-            enter = fadeIn(),
-            exit = fadeOut(),
+            // AND-P1-09：E-Ink 下底栏同样直切。
+            enter = if (eInk) EnterTransition.None else fadeIn(),
+            exit = if (eInk) ExitTransition.None else fadeOut(),
             modifier = Modifier.align(Alignment.BottomCenter),
         ) {
             Surface(color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f), shadowElevation = 2.dp) {
@@ -1289,6 +1341,21 @@ private fun parsePdfColor(hex: String): Color = runCatching {
 
 private fun readerSurround(dark: Boolean): Color =
     if (dark) Color(0xFF121214) else Color(0xFFE6E6E8)
+
+/**
+ * AND-P1-09：PDF 阅读器深色判定与 EPUB 阅读器同口径——读 `bookself.reader.appearance`
+ * （dark / light / system），未设置或无法识别时跟随系统。
+ */
+@Composable
+private fun pdfReaderDark(prefs: android.content.SharedPreferences): Boolean {
+    val systemDark = androidx.compose.foundation.isSystemInDarkTheme()
+    val appearance = remember(prefs) { prefs.getString("bookself.reader.appearance", "system") ?: "system" }
+    return when (appearance) {
+        "dark" -> true
+        "light" -> false
+        else -> systemDark
+    }
+}
 
 /** 渲染宽度：屏宽（和 1080 屏上的位图 1:1，缩放交给 Compose）。 */
 private fun cacheRenderWidth(context: android.content.Context): Int {

@@ -439,13 +439,26 @@ fun LibraryScreen(
     val sourceBooks = if (usingServer) library.booksForCurrentServer(uiState.books)
         else uiState.books.filter { it.originResolved == BookOrigin.local }
     val selectedCollection = collections.firstOrNull { it.id == selectedCollectionId }
-    val visibleBooks = library.sorted(
-        sourceBooks.filter(filter::matches).filter { book ->
-            val collection = selectedCollection ?: return@filter true
-            val key = bookKeyOf(book) ?: return@filter false
-            key in collection.bookKeys
-        }
-    )
+    // AND-P2-07：排序结果按输入 remember，避免每次滚动/筛选重组都重建中文 Collator 并重排整库。
+    val visibleBooks = remember(
+        sourceBooks,
+        filter,
+        uiState.sortOrder,
+        selectedCollectionId,
+        collections,
+    ) {
+        library.sorted(
+            sourceBooks.filter(filter::matches).filter { book ->
+                val collection = selectedCollection ?: return@filter true
+                val key = bookKeyOf(book) ?: return@filter false
+                key in collection.bookKeys
+            },
+            uiState.sortOrder,
+        )
+    }
+    // 下载状态只用来触发「未下载」角标的重算（WS-C 清掉陈旧 DONE 后磁盘命中会变）；
+    // 不再作为是否下载的判据。CONTRACT-AND-P1-10: 待主代理接线 cacheGeneration。
+    val downloadStates by library.downloadStates.collectAsState()
     val failure = if (usingServer) (uiState.remote as? RemoteState.Failed)?.message else null
 
 
@@ -677,9 +690,13 @@ fun LibraryScreen(
                     // 真实封面按需拉取：格子被组合（真正滚到眼前）才去 SMB 取，刷新整库时不抓全库。
                     LaunchedEffect(book.id) { library.requestRemoteCovers(listOf(book)) }
                     var needsDownload by remember(book.id) { mutableStateOf(false) }
+                    val bookDownloadState = downloadStates[book.id]
                     // key 里带上 coverName：详情页「下载到本机」成功后会把封面写回书架，
                     // 只监听 id/path 时这个 cell 不会重查，icloud 角标会一直残留。
-                    LaunchedEffect(book.id, book.remotePath, book.coverName) {
+                    // AND-P1-10：角标只认磁盘命中（cachedFile == null）；下载状态变化
+                    // （下完 / WS-C 清掉陈旧 DONE）也要重查，缓存被清后角标能自己回来。
+                    // CONTRACT-AND-P1-10: 待主代理接线 cacheGeneration（清缓存/淘汰后重算）。
+                    LaunchedEffect(book.id, book.remotePath, book.coverName, bookDownloadState) {
                         if (book.originResolved == BookOrigin.server) {
                             // touch = false：列表渲染只是探测，不能刷新缓存 LRU。
                             needsDownload = withContext(Dispatchers.IO) {

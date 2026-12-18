@@ -277,3 +277,42 @@ java.lang.AssertionError: activate 后 +1 expected:<3> but was:<2>
 
 **未测项**：`revision.collect` 驱动的 Composition 刷新本身没测（Compose UI test 需要改 gradle）。文案改动无单测（纯字符串）。
 `setPassword()` 不 bump —— 密码变更不影响设置页任何展示值，避免无意义重组；如果主代理后续想加，单独加一行即可。
+
+---
+
+## AND-P2-08 主文件损坏时回退 `.bak` 并修复主文件（P2）
+
+**改动**（`app/src/main/java/com/leo/bookself/services/ShelfCollectionStore.kt`）
+
+| 行 | 内容 |
+| --- | --- |
+| 177 | `ShelfCollectionStorage` 新增 `suspend fun readBackup(): String? = null`（默认 null，既有实现不破） |
+| 185-197 | `LocalShelfCollectionStorage.write` 以前把 `backup` 参数直接丢掉、从不存备份；现在写 `$key.bak`，并新增 `readBackup()` |
+| 226-235 | `ServerShelfCollectionStorage.readBackup()` 读 `"$path.bak"`；读不到就当没有备份（`CancellationException` 照常抛） |
+| 276 | `load()` 改为 `readSnapshot().collections` |
+| 279-310 | 新增 `Snapshot(text, collections)` 与 `readSnapshot()`：主文件解析不了 / 为空 → 读 `.bak` → 解析成功就**回写主文件**并返回；两边都坏时保持旧语义（主文件存在则抛解析错误，不悄悄返回空）；主文件本来不存在才返回空列表 |
+| 349-352 | `persist()` 也走 `readSnapshot()`，这样主文件损坏时保存不会以「空」为基底把已有收藏夹抹掉 |
+
+**为什么不能「解析失败 → 返回 emptyList」**：`persist` 会以读到的集合为基底写回。如果损坏时返回空，下一次 `create/add/remove` 就会把空列表落盘，等于把服务器上的收藏夹真删掉。所以两边都坏时宁可抛错。
+
+**测试**：`app/src/test/java/com/leo/bookself/services/ShelfCollectionRecoveryTest.kt`（新建，7 个用例）
+- `corruptMainFallsBackToBackupAndRepairsIt` / `blankMainFallsBackToBackup` / `missingMainStillRestoresFromBackup`
+- `firstRunWithNoFilesReturnsEmptyAndWritesNothing`
+- `bothCorruptKeepsThrowingInsteadOfSilentlyEmptying`
+- `persistUsesRecoveredBaseSoEditsDoNotWipeExistingCollections`
+- `fakeStorageReflectsWrites`（夹具自检）
+
+**变异证据（回退即红）**：`readSnapshot()` 开头插入 `return Snapshot(raw, decode(raw))`（回到「不读 .bak」的旧实现）：
+```
+ShelfCollectionRecoveryTest > blankMainFallsBackToBackup FAILED
+ShelfCollectionRecoveryTest > corruptMainFallsBackToBackupAndRepairsIt FAILED
+ShelfCollectionRecoveryTest > missingMainStillRestoresFromBackup FAILED
+ShelfCollectionRecoveryTest > persistUsesRecoveredBaseSoEditsDoNotWipeExistingCollections FAILED
+7 tests completed, 4 failed
+java.lang.AssertionError: 主文件被删掉也要能恢复 expected:<[ShelfCollection(id=a, name=想读, bookKeys=[x.epub, y.epub]), ShelfCollection(id=b, name=在读, bookKeys=[z.pdf])]> but was:<[]>
+kotlinx.serialization.json.internal.JsonDecodingException: Unexpected JSON token at offset 0: Expected start of the array '[', but had '{' instead at path: $
+```
+改回后 `tests="7" skipped="0" failures="0"`。
+既有测试未改，回归跑过：`ShelfCollectionStoreTest tests="18" failures="0"`、`ShelfCollectionTest tests="9" failures="0"`。
+
+**未测项**：真实 SMB 上 `collections-v1.json.bak` 的读取（需要 NAS）没跑；`LocalShelfCollectionStorage` 的 `.bak` 落盘要靠 `FakeSharedPreferences` 之外的 Android 运行时，本单测用 FakeStorage 覆盖的是接口语义。

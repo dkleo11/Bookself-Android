@@ -39,6 +39,21 @@ android {
 
     buildTypes {
         release {
+            // ─── AND-P2-09 签名与压缩策略说明（改配置前先读 docs/SIGNING.md）───
+            // 1) 签名必须与已发布的 1.1.x 一致（同一证书）：当前兼容签名证书
+            //    SHA-256 = E6:7F:80:57:C4:05:6B:1C:1A:24:49:B3:A0:DE:CF:B9:
+            //              73:6D:D3:EC:C8:2F:23:95:10:4E:4E:C3:76:5D:9D:B2
+            //    （keystore: ~/.android/debug.keystore, alias androiddebugkey，
+            //      完整指纹、备份与校验方法见 docs/SIGNING.md）。
+            //    换签名后已装 1.1.x 的用户无法覆盖升级（install 会报
+            //    INSTALL_FAILED_UPDATE_INCOMPATIBLE），因此在更换签名之前必须先
+            //    规划迁移方案（旧包内引导下载安装 / 提示卸载重装 / 分发渠道过渡版本），
+            //    不能只改 signingConfig 就发版。keystore 本体不入库，见 docs/SIGNING.md。
+            // 2) isMinifyEnabled = false 是刻意保留的，不要为了减体积直接改成 true：
+            //    开启 R8 之前必须先补齐 keep 规则并做真机回归，至少覆盖
+            //    SMBJ（0.13.0，反射 + org.bouncycastle）、PDFBox-Android（JNI/资源加载）、
+            //    kotlinx-serialization（@Serializable 生成的 serializer 会被剪掉），
+            //    以及阅读计划/书架 JSON 的读写通路。keep 规则草案见 docs/SIGNING.md。
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             if (releaseKeystore.exists()) signingConfig = signingConfigs.getByName("release")

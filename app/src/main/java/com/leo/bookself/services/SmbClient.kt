@@ -15,7 +15,10 @@ import com.hierynomus.smbj.connection.Connection
 import com.hierynomus.smbj.session.Session
 import com.hierynomus.smbj.share.DiskShare
 import com.leo.bookself.model.ServerSettings
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
@@ -23,6 +26,16 @@ import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
+
+/**
+ * 协程取消信号必须原样上抛：`CancellationException` 从 `Exception` 分支里被当成「失败」
+ * 吞掉，会让结构化并发失效（切页 / 换服务器后请求继续空跑，甚至把取消记成「同步失败」）。
+ *
+ * AND-P1-17：所有 `catch (e: Exception)` / `runCatching` 的兜底分支统一先过这里。
+ */
+internal fun rethrowCancellation(e: Throwable) {
+    if (e is CancellationException) throw e
+}
 
 open class SmbError(message: String, cause: Throwable? = null) : IOException(message, cause)
 
@@ -113,6 +126,44 @@ internal fun Throwable.isNameCollision(): Boolean {
     }
     return false
 }
+
+/**
+ * 异常链里是否是「服务器明确答复目标不存在」。
+ *
+ * 只有这些 `NtStatus` 能证明文件/目录真的不在：连接抖动、超时、权限拒绝都不算。
+ * `exists()` 用它区分「false」和「抛出去」——旧实现 `runCatching{}.getOrElse{false}`
+ * 把断网也变成「不存在」。
+ */
+internal fun Throwable.isSmbMissingError(): Boolean {
+    var cause: Throwable? = this
+    while (cause != null) {
+        if (cause is SMBApiException &&
+            cause.status in setOf(
+                NtStatus.STATUS_OBJECT_NAME_NOT_FOUND,
+                NtStatus.STATUS_OBJECT_PATH_NOT_FOUND,
+                NtStatus.STATUS_NO_SUCH_FILE,
+                NtStatus.STATUS_NOT_FOUND,
+            )
+        ) {
+            return true
+        }
+        // 个别服务器/传输层只把状态写在消息里（没有 SMBApiException 类型）。
+        if (cause is SMBRuntimeException &&
+            MISSING_STATUS_TEXT.any { cause.message.orEmpty().contains(it, ignoreCase = true) }
+        ) {
+            return true
+        }
+        cause = cause.cause
+    }
+    return false
+}
+
+private val MISSING_STATUS_TEXT = listOf(
+    "STATUS_OBJECT_NAME_NOT_FOUND",
+    "STATUS_OBJECT_PATH_NOT_FOUND",
+    "STATUS_NO_SUCH_FILE",
+    "STATUS_NOT_FOUND",
+)
 
 /**
  * 只有这些 SMB 状态能证明「连接 / 会话 / tree connect 已经失效」。
@@ -254,6 +305,8 @@ internal fun <S, T> withStaleShareRetry(
     try {
         return block(open())
     } catch (failure: Exception) {
+        // 取消不是「共享已死」，绝不能走重连重试。
+        rethrowCancellation(failure)
         if (!isStale(failure)) throw failure
     }
     // 共享已死：先丢掉整个连接（含半关状态），再重建一次。重连后仍失败就让异常照常上抛。
@@ -384,6 +437,9 @@ class SmbClient : SidecarFileSystem {
             } catch (e: SmbError) {
                 throw e
             } catch (e: Exception) {
+                // AND-P1-17：取消不能被包装成「SMB 操作失败」——包装后 CancellationException
+                // 变成 SmbError，上层再也认不出这是取消。
+                rethrowCancellation(e)
                 throw SmbError("SMB 操作失败：${e.message ?: e.javaClass.simpleName}", e)
             }
         }
@@ -451,7 +507,9 @@ class SmbClient : SidecarFileSystem {
 
     override suspend fun list(settings: ServerSettings, password: String, path: String): List<RemoteEntry> =
         withShare(settings, password) { share ->
-            val entries = share.list(path.trim('/').ifEmpty { "" })
+            // AND-P1-04：和其余文件操作一样走 smbPath()（`/` → `\\`，去首尾斜杠），
+            // 否则严格要求反斜杠分隔符的服务器（Windows Server / 部分 NAS）列目录会失败。
+            val entries = share.list(smbPath(path))
             entries
                 // iOS 跳过所有点开头项（.bookself / .DS_Store / Spotlight 索引目录），
                 // 否则用户能在文件夹浏览器里点进隐藏的记录目录。
@@ -489,6 +547,12 @@ class SmbClient : SidecarFileSystem {
     /**
      * 流式下载到本机文件：整本读成 ByteArray 会让大 PDF（100MB+）直接 OOM，
      * 这里按 256KB 缓冲边读边写，返回写入字节数。
+     *
+     * AND-P1-17：
+     * 1. 拷贝循环每块前 `ensureActive()`：退出页面 / 换服务器时协程被取消，
+     *    旧实现会把整本书继续读完并把取消吞成 SMB 错误。
+     * 2. 先写同目录 `<name>.part`，成功后 rename 成目标：中途取消 / 断网不会把
+     *    `destination` 留成半份文件（旧实现直接截断目标文件，缓存层却以为已下载完成）。
      */
     suspend fun downloadToFile(
         settings: ServerSettings,
@@ -496,31 +560,53 @@ class SmbClient : SidecarFileSystem {
         path: String,
         destination: File,
         onProgress: ((written: Long, total: Long) -> Unit)? = null,
-    ): Long = withShare(settings, password) { share ->
-        val file = share.openFile(
-            smbPath(path),
-            setOf(AccessMask.GENERIC_READ),
-            null,
-            SMB2ShareAccess.ALL,
-            SMB2CreateDisposition.FILE_OPEN,
-            null,
-        )
-        file.use { f ->
-            val total = runCatching { f.fileInformation.standardInformation.endOfFile }.getOrDefault(0L)
-            f.inputStream.use { input ->
-                destination.outputStream().buffered().use { out ->
-                    val buffer = ByteArray(DOWNLOAD_BUFFER_BYTES)
-                    var written = 0L
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read < 0) break
-                        out.write(buffer, 0, read)
-                        written += read
-                        onProgress?.invoke(written, total)
+    ): Long {
+        val parent = destination.parentFile
+        if (parent != null && !parent.exists()) parent.mkdirs()
+        val temp = File(parent, destination.name + ".part")
+        val ctx = currentCoroutineContext()
+        try {
+            val written = withShare(settings, password) { share ->
+                val file = share.openFile(
+                    smbPath(path),
+                    setOf(AccessMask.GENERIC_READ),
+                    null,
+                    SMB2ShareAccess.ALL,
+                    SMB2CreateDisposition.FILE_OPEN,
+                    null,
+                )
+                file.use { f ->
+                    val total = runCatching { f.fileInformation.standardInformation.endOfFile }.getOrDefault(0L)
+                    f.inputStream.use { input ->
+                        temp.outputStream().buffered().use { out ->
+                            val buffer = ByteArray(DOWNLOAD_BUFFER_BYTES)
+                            var written = 0L
+                            while (true) {
+                                // 取消检查放在读之前：已取消就不再发起下一块 IO。
+                                ctx.ensureActive()
+                                val read = input.read(buffer)
+                                if (read < 0) break
+                                out.write(buffer, 0, read)
+                                written += read
+                                onProgress?.invoke(written, total)
+                            }
+                            written
+                        }
                     }
-                    written
                 }
             }
+            // 提交点：同目录 rename。失败才退化为「删目标再 rename」，绝不留下两份。
+            if (!temp.renameTo(destination)) {
+                runCatching { destination.delete() }
+                if (!temp.renameTo(destination)) {
+                    throw IOException("下载已完成但无法落地到目标文件：${destination.path}")
+                }
+            }
+            return written
+        } catch (t: Throwable) {
+            // 失败 / 取消：清掉临时文件，目标位置上原来的文件（如果有）保持不动。
+            runCatching { temp.delete() }
+            throw t
         }
     }
 
@@ -582,7 +668,10 @@ class SmbClient : SidecarFileSystem {
         source: File,
     ): Long = withShare(settings, password) { share ->
         val target = smbPath(path)
-        mkdirsInternal(share, target.substringBeforeLast('\\', ""))
+        // AND-P1-02：mkdirsInternal 按 `/` 切分层级，旧实现传入的是 smbPath 转成反斜杠后的
+        // 路径（整串没有一处 `/`），多级嵌套且父目录不存在时递归建目录直接失效。这里传规范化后
+        // 的正斜杠父目录。
+        mkdirsInternal(share, normalizePath(path).substringBeforeLast('/', ""))
         val file = try {
             share.openFile(
                 target,
@@ -681,7 +770,18 @@ class SmbClient : SidecarFileSystem {
 
     override suspend fun exists(settings: ServerSettings, password: String, path: String): Boolean =
         withShare(settings, password) { share ->
-            runCatching { share.fileExists(smbPath(path)) }.getOrElse { false }
+            val target = smbPath(path)
+            if (target.isEmpty()) return@withShare true
+            try {
+                // AND-P1-05：smbj 的 fileExists 不把目录视为存在，旧实现对 `.bookself`
+                // 目录永远返回 false，ensureContainer 每轮都要多跑 3~5 次 mkdirs/exists 往返。
+                share.fileExists(target) || share.folderExists(target)
+            } catch (e: Exception) {
+                // 只把「服务器明确答复不存在」翻译成 false；会话断开 / 超时 / 权限错误
+                // 必须照常抛出（withShare 会顺带做 stale-share 重连重试），
+                // 否则网络抖动会被误报成「文件不存在」→ 跳过拉取 / 误判可以新建覆盖。
+                if (e.isSmbMissingError()) false else throw e
+            }
         }
 
     override suspend fun mkdirs(settings: ServerSettings, password: String, path: String) =
@@ -716,7 +816,8 @@ class SmbClient : SidecarFileSystem {
     private fun mkdirsInternal(share: DiskShare, path: String) {
         if (path.isEmpty() || path == ".") return
         var current = ""
-        for (part in path.split('/')) {
+        // 兼容 `\` 与 `/` 两种分隔符：调用方无论传哪种形式都能正确逐级建目录。
+        for (part in path.replace('\\', '/').split('/')) {
             if (part.isBlank()) continue
             current = if (current.isEmpty()) part else "$current/$part"
             if (!share.folderExists(smbPath(current))) {
@@ -730,6 +831,38 @@ class SmbClient : SidecarFileSystem {
             runCatching { share.rm(smbPath(path)) }
             Unit
         }
+
+    /**
+     * AND-P1-08：独占创建目录（SMB 没有 CAS，用「同名目录不能重复创建」做跨设备互斥）。
+     *
+     * 返回 `true` 表示**本次**创建成功（= 抢到锁）；`false` 表示目录已存在（别人持有）。
+     * 与 iOS `SMBClient.createDirectoryIfAbsent` 同语义：先确保父目录存在，
+     * 再 `mkdir`；`mkdir` 失败后如果目录已存在就返回 false，否则照常抛出
+     * （网络 / 权限问题不能被当成「没抢到锁」，否则会把并发放行）。
+     */
+    suspend fun createDirectoryIfAbsent(settings: ServerSettings, password: String, path: String): Boolean =
+        withShare(settings, password) { share ->
+            val target = smbPath(path)
+            if (share.folderExists(target)) return@withShare false
+            mkdirsInternal(share, normalizePath(path).substringBeforeLast('/', ""))
+            try {
+                share.mkdir(target)
+                true
+            } catch (e: Exception) {
+                rethrowCancellation(e)
+                if (share.folderExists(target)) false else throw e
+            }
+        }
+
+    /** AND-P1-08：尽力删除锁目录（先删 owner.json 再 rmdir），失败不抛出。 */
+    suspend fun removeDirectoryIfPresent(settings: ServerSettings, password: String, path: String) {
+        withShare(settings, password) { share ->
+            val target = smbPath(path)
+            runCatching { share.rm("$target\\owner.json") }
+            runCatching { if (share.folderExists(target)) share.rmdir(target, false) }
+            Unit
+        }
+    }
 }
 
 /**
@@ -780,23 +913,41 @@ internal fun <H : Any> writeFileAtomicallyWith(
         }
         if (!renamed) {
             // 回退：旧目标已在开头整份备份，这里直接覆盖；备份失败不阻断写入。
-            writeDirect(target, bytes)
+            // AND-P1-03：writeDirect 是 `FILE_OVERWRITE_IF`（先截断再写），必须和回读校验
+            // 放在同一个回滚保护里：中途抛异常（断网 / 取消）时目标已经是 0 字节或半份内容，
+            // 旧实现直接跳过恢复逻辑，NAS 上留下残缺 JSON。
+            fun truncated(x: ByteArray?): Boolean =
+                x == null || (x.size < bytes.size && bytes.copyOf(x.size).contentEquals(x))
+
+            /** 尽力把上一版写回目标；返回是否成功。恢复本身也做独立容错，不覆盖原始失败。 */
+            fun restorePrevious(): Boolean {
+                if (previous == null) return false
+                return runCatching { writeDirect(target, previous) }.isSuccess
+            }
+
+            try {
+                writeDirect(target, bytes)
+            } catch (failure: Exception) {
+                val restored = restorePrevious()
+                // 连恢复都失败时，服务器上可能只剩残缺文件——把这条信息带上，调用方落 pending。
+                if (!restored && previous != null) {
+                    throw IOException("回退直写中断且上一版恢复失败（服务器上可能是残缺文件）：$target", failure)
+                }
+                throw failure
+            }
             // 直写非原子（先截断再分块写）：网络在写中途断掉会留下 0 字节 / 半份 JSON。
             // 判据只看「截断证据」：回读为空，或回读严格是新内容的**前缀**（顺序写只能
             // 写到这里）。回读成整份旧内容（Samba 刚写完可能还返回写前缓存）或另一台
             // 设备的完整内容都不算证据——那时就退回旧行为，不把「服务器暂时读旧」变成
             // 整次写入失败（永久 DENY DELETE 的服务器会一直走这条回退路径）。
             // 命中证据时用刚备份的上一版把目标恢复回去，再把失败抛给调用方（落 pending）。
-            fun truncated(x: ByteArray?): Boolean =
-                x == null || (x.size < bytes.size && bytes.copyOf(x.size).contentEquals(x))
-
             var readBack = runCatching { readExisting(target) }.getOrNull()
             if (truncated(readBack)) {
                 // 再读一次：写前缓存/目录元数据更新可能让第一次回读仍是旧内容。
                 readBack = runCatching { readExisting(target) }.getOrNull()
             }
             if (truncated(readBack)) {
-                if (previous != null) runCatching { writeDirect(target, previous) }
+                restorePrevious()
                 throw IOException("写入未确认（回退直写后回读到半份/空内容，已恢复上一版）：$target")
             }
         }

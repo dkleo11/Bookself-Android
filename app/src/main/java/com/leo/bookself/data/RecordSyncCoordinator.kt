@@ -13,6 +13,7 @@ import com.leo.bookself.model.iso8601Parse
 import com.leo.bookself.model.mergeRecords
 import com.leo.bookself.services.BookRecordSyncPlanner
 import com.leo.bookself.services.isRecordNewer
+import com.leo.bookself.services.isSmbMissingError
 import com.leo.bookself.services.BookRecordSyncer
 import com.leo.bookself.services.BookSyncState
 import com.leo.bookself.services.ConflictChoice
@@ -206,6 +207,14 @@ class RecordSyncCoordinator internal constructor(
         /** 阅读计划同步最小间隔：回到书库 / 网络恢复很频繁，不能每次都敲服务器。 */
         private const val PLAN_SYNC_INTERVAL_MS = 60_000L
         private const val PLAN_META_DIR = "plan"
+        /** AND-P1-08：与 iOS `ReadingPlanLockPolicy` 对齐的等待 / 退避 / 陈旧参数。 */
+        private const val PLAN_LOCK_WAIT_MS = 15_000L
+        private const val PLAN_LOCK_INITIAL_BACKOFF_MS = 250L
+        private const val PLAN_LOCK_MAX_BACKOFF_MS = 3_000L
+
+        /** 同设备其他进程：必须 > 单次 SMB 超时（60s），否则会把活锁当死锁删掉。 */
+        private const val PLAN_LOCK_SAME_DEVICE_OBSERVATION_MS = 120_000L
+        private const val PLAN_LOCK_FOREIGN_OBSERVATION_MS = 300_000L
         private const val PLAN_GOAL_KEY = "bookself.readingPlan.dailyGoalMinutes"
         private const val PLAN_DAYS_PREFIX = "bookself.readingPlan.seconds."
         private const val PLAN_DEVICE_KEY = "bookself.readingTime.deviceID"
@@ -282,6 +291,26 @@ class RecordSyncCoordinator internal constructor(
         // 先落本机待重试副本：SMB 写入途中被杀进程，这份快照还在。
         writePlanFile(planDir, "pending.json", staged)
 
+        // AND-P1-08：写之前必须拿到跨端写锁（与 iOS `reading-plan.lock` 同一协议）。
+        // 无锁写 + 事后回读确认也修不好「A 读、B 写、A 再写」的交错，只会把对方那笔盖掉。
+        val goalAtStart = ReadingPlanRecord.normalizedGoal(
+            prefs.getInt(PLAN_GOAL_KEY, ReadingPlanRecord.DEFAULT_GOAL_MINUTES),
+        )
+        val lease = try {
+            acquireReadingPlanLock(smb, snapshot, password)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            runtime.logW("阅读计划写锁获取失败（本机改动已保留）：${e.message}", e)
+            return@withLock ReadingPlanSyncResult(
+                success = false,
+                message = "阅读计划同步失败：${e.message ?: e.javaClass.simpleName}",
+            )
+        } ?: return@withLock ReadingPlanSyncResult(
+            success = false,
+            message = "阅读计划写锁等待超时（15 秒）：另一台设备正在同步，本机改动已保留，稍后会自动重试。",
+        )
+
         val outcome = try {
             ReadingTimeSync.runPlan(smb, snapshot, password, staged)
         } catch (e: CancellationException) {
@@ -292,9 +321,23 @@ class RecordSyncCoordinator internal constructor(
                 success = false,
                 message = "阅读计划同步失败：${e.message ?: e.javaClass.simpleName}",
             )
+        } finally {
+            // 无论成功 / 失败 / 取消都要放锁，否则别的设备要等 300 秒才回收。
+            releaseReadingPlanLock(smb, snapshot, password, lease)
         }
         val merged = outcome.plan
         val wroteRemote = outcome.wroteRemote
+        // AND-P1-08（对齐 iOS `ReadingPlanGoalGuard`）：同步窗口内用户改了目标，
+        // 就不能把这次合并结果里的旧目标 apply 回去——UI 刚改的值会被这轮覆盖。
+        // 用当前目标 + 新的 goalUpdatedAt 覆盖，下一轮 LWW 也站在用户这一侧。
+        val goalNow = ReadingPlanRecord.normalizedGoal(
+            prefs.getInt(PLAN_GOAL_KEY, ReadingPlanRecord.DEFAULT_GOAL_MINUTES),
+        )
+        val effectivePlan = if (goalNow != goalAtStart) {
+            merged.copy(dailyGoalMinutes = goalNow, goalUpdatedAt = iso8601Now())
+        } else {
+            merged
+        }
         if (namespaceOf() != namespace) {
             return@withLock ReadingPlanSyncResult(
                 success = false,
@@ -302,8 +345,8 @@ class RecordSyncCoordinator internal constructor(
                 wroteRemote = wroteRemote,
             )
         }
-        applyPlan(merged, snapshot, deviceID)
-        writePlanFile(planDir, "base.json", merged)
+        applyPlan(effectivePlan, snapshot, deviceID)
+        writePlanFile(planDir, "base.json", effectivePlan)
         File(planDir, "pending.json").delete()
         // 把本机时长写回旧目录，旧客户端也能看到这台设备的进度（尽力而为）。
         try {
@@ -321,6 +364,171 @@ class RecordSyncCoordinator internal constructor(
             message = if (wroteRemote) "阅读计划已上传并合并" else "阅读计划已是最新",
             wroteRemote = wroteRemote,
         )
+    }
+
+    // -------------------------------------- 阅读计划分布式写锁（AND-P1-08）
+
+    /** 锁持有者元数据：字段名与 iOS `ReadingPlanLockOwner` 一致，两端互读同一份 owner.json。 */
+    @kotlinx.serialization.Serializable
+    private data class ReadingPlanLockOwner(
+        val token: String,
+        val deviceID: String,
+        val processID: Int,
+        val heartbeat: Int,
+        val phase: String,
+        val startedAt: String,
+    )
+
+    private data class ReadingPlanLockLease(val token: String, val deviceID: String, val processID: Int)
+
+    /** 锁目录：`.bookself/reading-plan.lock`（与 iOS `readingPlanLockPath` 同位置同名）。 */
+    private val readingPlanLockPath: String = "${SidecarStore.CONTAINER}/reading-plan.lock"
+
+    private val readingPlanLockOwnerPath: String
+        get() = "$readingPlanLockPath/owner.json"
+
+    /** 本进程正持有的锁 token：同一进程内两个协程交错时不能把自己判成陈旧锁。 */
+    private val activePlanLockTokens = ConcurrentHashMap.newKeySet<String>()
+
+    /** 单调时钟观察到的锁指纹（token|pid|phase），只用于陈旧判定。 */
+    @Volatile
+    private var planLockObservation: Pair<String, Long>? = null
+
+    /**
+     * 抢锁，返回 null 表示 15 秒内没抢到（另一台设备正在同步）。
+     *
+     * 与 iOS `SidecarStore.acquireReadingPlanLock` 同协议：
+     * 1. `mkdir reading-plan.lock` 成功 = 抢到（SMB 没有 CAS，靠目录不可重复创建）；
+     * 2. 写好 `owner.json`（token / deviceID / processID / phase），失败就把目录回滚；
+     * 3. 目录已存在 → 读 owner 判定陈旧：同设备其他进程 120s、其他设备 300s，
+     *    **只用单调时钟观察同一指纹的持续时长**，不拿服务器 mtime 减本机时钟
+     *    （设备时钟快 30 秒就会误删别人还活着的锁）。
+     */
+    private suspend fun acquireReadingPlanLock(
+        smb: SmbClient,
+        settings: ServerSettings,
+        password: String,
+    ): ReadingPlanLockLease? {
+        val deviceID = planDeviceID()
+        val processID = android.os.Process.myPid()
+        val token = UUID.randomUUID().toString()
+        val deadline = System.nanoTime() + PLAN_LOCK_WAIT_MS * 1_000_000L
+        var backoff = PLAN_LOCK_INITIAL_BACKOFF_MS
+        while (true) {
+            if (smb.createDirectoryIfAbsent(settings, password, readingPlanLockPath)) {
+                val lease = ReadingPlanLockLease(token, deviceID, processID)
+                return try {
+                    writePlanLockOwner(smb, settings, password, lease, phase = "acquired", heartbeat = 0)
+                    activePlanLockTokens.add(token)
+                    planLockObservation = null
+                    lease
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    runCatching { smb.delete(settings, password, readingPlanLockOwnerPath) }
+                    runCatching { smb.removeDirectoryIfPresent(settings, password, readingPlanLockPath) }
+                    throw e
+                }
+            }
+            if (readingPlanLockIsStale(smb, settings, password, deviceID, processID)) {
+                runCatching { smb.delete(settings, password, readingPlanLockOwnerPath) }
+                runCatching { smb.removeDirectoryIfPresent(settings, password, readingPlanLockPath) }
+                planLockObservation = null
+                continue
+            }
+            val remainingMs = (deadline - System.nanoTime()) / 1_000_000L
+            if (remainingMs <= 0L) return null
+            delay(minOf(backoff, remainingMs))
+            backoff = minOf(backoff * 2, PLAN_LOCK_MAX_BACKOFF_MS)
+        }
+    }
+
+    private suspend fun readingPlanLockIsStale(
+        smb: SmbClient,
+        settings: ServerSettings,
+        password: String,
+        deviceID: String,
+        processID: Int,
+    ): Boolean {
+        val text = try {
+            String(smb.readFile(settings, password, readingPlanLockOwnerPath), Charsets.UTF_8)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // 读不到 ≠ 锁死了：网络 / 权限抖动时绝不能删别人的锁。
+            if (!e.isSmbMissingError()) return false
+            // 对手刚建目录还没写 owner.json → 按「无元数据」观察。
+            return observePlanLock("absent", PLAN_LOCK_FOREIGN_OBSERVATION_MS)
+        }
+        if (text.isBlank()) return observePlanLock("absent", PLAN_LOCK_FOREIGN_OBSERVATION_MS)
+        val owner = runCatching { mirrorJson.decodeFromString<ReadingPlanLockOwner>(text) }.getOrNull()
+            ?: return observePlanLock("corrupt|${text.length}", PLAN_LOCK_FOREIGN_OBSERVATION_MS)
+        if (owner.token in activePlanLockTokens) {
+            planLockObservation = null
+            return false
+        }
+        if (owner.deviceID == deviceID && owner.processID == processID) {
+            // 同设备同进程、但 token 已不在活跃集合：本进程留下的残锁（上次异常退出），可立即回收。
+            planLockObservation = null
+            return true
+        }
+        val threshold = if (owner.deviceID == deviceID) {
+            PLAN_LOCK_SAME_DEVICE_OBSERVATION_MS
+        } else {
+            PLAN_LOCK_FOREIGN_OBSERVATION_MS
+        }
+        return observePlanLock("${owner.token}|${owner.processID}|${owner.phase}", threshold)
+    }
+
+    private fun observePlanLock(fingerprint: String, thresholdMs: Long): Boolean {
+        val now = System.nanoTime()
+        val previous = planLockObservation
+        if (previous == null || previous.first != fingerprint) {
+            planLockObservation = fingerprint to now
+            return false
+        }
+        return (now - previous.second) / 1_000_000L >= thresholdMs
+    }
+
+    private suspend fun writePlanLockOwner(
+        smb: SmbClient,
+        settings: ServerSettings,
+        password: String,
+        lease: ReadingPlanLockLease,
+        phase: String,
+        heartbeat: Int,
+    ) {
+        val owner = ReadingPlanLockOwner(
+            token = lease.token,
+            deviceID = lease.deviceID,
+            processID = lease.processID,
+            heartbeat = heartbeat,
+            phase = phase,
+            startedAt = iso8601Now(),
+        )
+        smb.writeFileAtomically(
+            settings,
+            password,
+            readingPlanLockOwnerPath,
+            mirrorJson.encodeToString(owner).toByteArray(Charsets.UTF_8),
+        )
+    }
+
+    private suspend fun releaseReadingPlanLock(
+        smb: SmbClient,
+        settings: ServerSettings,
+        password: String,
+        lease: ReadingPlanLockLease,
+    ) {
+        activePlanLockTokens.remove(lease.token)
+        planLockObservation = null
+        // 只删自己的锁：owner.json 的 token 不符说明锁已被别人回收并重建。
+        val owned = runCatching {
+            val text = String(smb.readFile(settings, password, readingPlanLockOwnerPath), Charsets.UTF_8)
+            mirrorJson.decodeFromString<ReadingPlanLockOwner>(text).token == lease.token
+        }.getOrDefault(false)
+        if (!owned) return
+        runCatching { smb.delete(settings, password, readingPlanLockOwnerPath) }
+        runCatching { smb.removeDirectoryIfPresent(settings, password, readingPlanLockPath) }
     }
 
     private fun planDeviceID(): String =
@@ -1095,6 +1303,31 @@ class RecordSyncCoordinator internal constructor(
     }
 
     /**
+     * 测试用种子：把**当前服务器枚举**直接当作「上一轮指纹」写进本机。
+     *
+     * 用例要验证「服务器记录没变 → 不逐本读远端」，在 AND-P1-07 之后这需要一份
+     * 上一轮枚举的指纹（不再看 NAS mtime 与记录 updatedAt），所以由用例显式把
+     * 环境推进到「已按新口径同步过一轮」的状态，而不是依赖设备时钟比较。
+     */
+    internal suspend fun primeServerStampsForTests(): Int {
+        val settings = runtime.currentSettings()
+        if (!settings.isConfigured) return 0
+        val namespace = namespaceOf(settings) ?: return 0
+        val password = runtime.passwordFor(settings)
+        val recordsPath = SidecarStore.join(
+            SidecarStore.join(settings.normalizedFolderPath(), SidecarStore.CONTAINER),
+            SidecarStore.RECORDS,
+        )
+        val stamps = runtime.listEntries(settings, password, recordsPath)
+            .filter { !it.isDirectory && it.name.endsWith(".json") }
+            .associate {
+                it.name.removeSuffix(".json") to RecordStamp(modified = it.modified ?: 0L, size = it.size)
+            }
+        stamps.forEach { (key, stamp) -> writeStamp(namespace, key, stamp) }
+        return stamps.size
+    }
+
+    /**
      * 拉服务器上比本机基线更新的阅读记录（手动同步 / 前台被动同步）。
      *
      * 与 iOS `pullRecords` 同口径：
@@ -1116,10 +1349,16 @@ class RecordSyncCoordinator internal constructor(
             SidecarStore.RECORDS,
         )
         val remote = runtime.remoteFor(settings, password)
-        val modifiedByKey = try {
+        // AND-P1-07：一次目录枚举同时拿 (modified, size)，作为这份记录的服务器端指纹。
+        val serverStamps = try {
             runtime.listEntries(settings, password, recordsPath)
                 .filter { !it.isDirectory && it.name.endsWith(".json") }
-                .associate { it.name.removeSuffix(".json") to it.modified }
+                .associate {
+                    it.name.removeSuffix(".json") to RecordStamp(
+                        modified = it.modified ?: 0L,
+                        size = it.size,
+                    )
+                }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -1127,6 +1366,8 @@ class RecordSyncCoordinator internal constructor(
             return PullSummary(0, 0)
         }
         val meta = metaFor(namespace)
+        // 上一轮枚举到的指纹快照：只和它比，绝不再和记录内容里的 updatedAt 比。
+        val knownStamps = readStamps(namespace).toMutableMap()
         var pulled = 0
         var failed = 0
         // 本轮逐本读取失败 / 写入未确认的书：对账时据此如实落 FAILED / 保留原因，
@@ -1149,9 +1390,13 @@ class RecordSyncCoordinator internal constructor(
                         return@withLock PullReadResult.Skip
                     }
                     val baseline = runCatching { meta.readBaseline(key) }.getOrNull()
-                    val modified = modifiedByKey[key]
-                    val baselineMillis = iso8601Parse(baseline?.updatedAt)?.toEpochMilli()
-                    if (baselineMillis != null && modified != null && modified <= baselineMillis + 2_000L) {
+                    val serverStamp = serverStamps[key]
+                    val knownStamp = knownStamps[key]
+                    // AND-P1-07：只比服务器自己前后两次枚举的 (modified, size)。
+                    // 没有上一轮指纹（首次拉取 / 升级后首轮）时保守地读一次远端。
+                    if (serverStamp != null &&
+                        !recordNeedsPull(serverStamp, knownStamp, iso8601Parse(baseline?.updatedAt)?.toEpochMilli())
+                    ) {
                         // 指纹未变（服务器文件没动）也要防书架漂移：base 里已经是服务器进度，
                         // 但 books 表可能还停在旧百分比（例如上次 pull 只写了镜像、书架没刷新，
                         // 或用户从另一台设备读到 66% 后本机一直显示 2%）。不再读远端，直接把
@@ -1255,6 +1500,12 @@ class RecordSyncCoordinator internal constructor(
                             )
                         }
                         // 回写书架用「保留的本机镜像」而不是远端值，列表不会闪回旧进度。
+                        // AND-P1-07：本轮已经读到远端内容，记下它这一轮枚举的指纹，
+                        // 下一轮才能靠 (modified, size) 判定「服务器没动」。
+                        serverStamp?.let {
+                            knownStamps[key] = it
+                            writeStamp(namespace, key, it)
+                        }
                         return@withLock PullReadResult.Got(mirror, needsPush = true)
                     }
                     val written = writeMirror(namespace, key, remoteRecord, gen0)
@@ -1273,6 +1524,11 @@ class RecordSyncCoordinator internal constructor(
                         return@withLock PullReadResult.Unconfirmed(reason)
                     }
                     meta.writeBaseline(key, remoteRecord)
+                    // AND-P1-07：镜像与基线都落好后才推进指纹。
+                    serverStamp?.let {
+                        knownStamps[key] = it
+                        writeStamp(namespace, key, it)
+                    }
                     PullReadResult.Got(remoteRecord, needsPush = false)
                 }
             }
@@ -1726,6 +1982,39 @@ class RecordSyncCoordinator internal constructor(
     private fun baselineFile(namespace: String, bookKey: String): File =
         File(File(runtime.filesDir, "$META_ROOT/$namespace/base"), FileSyncMetaStore.fileName(bookKey) + ".json")
 
+    // ------------------------------------------------ 服务器文件指纹（AND-P1-07）
+
+    /**
+     * 服务器端记录文件指纹，对齐 iOS `RemoteFileStamp(modifiedAt, byteCount)`。
+     *
+     * 判断「服务器上的记录变没变」只能比**同一台服务器前后两次目录枚举**得到的
+     * `(modified, size)`。旧实现拿 NAS 的 mtime 去比记录内容里的 `updatedAt`
+     * （那是写记录的设备时钟写出的 ISO 串）：两台设备时钟差几秒、或本机时钟慢，
+     * 就会把「服务器确实变了」误判成「没变」而整轮跳过拉取。
+     */
+    private fun stampFile(namespace: String): File =
+        File(File(runtime.filesDir, "$META_ROOT/$namespace"), "stamps.json")
+
+    /** 上一次枚举到的服务器指纹（按 bookKey）。读失败按「没有基线」处理，最多重拉一次。 */
+    private fun readStamps(namespace: String): Map<String, RecordStamp> =
+        runCatching {
+            val file = stampFile(namespace)
+            if (!file.isFile) return@runCatching emptyMap()
+            val text = file.readText()
+            if (text.isBlank()) emptyMap()
+            else mirrorJson.decodeFromString<RecordStampFile>(text).stamps
+        }.getOrElse { emptyMap() }
+
+    private fun writeStamp(namespace: String, bookKey: String, stamp: RecordStamp?) {
+        runCatching {
+            val stamps = readStamps(namespace).toMutableMap()
+            if (stamp == null) stamps.remove(bookKey) else stamps[bookKey] = stamp
+            val file = stampFile(namespace)
+            file.parentFile?.mkdirs()
+            AtomicJsonFile.write(file, mirrorJson.encodeToString(RecordStampFile(stamps = stamps)))
+        }
+    }
+
     // ------------------------------------------------- 记录文件锁与写入代次（P0-1）
 
     /**
@@ -2096,4 +2385,36 @@ internal class ServerScopedRemote(
         if (!isSameServer()) throw IllegalStateException(changedMessage)
         return store.deleteRecord(bookKey)
     }
+}
+
+// ---------------------------------- AND-P1-07：服务器端记录文件指纹（跨端口径）
+
+/**
+ * 服务器端记录文件指纹，对齐 iOS `RemoteFileStamp(modifiedAt, byteCount)`。
+ *
+ * 判断「服务器上的记录变没变」只能比**同一台服务器前后两次目录枚举**得到的
+ * `(modified, size)`：NAS 的 mtime 属于服务器自己的时钟，与设备时钟无关。
+ */
+@kotlinx.serialization.Serializable
+internal data class RecordStamp(val modified: Long, val size: Long)
+
+@kotlinx.serialization.Serializable
+internal data class RecordStampFile(val version: Int = 1, val stamps: Map<String, RecordStamp> = emptyMap())
+
+/**
+ * 这份记录需不需要从服务器拉取。
+ *
+ * 只比两次目录枚举的指纹：没有上一轮指纹、`modified` 变了、`size` 变了都要拉。
+ * [baselineUpdatedAtMillis] 是**故意保留但不参与判定**的参数——旧实现拿它和服务器
+ * mtime 比（`modified <= baseline + 2s` 就跳过），设备时钟比 NAS 快几秒就会把
+ * 服务器上真实发生的变化整轮跳过。留这个参数是为了让回归用例能锁住「它不参与判定」。
+ */
+@Suppress("UNUSED_PARAMETER")
+internal fun recordNeedsPull(
+    serverStamp: RecordStamp,
+    knownStamp: RecordStamp?,
+    baselineUpdatedAtMillis: Long? = null,
+): Boolean {
+    if (knownStamp == null) return true
+    return serverStamp.modified != knownStamp.modified || serverStamp.size != knownStamp.size
 }

@@ -37,6 +37,7 @@ import com.leo.bookself.services.SyncOutcome
 import com.leo.bookself.services.bookAfterServerUpload
 import com.leo.bookself.services.initialServerRecord
 import com.leo.bookself.services.mergeImportedServerBook
+import com.leo.bookself.services.rethrowCancellation
 import com.leo.bookself.services.serverPathForImportedBook
 import com.leo.bookself.services.shouldUploadImportToServer
 import kotlinx.coroutines.CoroutineScope
@@ -519,9 +520,11 @@ class LibraryRepository(val context: Context) {
     fun filtered(books: List<Book> = _state.value.books, filter: LibraryFilter = _state.value.filter): List<Book> =
         when (filter) {
             LibraryFilter.ALL -> books
-            LibraryFilter.UNREAD -> books.filter { !it.isFinished && it.progress <= 0.0 }
-            LibraryFilter.READING -> books.filter { !it.isFinished && it.progress > 0.0 }
-            LibraryFilter.FINISHED -> books.filter { it.isFinished }
+            // AND-P2-01：已读完的判定必须和列表其它地方一致（progress=1.0 但 isFinished=false 的
+            // 旧数据由 isFinishedResolved 归一），否则「已读完」分区和「在读」分区同时漏掉这本书。
+            LibraryFilter.UNREAD -> books.filter { !it.isFinishedResolved && it.progress <= 0.0 }
+            LibraryFilter.READING -> books.filter { !it.isFinishedResolved && it.progress > 0.0 }
+            LibraryFilter.FINISHED -> books.filter { it.isFinishedResolved }
             LibraryFilter.LOCAL -> books.filter { it.originResolved == BookOrigin.local }
             LibraryFilter.SERVER -> books.filter { it.originResolved == BookOrigin.server }
             LibraryFilter.PDF -> books.filter { it.format == BookFormat.pdf }
@@ -1075,11 +1078,13 @@ class LibraryRepository(val context: Context) {
         bookKey: String,
         collectionId: String,
     ) {
-        val previousState = _collectionState.value?.takeIf { it.tag == tag }
-        val previous = previousState?.collections.orEmpty()
-        val selected = previousState?.selectedCollectionId
         scope.launch {
             collectionMutex.withLock {
+                // AND-P1-14：基线必须在锁内取。锁外读到的可能是上一个操作尚未回写的旧快照，
+                // 忙态拦截 / 失败回滚时会把 _collectionState 整体倒退成过期状态。
+                val previousState = _collectionState.value?.takeIf { it.tag == tag }
+                val previous = previousState?.collections.orEmpty()
+                val selected = previousState?.selectedCollectionId
                 _collectionState.value = CollectionUiState(
                     tag, previous, loaded = true, busy = true, selectedCollectionId = selected,
                 )
@@ -1110,11 +1115,13 @@ class LibraryRepository(val context: Context) {
         name: String,
         bookKey: String?,
     ) {
-        val previousState = _collectionState.value?.takeIf { it.tag == tag }
-        val previous = previousState?.collections.orEmpty()
-        val selected = previousState?.selectedCollectionId
         scope.launch {
             collectionMutex.withLock {
+                // AND-P1-14：基线必须在锁内取。锁外读到的可能是上一个操作尚未回写的旧快照，
+                // 忙态拦截 / 失败回滚时会把 _collectionState 整体倒退成过期状态。
+                val previousState = _collectionState.value?.takeIf { it.tag == tag }
+                val previous = previousState?.collections.orEmpty()
+                val selected = previousState?.selectedCollectionId
                 _collectionState.value = CollectionUiState(
                     tag, previous, loaded = true, busy = true, selectedCollectionId = selected,
                 )
@@ -1166,11 +1173,13 @@ class LibraryRepository(val context: Context) {
         password: String,
         collectionId: String,
     ) {
-        val previousState = _collectionState.value?.takeIf { it.tag == tag }
-        val previous = previousState?.collections.orEmpty()
-        val selected = previousState?.selectedCollectionId
         scope.launch {
             collectionMutex.withLock {
+                // AND-P1-14：基线必须在锁内取。锁外读到的可能是上一个操作尚未回写的旧快照，
+                // 忙态拦截 / 失败回滚时会把 _collectionState 整体倒退成过期状态。
+                val previousState = _collectionState.value?.takeIf { it.tag == tag }
+                val previous = previousState?.collections.orEmpty()
+                val selected = previousState?.selectedCollectionId
                 _collectionState.value = CollectionUiState(
                     tag, previous, loaded = true, busy = true, selectedCollectionId = selected,
                 )
@@ -1205,11 +1214,13 @@ class LibraryRepository(val context: Context) {
         collectionId: String,
         name: String,
     ) {
-        val previousState = _collectionState.value?.takeIf { it.tag == tag }
-        val previous = previousState?.collections.orEmpty()
-        val selected = previousState?.selectedCollectionId
         scope.launch {
             collectionMutex.withLock {
+                // AND-P1-14：基线必须在锁内取。锁外读到的可能是上一个操作尚未回写的旧快照，
+                // 忙态拦截 / 失败回滚时会把 _collectionState 整体倒退成过期状态。
+                val previousState = _collectionState.value?.takeIf { it.tag == tag }
+                val previous = previousState?.collections.orEmpty()
+                val selected = previousState?.selectedCollectionId
                 _collectionState.value = CollectionUiState(
                     tag, previous, loaded = true, busy = true, selectedCollectionId = selected,
                 )
@@ -1279,7 +1290,9 @@ class LibraryRepository(val context: Context) {
                 _state.update { it.copy(remote = RemoteState.Idle) }
                 throw e
             } catch (e: Exception) {
-                if (settings != settingsStore.settings) {
+                // AND-P2-02：只按「服务器身份」判断配置是否变了。旧实现比整个 ServerSettings，
+                // 改个 cacheLimitBytes / name 也会让这次刷新结果被丢弃。
+                if (serverIdentityFor(settings) != serverIdentityFor(settingsStore.settings)) {
                     _state.update { it.copy(remote = RemoteState.Idle) }
                     return@withLock
                 }
@@ -1290,7 +1303,8 @@ class LibraryRepository(val context: Context) {
                 return@withLock
             }
 
-            if (settings != settingsStore.settings) {
+            // AND-P2-02：同上，只按服务器身份判定；设置里的非连接字段变化不应作废这次刷新。
+            if (serverIdentityFor(settings) != serverIdentityFor(settingsStore.settings)) {
                 _state.update { it.copy(remote = RemoteState.Idle) }
                 return@withLock
             }
@@ -1735,7 +1749,20 @@ class LibraryRepository(val context: Context) {
         publishHomeIndex(settings, merged)
     }
 
+    /**
+     * AND-P2-03：首页记录的离线镜像文件名必须和协调器（`Records/SyncMeta/<namespace>`）
+     * 用同一套身份：`namespaceKeyForIdentity(serverIdentityFor(settings))`。
+     * 旧实现用 `syncNamespaceKey(serverURLText, normalizedFolderPath)`，host 大小写不同 /
+     * 目录含 `./..` 时算出的哈希与协调器不一致，离线镜像会落到另一个文件里读不回来。
+     */
     private fun localHomeFile(settings: ServerSettings): File =
+        File(
+            context.filesDir,
+            "Records/Home/${namespaceKeyForIdentity(serverIdentityFor(settings))}.json",
+        )
+
+    /** 迁移用：旧版（`serverURLText|normalizedFolderPath` 哈希）文件名，只读不写。 */
+    private fun legacyLocalHomeFile(settings: ServerSettings): File =
         File(
             context.filesDir,
             "Records/Home/${syncNamespaceKey(settings.serverURLText, settings.normalizedFolderPath())}.json",
@@ -1743,9 +1770,15 @@ class LibraryRepository(val context: Context) {
 
     private fun localHomeIndex(settings: ServerSettings): HomeIndex? {
         val file = localHomeFile(settings)
-        if (!file.isFile) return null
+        val legacy = legacyLocalHomeFile(settings)
+        // 兼容升级：新文件名还没有内容时读旧文件（同一台服务器，只是身份口径变了）。
+        val source = when {
+            file.isFile -> file
+            legacy.isFile -> legacy
+            else -> return null
+        }
         return runCatching {
-            val text = file.readText()
+            val text = source.readText()
             if (text.isBlank()) null else json.decodeFromString(HomeIndex.serializer(), text)
         }.getOrNull()
     }
@@ -1756,6 +1789,9 @@ class LibraryRepository(val context: Context) {
             file.parentFile?.mkdirs()
             // 唯一临时名 + 原子替换（固定 `.tmp` 并发写会互相截断）。
             AtomicJsonFile.write(file, json.encodeToString(HomeIndex.serializer(), index))
+            // AND-P2-03：新文件写入成功后清掉旧口径文件，避免下次启动读到过期镜像。
+            val legacy = legacyLocalHomeFile(settings)
+            if (legacy != file && legacy.isFile) runCatching { legacy.delete() }
         }.onFailure { e ->
             Log.e("Bookself", "首页记录离线镜像写入失败：${e.message}", e)
         }
@@ -1780,7 +1816,13 @@ class LibraryRepository(val context: Context) {
         if (downloadsInFlight.putIfAbsent(book.id, true) != null) return
         _downloadStates.update { it + (book.id to DownloadState.RUNNING) }
         scope.launch {
-            val result = runCatching { downloadBook(book) }.getOrElse { Result.failure(it) }
+            // AND-P1-17：取消（进程收尾 / 仓库 scope 关闭）不能被 runCatching 记成下载失败。
+            val result = try {
+                downloadBook(book)
+            } catch (e: Exception) {
+                rethrowCancellation(e)
+                Result.failure(e)
+            }
             downloadsInFlight.remove(book.id)
             val state = if (result.isSuccess) DownloadState.DONE else DownloadState.FAILED
             _downloadStates.update { it + (book.id to state) }
@@ -1789,6 +1831,34 @@ class LibraryRepository(val context: Context) {
 
     fun downloadStateOf(bookId: String): DownloadState =
         _downloadStates.value[bookId] ?: DownloadState.IDLE
+
+    /**
+     * AND-P1-10（Repo 侧契约）：清空本机图书缓存。
+     *
+     * - `cache.clear()` 之后磁盘上的书文件已经不存在，
+     * - 所以 `_downloadStates` 里所有 `DONE` 必须一起退回 `IDLE`，否则详情页仍显示
+     *   「已下载到本机」，用户点开才发现文件没了（只能靠下载失败才发现）。
+     * - 进行中的 `RUNNING` 不动：它们的任务还在跑，结束时会自己写回 DONE/FAILED。
+     *
+     * 只使用 BookCache 现有 API（不依赖 WS-A 新增的 `BookCache.generation`）。
+     */
+    fun clearBookCache() {
+        scope.launch {
+            try {
+                cache.clear()
+            } catch (e: Exception) {
+                rethrowCancellation(e)
+                Log.e("Bookself", "清空图书缓存失败", e)
+                return@launch
+            }
+            // 磁盘文件已删除：DONE（含旧缓存命中）一律清掉，RUNNING 保持原状。
+            _downloadStates.update { states ->
+                states.mapValues { (_, state) ->
+                    if (state == DownloadState.DONE) DownloadState.IDLE else state
+                }.filterValues { it != DownloadState.IDLE }
+            }
+        }
+    }
 
     suspend fun downloadBook(book: Book): Result<File> {
         val settings = settingsStore.settings
@@ -1942,11 +2012,20 @@ class LibraryRepository(val context: Context) {
      */
     private suspend fun fetchRemoteCover(book: Book, settings: ServerSettings): String? {
         val remotePath = book.remotePath?.takeIf { it.isNotBlank() } ?: return null
+        // AND-P1-11：密码必须按「这本书所属的 profile」取，不能用当前激活配置的密码——
+        // 切 profile 期间排队中的封面请求会把新服务器密码发到旧服务器。
+        val password = settingsStore.passwordFor(settings)
+        // 请求前校验：这份 settings 仍对应一个真实 profile（或当前配置），否则放弃。
+        if (serverIdentityFor(settings) != serverIdentityFor(settingsStore.settings) &&
+            settingsStore.profiles.none { serverIdentityFor(it) == serverIdentityFor(settings) }
+        ) {
+            return null
+        }
         val cached = runCatching { cache.cachedFile(remotePath, "jpg") }.getOrNull()
         val bytes = cached?.let { runCatching { it.readBytes() }.getOrNull() } ?: run {
             // PDF 需要整本解析（与 iOS 一致：只在 BookCache 命中后由 CoverStore 渲染首页）。
             if (book.format != BookFormat.epub) return null
-            val source = SmbByteRangeSource(smb, settings, settingsStore.password, remotePath)
+            val source = SmbByteRangeSource(smb, settings, password, remotePath)
             val raw = RemoteCoverExtractor.coverBytes(source) ?: return null
             val jpeg = normalizeCoverJpeg(raw) ?: return null
             runCatching { cache.store(jpeg, remotePath, "jpg") }
@@ -2003,14 +2082,14 @@ class LibraryRepository(val context: Context) {
             return
         }
         if (flush) {
-            // 退出 / 退后台的最后一次保存：本机记录也必须在 onStop 返回前落盘。
-            // 用 IO + NonCancellable 同步写一次（记录很小），不再 fire-and-forget。
-            runBlocking {
-                withContext(Dispatchers.IO + NonCancellable) {
-                    recordSaveMutex.withLock {
-                        val written = runCatching { records.save(book, record) }.getOrDefault(false)
-                        if (!written) markLocalWriteFailed(book.id)
-                    }
+            // 退出 / 退后台的最后一次保存。
+            // AND-P1-12：不再 `runBlocking` 阻塞主线程——IO 互斥锁被别的写占用时，
+            // onStop 会直接卡住 UI 乃至 ANR。改用进程级 NonCancellable 任务顺序落盘：
+            // 记录很小，仓库 scope 是进程级（不会随页面销毁取消），取消也不会中断这次写。
+            scope.launch(NonCancellable) {
+                recordSaveMutex.withLock {
+                    val written = runCatching { records.save(book, record) }.getOrDefault(false)
+                    if (!written) markLocalWriteFailed(book.id)
                 }
             }
             return

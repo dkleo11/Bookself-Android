@@ -141,4 +141,56 @@ class ServerSettingsStoreTest {
         assertEquals("并发 addProfile 丢了配置（丢写 = 没锁住）", expected, actual)
         assertEquals("配置 id 必须唯一，不能出现同 id 双条", actual, store.profiles.map { it.profileID }.distinct().size)
     }
+
+    /**
+     * `AND-P1-15` 的存储层部分：用户显式清空密码必须真的落盘为空，且之后再读
+     * 不能再被标成 unavailable（否则编辑页永远显示「读取失败」，无法改成匿名访客）。
+     */
+    @Test
+    fun explicitClearIsPersistedAndNotReportedAsUnavailable() {
+        val secure = FakeSecureStore()
+        val store = store(secure)
+        store.setPassword("home-pass", store.settings)
+
+        store.setPassword("", store.settings)
+
+        assertEquals("清空后的读取结果必须是空串", "", store.readPassword(store.settings).value)
+        assertFalse("用户清空后的空串是可信状态，不是读取失败", store.readPassword(store.settings).unavailable)
+        assertTrue(
+            "clear 应真的写掉（或删掉）分区键：${secure.values}",
+            secure.values.none { it.key.startsWith("bookself.smbPassword.") && it.value.isNotEmpty() },
+        )
+    }
+
+    /**
+     * `AND-P2-06` 回归：配置每被真实写一次，`revision` 必须 +1；
+     * 设置页靠它替掉 800ms 无限轮询，不 bump 就等于界面永远不刷新。
+     */
+    @Test
+    fun revisionAdvancesOnEveryConfigWrite() {
+        val store = store(FakeSecureStore())
+        store.settings
+        val start = store.revision.value
+
+        val extra = store.addProfile("revision-1")
+        assertEquals("addProfile 后 +1", start + 1, store.revision.value)
+
+        store.updateProfile(extra.copy(host = "nas.local"))
+        assertEquals("updateProfile 后 +1", start + 2, store.revision.value)
+
+        store.activate(extra.profileID)
+        assertEquals("activate 后 +1", start + 3, store.revision.value)
+
+        store.settings = store.settings.copy(cacheLimitBytes = 7L * 1024 * 1024)
+        assertEquals("settings 赋值后 +1", start + 4, store.revision.value)
+
+        store.deleteProfile(extra.profileID)
+        assertEquals("deleteProfile 后 +1", start + 5, store.revision.value)
+
+        // 只读操作不能 bump，否则又变成无意义的持续刷屏。
+        store.profiles
+        store.settings
+        store.activeProfileID
+        assertEquals("纯读不 bump", start + 5, store.revision.value)
+    }
 }

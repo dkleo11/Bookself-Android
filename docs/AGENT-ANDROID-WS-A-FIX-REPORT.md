@@ -196,3 +196,84 @@ java.lang.AssertionError: clear 真实删除后 +1 expected:<5> but was:<4>
 **未测项**
 - `ImportService.importUris()` 端到端（要 `Context` + `ContentResolver`）没跑：单测只覆盖纯函数层（指纹 / id / 兼容决策）。真机导入同名同大小两本书需要 instrumented 测试。
 - 内容抽查只取首尾 4KB，理论上「首尾相同、只有中段不同」的两本书仍会同 id。这是对齐 iOS 的既有取舍（整本哈希对 100MB PDF 太贵），已在代码注释写明。
+
+---
+
+## AND-P1-15 服务器密码「解不开」不再当成「用户清空」（P1）
+
+**改动**
+
+| 文件:行 | 内容 |
+| --- | --- |
+| `model/ServerSettings.kt:203-213` | 新增 `private val _revision = MutableStateFlow(0)` / `val revision: StateFlow<Int>` / `bumpRevision()`（见 AND-P2-06） |
+| `ui/screens/SettingsScreen.kt:1418-1425` | `ServerView.Edit` 增加 `passwordUnavailable: Boolean = false` |
+| `ui/screens/SettingsScreen.kt:318-329` | 编辑入口改用 `settingsStore.readPassword(profile)`，同时取 `value` 与 `unavailable` |
+| `ui/screens/SettingsScreen.kt:352-354` | 把 `passwordUnavailable` 传进编辑页 |
+| `ui/screens/SettingsScreen.kt:1565-1590` | 编辑页新增 `passwordUnavailable` 参数与 `secretTouched`（用户是否亲手动过密码框） |
+| `ui/screens/SettingsScreen.kt:361-370` | 保存逻辑：`val skipWrite = view.passwordUnavailable && !secretTouched`，只有这一种组合跳过写密码 |
+| `ui/screens/SettingsScreen.kt:1637` | `onSave(draft(), secret, makeActive, secretTouched)` |
+| `ui/screens/SettingsScreen.kt:1692` | 密码框 `onValueChange` 里置 `secretTouched = true` |
+
+**旧逻辑的两个坑**：`if (secret.isNotEmpty() || view.password.isEmpty()) setPassword(...)` ——
+读失败时 `passwordFor` 返回空串，于是「本来有密码」的配置会把空串写回去（静默清掉还能用的密码）；
+反过来用户想把密码改成空（匿名访客）时又被 `isNotEmpty()` 挡住，永远清不掉。现在用「读状态 + 用户是否动过」两个维度区分。
+
+**测试**（`app/src/test/java/com/leo/bookself/model/ServerSettingsStoreTest.kt`，新增 2 个）
+- `explicitClearIsPersistedAndNotReportedAsUnavailable`：`setPassword("")` 必须真的落盘为空，且随后 `readPassword().unavailable == false`。
+- `readFailureIsReportedAsUnavailableInsteadOfCrashing`（已有）：读失败 → `value == ""` 且 `unavailable == true`，UI 才不会误判。
+
+**变异证据（回退即红）**：`setPassword` 开头加 `if (value.isEmpty()) return`（回到「空串等于没改」）：
+```
+ServerSettingsStoreTest > explicitClearIsPersistedAndNotReportedAsUnavailable FAILED
+6 tests completed, 1 failed
+org.junit.ComparisonFailure: 清空后的读取结果必须是空串 expected:<[]> but was:<[home-pass]>
+```
+改回后 `tests="6" skipped="0" failures="0"`。
+
+**未测项**：`skipWrite = unavailable && !touched` 这一段是 Compose 事件逻辑，单测跑不到（要 Compose UI test，`app/build.gradle.kts` 属 WS-F 不可改）；`readPassword` 的真实 Keystore 失配场景仍需真机/Robolectric。报告里按「部分覆盖」看待这条。
+
+---
+
+## AND-P2-05 切换 / 删除服务器后缓存上限跟着走（P2）
+
+**改动**（`ui/screens/SettingsScreen.kt:260-267`、`336`、`347`）
+
+```kotlin
+val syncCacheLimit = {
+    val limit = settingsStore.settings.cacheLimitBytes
+    if (cache.limitBytes != limit) scope.launch(Dispatchers.IO) { cache.setLimit(limit) }
+}
+```
+
+`onActivate` 与 `onDelete` 在原有 `library.activeServerChanged()` / `startRefreshRemoteLibrary()` 之后各调一次 `syncCacheLimit()`。
+删除当前配置会切到另一套配置，所以两条路径都要接。
+
+**未测项**：这段是 Composable 内的接线，没有单测（同上，Compose UI test 需要改 gradle）。逻辑极薄：读 `settings.cacheLimitBytes` → `cache.setLimit`，`setLimit` 本身在 `BookCacheEvictTest` 里已被覆盖（`setLimit(0)` 触发真实回收并 bump generation）。
+
+---
+
+## AND-P2-06 去掉 800ms 轮询，改订阅 `ServerSettingsStore.revision`（P2）
+
+**改动**
+
+| 文件:行 | 内容 |
+| --- | --- |
+| `model/ServerSettings.kt:203-213` | 新增 `val revision: StateFlow<Int>`，初值 0，`bumpRevision()` 私有 |
+| `model/ServerSettings.kt:246/263/277/293/313` | `settings` setter、`activate()`、`addProfile()`、`updateProfile()`、`deleteProfile()` 末尾各 `bumpRevision()` |
+| `ui/screens/SettingsScreen.kt:243-258` | 删掉 `while (true) { delay(800) ... }`，改成 `settingsStore.revision.collect { ... }` |
+| `ui/screens/SettingsScreen.kt:143` | 删除死变量 `portText`（主屏只写不读；编辑页另有自己的 `portText`） |
+| `ui/screens/SettingsScreen.kt:103` | 删除随之失效的 `import kotlinx.coroutines.delay` |
+| `ui/screens/SettingsScreen.kt:571` | 页脚文案「每约 3 分钟自动检查」→「每约 30 秒被动检查」（与 `RecordSyncCoordinator.PASSIVE_INTERVAL_MS` 一致） |
+
+**测试**：`ServerSettingsStoreTest.revisionAdvancesOnEveryConfigWrite` —— addProfile/updateProfile/activate/settings 赋值/deleteProfile 各 +1，纯读（`profiles` / `settings` / `activeProfileID`）不 bump。
+
+**变异证据（回退即红）**：删掉 `activate()` 末尾的 `bumpRevision()`：
+```
+ServerSettingsStoreTest > revisionAdvancesOnEveryConfigWrite FAILED
+6 tests completed, 1 failed
+java.lang.AssertionError: activate 后 +1 expected:<3> but was:<2>
+```
+改回后 `tests="6" skipped="0" failures="0"`。
+
+**未测项**：`revision.collect` 驱动的 Composition 刷新本身没测（Compose UI test 需要改 gradle）。文案改动无单测（纯字符串）。
+`setPassword()` 不 bump —— 密码变更不影响设置页任何展示值，避免无意义重组；如果主代理后续想加，单独加一行即可。

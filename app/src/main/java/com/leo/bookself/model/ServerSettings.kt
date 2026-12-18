@@ -2,6 +2,9 @@ package com.leo.bookself.model
 
 import android.content.Context
 import android.content.SharedPreferences
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import com.leo.bookself.data.serverIdentityFor
@@ -197,6 +200,18 @@ class ServerSettingsStore internal constructor(
     var lastSecureError: Throwable? = null
         private set
 
+    private val _revision = MutableStateFlow(0)
+
+    /**
+     * 配置代数（`AND-P2-06`）：任何一次真实写入（改当前配置、新增 / 编辑 / 删除 / 切换
+     * 服务器、写密码）后 +1。设置页订阅它刷新界面，替掉原来 800ms 一轮的无限轮询。
+     */
+    val revision: StateFlow<Int> = _revision.asStateFlow()
+
+    private fun bumpRevision() {
+        _revision.value = _revision.value + 1
+    }
+
     /** 全部服务器配置（副本）。 */
     val profiles: List<ServerSettings>
         @Synchronized get() = ensureLoaded().toList()
@@ -228,6 +243,7 @@ class ServerSettingsStore internal constructor(
             }
             persistProfiles(list)
             onChanged?.invoke(next)
+            bumpRevision()
         }
 
     var onChanged: ((ServerSettings) -> Unit)? = null
@@ -244,6 +260,7 @@ class ServerSettingsStore internal constructor(
         setActive(id)
         writeLegacyActive(list.first { it.profileID == id })
         onChanged?.invoke(settings)
+        bumpRevision()
     }
 
     /** 新增一台服务器（未配置），不自动切换当前服务器。 */
@@ -257,6 +274,7 @@ class ServerSettingsStore internal constructor(
         )
         list.add(profile)
         persistProfiles(list)
+        bumpRevision()
         return profile
     }
 
@@ -272,6 +290,7 @@ class ServerSettingsStore internal constructor(
             onChanged?.invoke(profile)
         }
         persistProfiles(list)
+        bumpRevision()
     }
 
     /** 删除一台服务器；至少保留一台。 */
@@ -291,6 +310,7 @@ class ServerSettingsStore internal constructor(
             secure.remove(passwordKey(id))
             if (id == ServerSettings.LEGACY_PROFILE_ID) secure.remove(KEY_LEGACY_PASSWORD)
         }.onFailure { lastSecureError = it }
+        bumpRevision()
     }
 
     /** 作者栏的来源名（「本机」/ profile 显示名 / 「服务器」），按书的服务器身份匹配。 */

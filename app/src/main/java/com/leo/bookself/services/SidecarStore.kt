@@ -401,6 +401,7 @@ class SidecarStore(
         val data = try {
             smb.readFile(settings, password, path)
         } catch (e: Exception) {
+            rethrowCancellation(e)  // AND-P1-17：取消必须上抛
             if (isNotFound(e)) return null
             throw e
         }
@@ -410,6 +411,7 @@ class SidecarStore(
         val backup = try {
             smb.readFile(settings, password, "$path.bak")
         } catch (e: Exception) {
+            rethrowCancellation(e)  // AND-P1-17：取消必须上抛
             null
         }
         return backup?.let { decodeRecord(it) }
@@ -426,6 +428,7 @@ class SidecarStore(
         val data = try {
             smb.readFile(settings, password, recordPath(bookKey))
         } catch (e: Exception) {
+            rethrowCancellation(e)  // AND-P1-17：取消必须上抛
             if (isNotFound(e)) return false
             throw e
         }
@@ -453,7 +456,14 @@ class SidecarStore(
 
         ensureContainer()
 
-        val remote = runCatching { loadRecord(record.bookKey) }.getOrNull()
+        // AND-P1-17：`runCatching{}.getOrNull()` 会把取消吞成「服务器上没有这份记录」，
+        // 于是取消中的同步继续拿着「无远端」结论去覆盖写。
+        val remote = try {
+            loadRecord(record.bookKey)
+        } catch (e: Exception) {
+            rethrowCancellation(e)
+            null
+        }
         if (remote != null) {
             // 服务器上另一台设备可能刚写了书签/笔记/标注。无条件按字段合并：
             // 标量取较新一方，集合按 id 并集，避免本地更新时把对方的集合整条覆盖掉。
@@ -492,7 +502,14 @@ class SidecarStore(
 
         ensureContainer()
 
-        val remote = runCatching { loadRecord(record.bookKey) }.getOrNull()
+        // AND-P1-17：`runCatching{}.getOrNull()` 会把取消吞成「服务器上没有这份记录」，
+        // 于是取消中的同步继续拿着「无远端」结论去覆盖写。
+        val remote = try {
+            loadRecord(record.bookKey)
+        } catch (e: Exception) {
+            rethrowCancellation(e)
+            null
+        }
         if (remote != null) {
             // 只并集合：标量是 sync planner 已经裁决过的结果，服务端不得再改。
             record = mergeRecords(remote, record)
@@ -512,9 +529,15 @@ class SidecarStore(
      * @return true 仅当远端确认写入；false 时调用方不得清掉本机唯一副本（否则既没墓碑、
      * 也没本机记录）。保留 best-effort 语义：异常不抛给 UI，只回报没写成功。
      */
-    override suspend fun deleteRecord(bookKey: String): Boolean = runCatching {
+    // AND-P1-17：`runCatching{...}.isSuccess` 把取消也算成「删除失败」，上层会当成
+    // 真实 tombstone 写失败去重试，取消信号就此丢失。
+    override suspend fun deleteRecord(bookKey: String): Boolean = try {
         writeRecordAtomically(recordPath(bookKey), ByteArray(0))
-    }.isSuccess
+        true
+    } catch (e: Exception) {
+        rethrowCancellation(e)
+        false
+    }
 
     /**
      * 原样写一条记录（不改 `updatedAt` / `deviceName`）。
@@ -543,6 +566,7 @@ class SidecarStore(
         val data = try {
             smb.readFile(settings, password, homeIndexPath)
         } catch (e: Exception) {
+            rethrowCancellation(e)  // AND-P1-17：取消必须上抛
             if (isNotFound(e)) return null
             throw e
         }
@@ -553,6 +577,7 @@ class SidecarStore(
         val backup = try {
             smb.readFile(settings, password, "$homeIndexPath.bak")
         } catch (e: Exception) {
+            rethrowCancellation(e)  // AND-P1-17：取消必须上抛
             null
         }
         return backup?.let { decodeHomeIndex(it) }
@@ -568,7 +593,13 @@ class SidecarStore(
      */
     suspend fun saveHomeIndex(index: HomeIndex) {
         ensureContainer()
-        val latest = runCatching { loadHomeIndex() }.getOrNull()
+        // AND-P1-17：取消不能被当成「读不到最新首页记录」，否则会在取消后继续合并写入。
+        val latest = try {
+            loadHomeIndex()
+        } catch (e: Exception) {
+            rethrowCancellation(e)
+            null
+        }
         val merged = HomeIndex.merged(index, latest)
         writeRecordAtomically(
             homeIndexPath,
@@ -596,6 +627,7 @@ class SidecarStore(
         val primary = try {
             readPlanText(readingPlanPath)
         } catch (e: Exception) {
+            rethrowCancellation(e)  // AND-P1-17：取消必须上抛
             logW("阅读计划主文件读取失败，回退 .bak：${e.message}", e)
             null
         }
@@ -625,6 +657,7 @@ class SidecarStore(
         val data = try {
             smb.readFile(settings, password, path)
         } catch (e: Exception) {
+            rethrowCancellation(e)  // AND-P1-17：取消必须上抛
             if (isNotFound(e)) return null
             throw e
         }
@@ -1150,6 +1183,7 @@ class BookRecordSyncer(
             // 协程取消不是网络失败：不能写 pending / 改同步状态，原样交回上层。
             throw e
         } catch (e: Exception) {
+            rethrowCancellation(e)  // AND-P1-17：取消必须上抛
             return stagePending(bookKey, local, e)
         }
 
@@ -1204,6 +1238,7 @@ class BookRecordSyncer(
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
+            rethrowCancellation(e)  // AND-P1-17：取消必须上抛
             logW("读取墓碑 mtime 失败，回退永久压制：$bookKey（${e.message}）", e)
             return false
         }
@@ -1229,6 +1264,7 @@ class BookRecordSyncer(
     } catch (e: kotlinx.coroutines.CancellationException) {
         throw e
     } catch (e: Exception) {
+        rethrowCancellation(e)  // AND-P1-17：取消必须上抛
         false
     }
 
@@ -1321,6 +1357,7 @@ class BookRecordSyncer(
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
+            rethrowCancellation(e)  // AND-P1-17：取消必须上抛
             return SaveResult.Failure(e)
         }
         if (expectedRemote == null) {
@@ -1336,6 +1373,7 @@ class BookRecordSyncer(
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
+            rethrowCancellation(e)  // AND-P1-17：取消必须上抛
             SaveResult.Failure(e)
         }
     }

@@ -316,3 +316,38 @@ kotlinx.serialization.json.internal.JsonDecodingException: Unexpected JSON token
 既有测试未改，回归跑过：`ShelfCollectionStoreTest tests="18" failures="0"`、`ShelfCollectionTest tests="9" failures="0"`。
 
 **未测项**：真实 SMB 上 `collections-v1.json.bak` 的读取（需要 NAS）没跑；`LocalShelfCollectionStorage` 的 `.bak` 落盘要靠 `FakeSharedPreferences` 之外的 Android 运行时，本单测用 FakeStorage 覆盖的是接口语义。
+
+---
+
+## 汇总（WS-A / fix/android-audit-a）
+
+**已修 8 条**：AND-P0-01、AND-P1-01、AND-P1-06、AND-P1-13、AND-P1-15、AND-P2-05、AND-P2-06、AND-P2-08。无未修项。
+
+**跨线契约 AND-P1-10 新增 API（`app/src/main/java/com/leo/bookself/services/BookCache.kt`）**
+
+```kotlin
+private val _generation = MutableStateFlow(0)
+val generation: StateFlow<Int> = _generation.asStateFlow()
+private fun bumpGeneration()
+```
+
+- 公开签名只有 `val generation: StateFlow<Int>`（`kotlinx.coroutines.flow.StateFlow<Int>`）。
+- +1 时机：`clear()` 真删了文件、`evict()` 真删了文件、`store()` / `storeFile()` / `storeFromFile()` 成功落盘后（均 `deleted > 0` 或写入成功才 bump）。
+- 没有调用 `LibraryRepository` 的任何新方法；`SettingsScreen` 的清除缓存调用保持原样，只在调用点上方加了 `// CONTRACT-AND-P1-10: 待主代理接线 LibraryRepository.clearBookCache()`（`SettingsScreen.kt:1248`）。
+
+**编译**：`./gradlew :app:compileDebugKotlin :app:compileDebugUnitTestKotlin` → `BUILD SUCCESSFUL`（JDK21，无 `^e:`）。
+
+**测试（一次定向运行，全部绿）**
+```
+com.leo.bookself.model.ServerSettingsStoreTest        tests="6" failures="0" errors="0"
+com.leo.bookself.model.ManifestBackupRulesTest        tests="2" failures="0" errors="0"
+com.leo.bookself.services.BookCacheEvictTest          tests="3" failures="0" errors="0"
+com.leo.bookself.services.ImportIdentityTest          tests="6" failures="0" errors="0"
+com.leo.bookself.services.ShelfCollectionRecoveryTest tests="7" failures="0" errors="0"
+合计 executed = 24，skipped = 0
+```
+既有测试回归（未改动这些文件）：`ShelfCollectionStoreTest 18/0`、`ShelfCollectionTest 9/0`。
+
+**改动文件（全部在白名单内）**：`AndroidManifest.xml`、`res/xml/backup_rules.xml`（新）、`res/xml/data_extraction_rules.xml`（新）、`model/ServerSettings.kt`、`services/BookCache.kt`、`services/ImportService.kt`、`services/ShelfCollectionStore.kt`、`ui/screens/SettingsScreen.kt`，以及 `app/src/test/.../ServerSettingsStoreTest.kt`、`ManifestBackupRulesTest.kt`、`BookCacheEvictTest.kt`、`ImportIdentityTest.kt`、`ShelfCollectionRecoveryTest.kt`。未触碰任何其它线文件（`git diff --name-only` 已核对为 none）。
+
+**整体未测项**：Compose UI 行为（P1-15 的 skip 判断、P2-05 接线、P2-06 的 collect 刷新）需要 Compose UI test，`app/build.gradle.kts` 属 WS-F 不可改；真实 Keystore 失配与真实 SMB `.bak` 场景需要 Robolectric/instrumented 或 NAS。以上均已在各条小节里标明。

@@ -150,3 +150,49 @@ java.lang.AssertionError: clear 真实删除后 +1 expected:<5> but was:<4>
 改回后 `tests="3" skipped="0" failures="0"`。
 
 **未测项**：主代理把 `generation` 接到 UI 后的重组行为不在本 worktree 范围（WS-C/主代理合并后统一验证）。
+
+---
+
+## AND-P1-13 本机导入 id 加内容维度（P1）
+
+**改动**（`app/src/main/java/com/leo/bookself/services/ImportService.kt`）
+
+| 行 | 内容 |
+| --- | --- |
+| 62-73 | 导入时先对落到临时文件的内容算指纹，再 `resolveImportID(...)` 得到 id；`storedName` 用新 id 前 12 位 |
+| 164-191 | 新增 `internal fun contentFingerprint(file: File): String`：首 4KB + 尾 4KB 的 SHA-256，取前 16 字节小写 hex（对齐 iOS `ImportService.contentFingerprint`） |
+| 193-214 | 新增 `internal fun localImportID(name, byteCount, fingerprint): String`：`SHA256("local|name|bytes|fingerprint")` 前 16 字节 → UUID，公式与 iOS `Book.localFileID(fileName:byteCount:contentFingerprint:)` 一致 |
+| 216-233 | 新增 `internal fun resolveImportID(name, byteCount, fingerprint, legacyStoredFingerprint): String`：指纹缺失→旧公式；书库已有旧公式命名的文件且内容指纹一致→复用旧 id；否则→带内容维度的新 id |
+
+**为什么这样改**：旧代码 `Book.localFileID(name, bytes)` 只哈希「文件名 + 字节数」，两本同名同字节数的书算出同一 id、同一落盘文件名 → 第二本把第一本的文件和元数据一起覆盖，新书直接消失。
+`Book.kt` 不在本 workspace 的改动白名单内，所以没有改 `Book.localFileID` 本身；新公式与 UUID 格式化复制在 `ImportService.kt`（16 字节 → UUID 的格式化逻辑与 `Book.uuidFromPrefix` 输出格式完全相同）。
+
+**兼容老 ID**：旧版本落盘路径是 `<旧 id 前 12 位>-<原名>`。升级后重导同一本书时，重算旧公式、检查那个文件是否存在、再比对内容指纹；一致才复用旧 id（文件路径不变 = 原地更新，阅读进度/书签不丢），不一致则给新 id，不覆盖老书。
+
+**测试**：`app/src/test/java/com/leo/bookself/services/ImportIdentityTest.kt`（6 个用例）
+- `sameNameSameSizeDifferentContentGetsDifferentID`：同目录外两本 6000B、同名、尾部不同 → id 必须不同，且新 id ≠ 旧公式 id，id 前 12 位也不同。
+- `sameContentIsStableAcrossRepeatedImports`：内容相同的两份文件 → id 相同（重导幂等）。
+- `legacyStoredFileWithSameContentKeepsOldID` / `legacyStoredFileWithDifferentContentDoesNotReuseOldID`：老书兼容分支正反两面。
+- `unreadableFileFallsBackToLegacyID`：文件不存在 → 指纹空 → 退回旧公式。
+- `fingerprintSamplesHeadAndTail`：摘要稳定、32 位 hex。
+
+**变异证据（回退即红）**
+1. `resolveImportID` 改回旧实现（直接 `return Book.localFileID(name, byteCount)`，忽略指纹）：
+   ```
+   ImportIdentityTest > legacyStoredFileWithDifferentContentDoesNotReuseOldID FAILED
+   ImportIdentityTest > sameNameSameSizeDifferentContentGetsDifferentID FAILED
+   6 tests completed, 2 failed
+   java.lang.AssertionError: 同名同字节数的不同书必须得到不同 id（AND-P1-13）. Actual: 2d4b8294-f37c-8fc3-7a10-8b6252ee2d2b
+   ```
+2. 只删掉「老书兼容」分支：
+   ```
+   ImportIdentityTest > legacyStoredFileWithSameContentKeepsOldID FAILED
+   6 tests completed, 1 failed
+   org.junit.ComparisonFailure: 内容相同的老文件必须复用旧 id（兼容升级前导入的书）
+       expected:<[2d4b8294-f37c-8fc3-7a10-8b6252ee2d2b]> but was:<[6d7ef34f-4230-17ec-13e6-b6c1f020db31]>
+   ```
+改回后：`tests="6" skipped="0" failures="0"`。
+
+**未测项**
+- `ImportService.importUris()` 端到端（要 `Context` + `ContentResolver`）没跑：单测只覆盖纯函数层（指纹 / id / 兼容决策）。真机导入同名同大小两本书需要 instrumented 测试。
+- 内容抽查只取首尾 4KB，理论上「首尾相同、只有中段不同」的两本书仍会同 id。这是对齐 iOS 的既有取舍（整本哈希对 100MB PDF 太贵），已在代码注释写明。

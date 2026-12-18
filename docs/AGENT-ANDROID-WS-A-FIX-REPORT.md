@@ -1,0 +1,53 @@
+# Android WS-A 修复报告（AND-P0-01 / P1-01 / P1-06 / P1-13 / P1-15 / P2-05 / P2-06 / P2-08）
+
+- worktree：`/Users/leo/Desktop/.bookself-wt/android-audit-a`（分支 `fix/android-audit-a`）
+- 依据：`/Users/leo/Desktop/Bookself_Audit_Report.md`（2026-12-17）
+- 构建：`JAVA_HOME=...jdk-21.0.13.1+2`、`ANDROID_HOME=~/Library/Android/sdk`、`JAVA_OPTS=-XX:ReservedCodeCacheSize=64M`
+- 纪律：只跑 `:app:compileDebugKotlin :app:compileDebugUnitTestKotlin` 与带 `--tests` 的单类测试，不跑全量 `testDebugUnitTest` / `assembleDebug`（构建权归 WS-C）。
+
+---
+
+## AND-P0-01 加密存储异常兜底 + 备份规则（P0）
+
+**改动**
+
+| 文件 | 内容 |
+| --- | --- |
+| `app/src/main/AndroidManifest.xml:10-11` | `<application>` 增加 `android:fullBackupContent="@xml/backup_rules"`、`android:dataExtractionRules="@xml/data_extraction_rules"` |
+| `app/src/main/res/xml/backup_rules.xml`（新建） | `<full-backup-content>` 排除 `sharedpref/bookself_secure.xml` |
+| `app/src/main/res/xml/data_extraction_rules.xml`（新建） | `cloud-backup` 与 `device-transfer` 两段都排除 `sharedpref/bookself_secure.xml` |
+| `model/ServerSettings.kt:107-165` | 新增 `internal interface SecureStringStore`（`get` / `put` / `remove` / `reset`）与 `EncryptedSecureStringStore`（`reset()` 丢弃缓存实例 + `context.deleteSharedPreferences("bookself_secure")`） |
+| `model/ServerSettings.kt:166-171` | 新增 `data class SecurePassword(value, unavailable)`：区分「没设过密码」与「解不开」 |
+| `model/ServerSettings.kt:180-190` | 主构造改为 `internal constructor(prefs, secure)`，公开 `constructor(context)` 保持不变（App 调用点零改动） |
+| `model/ServerSettings.kt:299-350` | `readPassword` 用 try/catch 兜住 `AEADBadTagException`；`setPassword` 失败时 `secure.reset()` 后重试一次，仍失败只记 `lastSecureError` 不抛 |
+| `model/ServerSettings.kt:361-372` / `284-288` | `ensureLoaded` 的老密码迁移、`deleteProfile` 的清密码也改成 `runCatching`，首次加载不再因加密存储异常崩 |
+
+**为什么这样改**：密文绑在 Keystore 设备主密钥上，主密钥不进备份也不随换机直传，恢复后
+`EncryptedSharedPreferences.getString` 必抛 `AEADBadTagException`。之前 `passwordFor`
+直接读，异常顺着设置页 / 同步线程冒出去 → 崩溃；同时备份还会把这份永远解不开的密文搬到新机器。
+
+**测试**：`app/src/test/java/com/leo/bookself/model/ServerSettingsStoreTest.kt`（3 用例，fake secure store 模拟 AEAD 失败）、
+`app/src/test/java/com/leo/bookself/model/ManifestBackupRulesTest.kt`（2 用例，直接校验 manifest 属性与两份 xml 的 exclude）。
+
+**未测项**：真实 `EncryptedSharedPreferences` + Keystore 失配场景无法在 JVM 单测复现（需 Robolectric/instrumented，
+`app/build.gradle.kts` 属 WS-F 不许加依赖）；`EncryptedSecureStringStore.reset()` 的 `deleteSharedPreferences` 实机行为未覆盖，只覆盖了端口契约。
+
+**变异证据（回退即红）**
+
+1. 回退 `AndroidManifest.xml` 的两条备份属性 → `ManifestBackupRulesTest.manifestDeclaresBothBackupRuleFiles` 失败：
+   ```
+   java.lang.AssertionError: 缺少 android:fullBackupContent="@xml/backup_rules"（API < 31 的备份规则）
+       at ManifestBackupRulesTest.kt:30
+   ```
+2. 回退 `backup_rules.xml` 的 exclude 行 → `bothRuleFilesExcludeSecurePrefs` 失败：
+   ```
+   java.lang.AssertionError: backup_rules.xml 未排除 bookself_secure.xml，备份会把解不开的密文带到新机器
+       at ManifestBackupRulesTest.kt:45
+   ```
+3. 回退 `readPassword` 的 try/catch → `readFailureIsReportedAsUnavailableInsteadOfCrashing` 直接崩：
+   ```
+   java.lang.IllegalStateException: java.security.GeneralSecurityException: AEADBadTagException
+       at ServerSettingsStore.readPassword(ServerSettings.kt:306)
+       at ServerSettingsStoreTest.readFailureIsReportedAsUnavailableInsteadOfCrashing(ServerSettingsStoreTest.kt:71)
+   ```
+   三次回退均为 `5 tests completed, 2 failed` / `2 tests completed, 1 failed`；改回后 `tests="3" failures="0"` + `tests="2" failures="0"` 全绿。

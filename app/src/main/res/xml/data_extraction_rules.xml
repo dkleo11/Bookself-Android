@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  API 31+ 的备份 / 换机直传规则（`android:dataExtractionRules`）。
+
+  云端备份与设备直传都会带走 `bookself_secure.xml` 的密文，但都不会带走 Keystore
+  里的设备主密钥。恢复后密文解不开（`AEADBadTagException`），因此两种通道都排除
+  这份加密偏好，避免「换机后一读密码就崩」。
+-->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="bookself_secure.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="bookself_secure.xml" />
+    </device-transfer>
+</data-extraction-rules>

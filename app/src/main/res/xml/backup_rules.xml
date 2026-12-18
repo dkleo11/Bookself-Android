@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  API < 31 的自动备份规则（`android:fullBackupContent`）。
+
+  `bookself_secure.xml` 是 EncryptedSharedPreferences 落盘文件，密文由 Android
+  Keystore 里的设备主密钥加密。主密钥**不会**跟着系统备份走：重装 / 换机恢复后
+  密文还在但解不开（`AEADBadTagException`）。把它备份出去只会让恢复后的 App
+  每次读密码都失败，所以这里显式排除。
+
+  下载缓存（cacheDir/BookCache）本来就不参与自动备份，不需要在这里重复排除。
+-->
+<full-backup-content>
+    <exclude domain="sharedpref" path="bookself_secure.xml" />
+</full-backup-content>

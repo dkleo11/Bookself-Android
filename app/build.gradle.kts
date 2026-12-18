@@ -1,4 +1,5 @@
 import java.io.File
+import java.util.Properties
 
 plugins {
     id("com.android.application")
@@ -7,11 +8,33 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization")
 }
 
-// 发布签名：沿用 ~/.android/debug.keystore（与已发布的 1.1.x 同一证书，
-// SHA-256 e67f8057…5d9db2，老用户可覆盖升级）。口令是公开的 "android"，
-// keystore 本身不入库；在其他机器上若没有该文件则跳过签名，
-// assembleRelease 仍产出 unsigned 包而不是配置失败。
-val releaseKeystore = File(System.getProperty("user.home"), ".android/debug.keystore")
+// ─── 发布签名：正式 release keystore（2026-12-18 起）───
+//
+// 属性文件（不入库，权限 600）：~/.bookself-release/keystore.properties
+//   storeFile / storePassword / keyAlias / keyPassword
+// CI 可用环境变量覆盖：BOOKSELF_KEYSTORE_FILE / BOOKSELF_KEYSTORE_PASSWORD /
+//   BOOKSELF_KEY_ALIAS / BOOKSELF_KEY_PASSWORD（见 docs/SIGNING.md §4）。
+//
+// 找不到 keystore 时**不**回退到 debug 签名，直接产出 unsigned 包：
+// 宁可构建失败在安装期，也不能用错证书签出一个"看着能装、老用户装不上"的包。
+// 证书变更的兼容性后果见 docs/SIGNING.md §3。
+val keystorePropsFile = File(System.getProperty("user.home"), ".bookself-release/keystore.properties")
+val signingProps = Properties().apply {
+    if (keystorePropsFile.isFile) keystorePropsFile.inputStream().use { load(it) }
+}
+
+fun signingValue(envName: String, propName: String): String? =
+    System.getenv(envName)?.takeIf { it.isNotBlank() } ?: signingProps.getProperty(propName)?.takeIf { it.isNotBlank() }
+
+val releaseStoreFile = signingValue("BOOKSELF_KEYSTORE_FILE", "storeFile")?.let { File(it) }
+val hasReleaseKeystore = releaseStoreFile?.isFile == true
+
+if (!hasReleaseKeystore) {
+    logger.warn(
+        "[bookself] 未找到发布 keystore（$keystorePropsFile 或 BOOKSELF_KEYSTORE_FILE），" +
+            "assembleRelease 将产出 unsigned 包。发布流程见 docs/SIGNING.md。"
+    )
+}
 
 android {
     namespace = "com.leo.bookself"
@@ -28,11 +51,11 @@ android {
 
     signingConfigs {
         create("release") {
-            if (releaseKeystore.exists()) {
-                storeFile = releaseKeystore
-                storePassword = "android"
-                keyAlias = "androiddebugkey"
-                keyPassword = "android"
+            if (hasReleaseKeystore) {
+                storeFile = releaseStoreFile
+                storePassword = signingValue("BOOKSELF_KEYSTORE_PASSWORD", "storePassword")
+                keyAlias = signingValue("BOOKSELF_KEY_ALIAS", "keyAlias")
+                keyPassword = signingValue("BOOKSELF_KEY_PASSWORD", "keyPassword")
             }
         }
     }
@@ -40,15 +63,15 @@ android {
     buildTypes {
         release {
             // ─── AND-P2-09 签名与压缩策略说明（改配置前先读 docs/SIGNING.md）───
-            // 1) 签名必须与已发布的 1.1.x 一致（同一证书）：当前兼容签名证书
-            //    SHA-256 = E6:7F:80:57:C4:05:6B:1C:1A:24:49:B3:A0:DE:CF:B9:
-            //              73:6D:D3:EC:C8:2F:23:95:10:4E:4E:C3:76:5D:9D:B2
-            //    （keystore: ~/.android/debug.keystore, alias androiddebugkey，
-            //      完整指纹、备份与校验方法见 docs/SIGNING.md）。
-            //    换签名后已装 1.1.x 的用户无法覆盖升级（install 会报
-            //    INSTALL_FAILED_UPDATE_INCOMPATIBLE），因此在更换签名之前必须先
-            //    规划迁移方案（旧包内引导下载安装 / 提示卸载重装 / 分发渠道过渡版本），
-            //    不能只改 signingConfig 就发版。keystore 本体不入库，见 docs/SIGNING.md。
+            // 1) 2026-12-18 起 release 使用正式 release keystore：
+            //    CN=Bookself, O=dkleo11，RSA 4096，SHA-256 = C3:32:9A:05:FA:30:37:04:
+            //    83:AA:B4:AB:00:0B:17:92:B7:A7:8A:F0:37:66:AE:B1:A8:55:FC:4E:ED:58:B3:F3
+            //    （keystore ~/.bookself-release/release.jks + 同目录 keystore.properties，
+            //      均不入库；完整指纹、归档与校验方法见 docs/SIGNING.md §1/§2）。
+            //    ⚠ 与已发布 1.1.x 使用的 debug 证书（E6:7F:80:57…5D:9D:B2）不同：
+            //    已装 1.1.x 的用户无法覆盖升级（install 报
+            //    INSTALL_FAILED_UPDATE_INCOMPATIBLE），必须卸载重装。
+            //    迁移引导见 docs/SIGNING.md §3，未走完迁移流程前不要发正式版。
             // 2) isMinifyEnabled = false 是刻意保留的，不要为了减体积直接改成 true：
             //    开启 R8 之前必须先补齐 keep 规则并做真机回归，至少覆盖
             //    SMBJ（0.13.0，反射 + org.bouncycastle）、PDFBox-Android（JNI/资源加载）、
@@ -56,7 +79,7 @@ android {
             //    以及阅读计划/书架 JSON 的读写通路。keep 规则草案见 docs/SIGNING.md。
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            if (releaseKeystore.exists()) signingConfig = signingConfigs.getByName("release")
+            if (hasReleaseKeystore) signingConfig = signingConfigs.getByName("release")
         }
     }
 

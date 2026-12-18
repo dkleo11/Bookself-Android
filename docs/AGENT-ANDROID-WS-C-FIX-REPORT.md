@@ -182,12 +182,35 @@
 
 ---
 
-## 全量验证
+## 全量验证（本 worktree 落盘输出）
 
-见交付回复中的 `:app:testDebugUnitTest --rerun-tasks` / `:app:assembleDebug` 真实输出（actionable tasks 全部
-executed、XML 用例与失败数）。
+```
+./gradlew :app:testDebugUnitTest --rerun-tasks --console=plain
+BUILD SUCCESSFUL in 2m 42s
+22 actionable tasks: 22 executed          # 全部 executed，无 UP-TO-DATE
+
+XML 统计（app/build/test-results/testDebugUnitTest/*.xml）:
+files 115  tests 997  skipped 1  failures 0  errors 0
+（含新增 AndroidAuditRecordStampTest 5 条 + AndroidAuditSyncReportTest 3 条）
+
+./gradlew :app:assembleDebug --console=plain
+BUILD SUCCESSFUL in 1m 1s
+35 actionable tasks: 19 executed, 16 up-to-date
+app/build/outputs/apk/debug/app-debug.apk  43,224,196 B  Dec 18 11:32
+```
+`assembleDebug` 的 16 个 up-to-date 是紧接前面 `--rerun-tasks` 全量测试里刚执行过的同一批任务（同一 daemon
+会话），不是陈旧缓存；APK 时间戳为本轮构建产物。
 
 ## 未修项
 
 无（本批 15 条全部落地）。**未测项**按上面各条列出，集中在：SMB 网络行为、Android Context 相关、
 并发/取消时序、以及 AND-P1-08 与 iOS 的真机联调。`model/ReadingPlan.kt` 未改，理由见开头。
+
+## 变异证据覆盖情况（如实）
+
+- 有完整「回退即红」证据：**AND-P1-07**、**AND-P2-04**（见各自小节，真实断言文本 + XML 计数）。
+- 其余 13 条无变异证据，原因统一：修复点在 SMB 网络路径 / Android Context / 并发时序，本仓库单测
+  没有可注入的假 SMB 与假 Context 脚手架（`SmbClient` 直接依赖 smbj，`LibraryRepository` 需要
+  `Context`+`SettingsStore`）。为它们搭脚手架会改动非白名单测试文件，按约束没有动。
+  风险提示：这 13 条的「正确性」目前只有编译与代码评审保证，需要主代理合并后的真机 / 集成环境验证。
+

@@ -1,6 +1,9 @@
 package com.leo.bookself.ui.screens
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.SharedPreferences
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -59,6 +62,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.leo.bookself.data.LibraryRepository
 import com.leo.bookself.data.RemoteState
 import com.leo.bookself.design.BooksTheme
@@ -99,17 +106,53 @@ fun HomeScreen(
         context.getSharedPreferences("bookself", Context.MODE_PRIVATE)
     }
     var planTick by remember { mutableStateOf(0) }
-    DisposableEffect(prefs) {
+    // AND-P1-16：跨零点/改系统日期后要重算「今天」。minutesFor() 每次按 LocalDate.now() 读，
+    // 所以这里把 today 作为 remember 的 key，日期一变（广播 / ON_RESUME 轮询）就重读。
+    var today by remember { mutableStateOf(java.time.LocalDate.now()) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(prefs, lifecycleOwner) {
         val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-            if (key == null || key.startsWith("bookself.readingPlan")) {
+            // AND-P1-16：同行设备同步来的时长写在 bookself.readingTime.peerSeconds.* 前缀下
+            // （ReadingPlan.syncReadingTime 写），只监听 bookself.readingPlan* 会漏掉。
+            // model/ReadingPlan.kt 归 WS-C；建议后续由它暴露前缀常量，这里改用引用。
+            if (key == null ||
+                key.startsWith("bookself.readingPlan") ||
+                key.startsWith("bookself.readingTime.peerSeconds.")
+            ) {
                 planTick += 1
             }
         }
         prefs.registerOnSharedPreferenceChangeListener(listener)
-        onDispose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+        // 日期变更：Android 没有 iOS .NSCalendarDayChanged 那样的回调，
+        // 用 ACTION_DATE_CHANGED（改日期/时区/时间）广播 + ON_RESUME 校验兜底。
+        val dateReceiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                today = java.time.LocalDate.now()
+                planTick += 1
+            }
+        }
+        val dateFilter = IntentFilter().apply {
+            addAction(Intent.ACTION_DATE_CHANGED)
+            addAction(Intent.ACTION_TIME_CHANGED)
+            addAction(Intent.ACTION_TIMEZONE_CHANGED)
+        }
+        ContextCompat.registerReceiver(context, dateReceiver, dateFilter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val now = java.time.LocalDate.now()
+                if (now != today) today = now
+                planTick += 1
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            prefs.unregisterOnSharedPreferenceChangeListener(listener)
+            runCatching { context.unregisterReceiver(dateReceiver) }
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
     }
-    val todayMinutes = remember(planTick, readingPlan) { readingPlan.minutesFor() }
-    val dailyGoal = remember(planTick, readingPlan) { readingPlan.dailyGoalMinutes }
+    val todayMinutes = remember(planTick, today, readingPlan) { readingPlan.minutesFor() }
+    val dailyGoal = remember(planTick, today, readingPlan) { readingPlan.dailyGoalMinutes }
 
     var showReadingPlan by remember { mutableStateOf(false) }
 

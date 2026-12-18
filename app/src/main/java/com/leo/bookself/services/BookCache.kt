@@ -3,6 +3,9 @@ package com.leo.bookself.services
 import android.content.Context
 import com.leo.bookself.model.CacheLimitOption
 import com.leo.bookself.model.ServerSettings
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import java.io.File
@@ -52,6 +55,21 @@ class BookCache private constructor(
     @Volatile
     var limitBytes: Long = initialLimit.coerceAtLeast(0)
         private set
+
+    private val _generation = MutableStateFlow(0)
+
+    /**
+     * 缓存内容代数（`AND-P1-06` / `AND-P1-10` 契约）：每次实际新增或删除缓存文件后 +1。
+     *
+     * 书库 / 详情页 / 设置页靠它知道「缓存真的变了」，而不是各自轮询或假设。
+     * 只订阅，不要直接改；写入点是 [store] / [storeFile] / [storeFromFile] 成功后
+     * 与 [clear] / [evict] 实际删掉文件时。
+     */
+    val generation: StateFlow<Int> = _generation.asStateFlow()
+
+    private fun bumpGeneration() {
+        _generation.value = _generation.value + 1
+    }
 
     private val coverExtensions = setOf("jpg", "jpeg", "png", "heic", "heif", "webp", "gif", "bmp", "tif", "tiff")
 
@@ -120,12 +138,16 @@ class BookCache private constructor(
         }
         // 新文件保护：单个文件就超过上限时也要留着，否则返回的 File 当场失效。
         evict(preserving = setOf(target))
+        bumpGeneration()
         return target
     }
 
     /**
      * 从本机文件流式写入缓存（导入上传成功后调用）。语义与 [store] 相同：
      * 先写唯一临时文件、原子替换、失败清理；整本书不读进内存。
+     *
+     * 落盘后同样跑 [evict]（`AND-P1-06`）：以前只有 [store] 会回收，流式下载 /
+     * 本机上传走这里，缓存上限对它们完全失效。
      */
     @Throws(IOException::class)
     fun storeFile(source: File, key: String, fileExtension: String): File {
@@ -146,10 +168,12 @@ class BookCache private constructor(
             } catch (e: IOException) {
                 throw IOException("缓存写入失败", e)
             }
-            return target
         } finally {
             if (temp.exists()) temp.delete()
         }
+        evict(preserving = setOf(target))
+        bumpGeneration()
+        return target
     }
 
     /**
@@ -173,6 +197,9 @@ class BookCache private constructor(
         } catch (e: IOException) {
             throw IOException("缓存写入失败", e)
         }
+        // `AND-P1-06`：流式下载是**大文件**主路径，以前这里不回收，缓存上限形同虚设。
+        evict(preserving = setOf(target))
+        bumpGeneration()
         return target
     }
 
@@ -190,24 +217,31 @@ class BookCache private constructor(
     }
 
     fun clear() {
+        var deleted = 0
         for (dir in listOf(booksDir, coversDir, tmpDir)) {
-            dir.listFiles()?.forEach { runCatching { it.deleteRecursively() } }
+            dir.listFiles()?.forEach { if (runCatching { it.deleteRecursively() }.getOrDefault(false)) deleted++ }
         }
         ensureDirs()
+        if (deleted > 0) bumpGeneration()
     }
 
     fun evict(preserving: Set<File> = emptySet()) {
         purgeStaleTemps()
         val files = cachedFiles(booksDir) + cachedFiles(coversDir)
         var total = files.sumOf { it.length() }
+        var deleted = 0
         val now = System.currentTimeMillis()
         for (file in files.sortedBy { it.lastModified() }) {
             if (total <= limitBytes) break
             if (file in preserving) continue
             if (now - file.lastModified() < FRESH_WINDOW_MS) continue
             val length = file.length()
-            if (file.delete()) total -= length
+            if (file.delete()) {
+                total -= length
+                deleted++
+            }
         }
+        if (deleted > 0) bumpGeneration()
     }
 
     private fun cachedFiles(dir: File): List<File> =

@@ -84,3 +84,69 @@ java.lang.AssertionError: 并发读写抛了异常：ConcurrentModificationExcep
 改回后：`tests="4" skipped="0" failures="0" errors="0"`（BUILD SUCCESSFUL in 9s）。
 
 **未测项**：跨进程（多进程访问同一份偏好）无锁语义不在本次范围；`onChanged` 回调若在锁内回调 UI 层后再次重入 store，靠同一线程可重入锁保证不死锁，未构造该用例。
+
+---
+
+## AND-P1-06 `storeFile()` / `storeFromFile()` 落盘后补 `evict()`（P1）
+
+**改动**（`app/src/main/java/com/leo/bookself/services/BookCache.kt`）
+
+| 行 | 内容 |
+| --- | --- |
+| 153-178 | `storeFile()`：`return target` 从 `try` 里搬到 `finally` 之后，落盘成功再跑 `evict(preserving = setOf(target))` + `bumpGeneration()` |
+| 191-204 | `storeFromFile()`：`Files.move` 成功后同样跑 `evict(preserving = setOf(target))` + `bumpGeneration()` |
+
+`evict(preserving = setOf(target))` 沿用 `store()` 已有的「新写入文件即使单个超限也保留」保护，避免返回的 `File` 当场失效。
+
+**测试**：`app/src/test/java/com/leo/bookself/services/BookCacheEvictTest.kt`
+- `storeFileEvictsDownToLimit`：上限 100B，先存 80B 旧书（`lastModified` 拨到 1 小时前绕过 60s 新鲜保护），再存 80B → 断言第一本被删、总占用回到 80B。
+- `storeFromFileEvictsDownToLimit`：同样场景走流式路径（`newTempFile` → `storeFromFile`）。
+- `generationAdvancesOnWritesAndRealDeletions`：见 AND-P1-10。
+
+**变异证据（回退即红）**
+1. 去掉 `storeFromFile()` 的 `evict(preserving = ...)`：
+   ```
+   BookCacheEvictTest > storeFromFileEvictsDownToLimit FAILED
+   3 tests completed, 1 failed
+   java.lang.AssertionError: storeFromFile（流式下载主路径）未回收超限旧文件
+   ```
+2. 去掉 `storeFile()` 的 `evict(preserving = ...)`：
+   ```
+   BookCacheEvictTest > storeFileEvictsDownToLimit FAILED
+   3 tests completed, 1 failed
+   java.lang.AssertionError: storeFile 未回收：超限后最旧那本必须被删除（AND-P1-06）
+   ```
+改回后：`tests="3" skipped="0" failures="0"`。
+
+**未测项**：真实 SMB 大文件流式下载的端到端占用（需 NAS + 真机），单测只覆盖 `BookCache` 自身的限额语义。
+
+---
+
+## AND-P1-10（跨线契约）`BookCache.generation: StateFlow<Int>`
+
+**新增公开 API（完整签名）**
+
+```kotlin
+// app/src/main/java/com/leo/bookself/services/BookCache.kt:59-72
+private val _generation = MutableStateFlow(0)
+val generation: StateFlow<Int> = _generation.asStateFlow()
+private fun bumpGeneration()
+```
+
+- 类型：`kotlinx.coroutines.flow.StateFlow<Int>`（只读，订阅方不能改；初值 0，进程内单调递增）。
+- 递增点：`store()` 成功（140-141）、`storeFile()` 成功（174-175）、`storeFromFile()` 成功（201-202）、`clear()` 实际删除过文件（225）、`evict()` 实际删除过文件（244）。
+- 未递增：`cachedFile()` 命中（只 touch mtime，内容没变）、`evict()` 没删任何文件、`clear()` 目录本来就是空的。
+
+**本 worktree 没有调用任何 `LibraryRepository` 新方法**（WS-C 在另一 worktree 添加，这里不存在）；`SettingsScreen` 的「清除设备缓存」调用点只加了契约注释，未改调用。
+
+**测试**：`BookCacheEvictTest.generationAdvancesOnWritesAndRealDeletions` 断言 0 → 1（storeFile）→ 2（store）→ 无删除不变 → 3（`setLimit(0)` 触发真实删除）→ 4（storeFromFile）→ 5（clear）。
+
+**变异证据（回退即红）**：去掉 `clear()` 里的 `if (deleted > 0) bumpGeneration()`：
+```
+BookCacheEvictTest > generationAdvancesOnWritesAndRealDeletions FAILED
+3 tests completed, 1 failed
+java.lang.AssertionError: clear 真实删除后 +1 expected:<5> but was:<4>
+```
+改回后 `tests="3" skipped="0" failures="0"`。
+
+**未测项**：主代理把 `generation` 接到 UI 后的重组行为不在本 worktree 范围（WS-C/主代理合并后统一验证）。

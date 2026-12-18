@@ -169,6 +169,12 @@ internal interface ShelfCollectionStorage {
 
     /** 原子写入整份文件；`backup` 是上一份可解码的内容，服务器侧会写成 `.bak`。 */
     suspend fun write(encoded: String, backup: String?)
+
+    /**
+     * 读上一份可解码的备份（`AND-P2-08`）：主文件解析不了时用它恢复。
+     * 默认 null —— 没有备份能力的实现保持原样。
+     */
+    suspend fun readBackup(): String? = null
 }
 
 internal class LocalShelfCollectionStorage(
@@ -178,8 +184,15 @@ internal class LocalShelfCollectionStorage(
     override suspend fun read(): String? = prefs.getString(key, null)
 
     override suspend fun write(encoded: String, backup: String?) {
-        check(prefs.edit().putString(key, encoded).commit()) { "无法保存收藏夹。" }
+        // `AND-P2-08`：本机以前压根没存备份（`backup` 参数被丢掉），主键被写坏就整份没了。
+        val editor = prefs.edit().putString(key, encoded)
+        if (backup != null) editor.putString(backupKey(), backup)
+        check(editor.commit()) { "无法保存收藏夹。" }
     }
+
+    override suspend fun readBackup(): String? = prefs.getString(backupKey(), null)
+
+    private fun backupKey(): String = "$key.bak"
 }
 
 internal class ServerShelfCollectionStorage(
@@ -208,6 +221,15 @@ internal class ServerShelfCollectionStorage(
             bytes = encoded.encodeToByteArray(),
             backupBytes = backup?.encodeToByteArray(),
         )
+    }
+
+    override suspend fun readBackup(): String? = try {
+        fs.readFile(settings, password, "$path.bak").decodeToString()
+    } catch (error: kotlinx.coroutines.CancellationException) {
+        throw error
+    } catch (_: Exception) {
+        // 备份只是兜底：读不到（不存在 / 权限 / 传输失败）就当没有，别让 load 更糟。
+        null
     }
 
     private fun isMissingFile(error: Exception): Boolean {
@@ -251,7 +273,33 @@ class ShelfCollectionStore internal constructor(
 
     private val json = Json { encodeDefaults = true; ignoreUnknownKeys = true }
 
-    suspend fun load(): List<ShelfCollection> = decode(storage.read())
+    suspend fun load(): List<ShelfCollection> = readSnapshot().collections
+
+    /** 一份读出来的快照：原文（写入时当 `.bak`）+ 解析后的列表。 */
+    private class Snapshot(val text: String?, val collections: List<ShelfCollection>)
+
+    /**
+     * 读快照（`AND-P2-08`）：**主文件解析不了 / 为空**时才回退 `.bak`，恢复成功后立刻把
+     * 恢复内容回写主文件（同时刷新备份）。以前 `.bak` 只写不读，主文件被截断一次，
+     * 收藏夹就静默变空、下一次写入再把空列表落盘，等于真把数据抹掉了。
+     *
+     * 两边都解析不了时保持旧行为：主文件存在就抛解析错误（让上层提示用户），
+     * 只有主文件本来不存在才算首次运行、返回空列表。
+     */
+    private suspend fun readSnapshot(): Snapshot {
+        val raw = storage.read()
+        decodeOrNull(raw)?.let { return Snapshot(raw, it) }
+
+        val backup = runCatching { storage.readBackup() }.getOrNull()
+        val recovered = decodeOrNull(backup)
+        if (recovered != null && backup != null) {
+            runCatching { storage.write(backup, backup = backup) }
+            return Snapshot(backup, recovered)
+        }
+
+        if (raw.isNullOrBlank()) return Snapshot(raw, emptyList())
+        return Snapshot(raw, decode(raw))
+    }
 
     suspend fun create(name: String, bookKey: String? = null): List<ShelfCollection> {
         val collections = load()
@@ -298,14 +346,19 @@ class ShelfCollectionStore internal constructor(
      * 会基于旧快照覆盖前一次的成员。
      */
     private suspend fun persist(local: List<ShelfCollection>, edit: ShelfCollectionEdit): List<ShelfCollection> {
-        val remoteText = storage.read()
-        val merged = applyCollectionEdit(local, decode(remoteText), edit)
-        storage.write(json.encodeToString(merged), backup = remoteText)
+        val snapshot = readSnapshot()
+        val merged = applyCollectionEdit(local, snapshot.collections, edit)
+        storage.write(json.encodeToString(merged), backup = snapshot.text)
         return merged
     }
 
     private fun decode(source: String?): List<ShelfCollection> =
         if (source == null) emptyList() else json.decodeFromString(source)
+
+    private fun decodeOrNull(source: String?): List<ShelfCollection>? {
+        if (source.isNullOrBlank()) return null
+        return runCatching { json.decodeFromString<List<ShelfCollection>>(source) }.getOrNull()
+    }
 
     companion object {
         const val LOCAL_KEY = "bookself.localShelfCollections.v1"

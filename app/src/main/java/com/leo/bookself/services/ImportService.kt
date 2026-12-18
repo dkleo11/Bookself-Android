@@ -10,8 +10,10 @@ import com.leo.bookself.model.BookOrigin
 import kotlinx.coroutines.CancellationException
 import java.io.File
 import java.io.IOException
+import java.security.MessageDigest
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.util.UUID
 
 class ImportService(
     private val context: Context,
@@ -56,8 +58,19 @@ class ImportService(
             val format = resolveImportFormat(name, context.contentResolver.getType(uri), headBytes(temp))
                 ?: throw IllegalArgumentException("「$name」不是 EPUB 或 PDF 文件")
 
-            val id = Book.localFileID(name, bytes)
-            val storedName = "${id.take(12)}-${storedNameForImport(name, format)}"
+            // `AND-P1-13`：id 必须带内容维度。只按「文件名 + 字节数」派生 id 时，两本同名
+            // 同字节数的不同书会算出同一个 id、同一个落盘文件名，第二次导入把第一本的
+            // 文件和元数据一起覆盖掉（对齐 iOS `Book.localFileID(fileName:byteCount:contentFingerprint:)`）。
+            val fingerprint = contentFingerprint(temp)
+            val storedBase = storedNameForImport(name, format)
+            // 兼容老版本：升级前导入的书落在 `<旧 id 前 12 位>-<原名>`，前 12 位不足以还原
+            // 完整 id，所以重算旧公式并核对那个文件的内容指纹——内容一致才认为「就是这一本」，
+            // 复用它原来的 id，阅读进度等记录不会断。
+            val legacyID = Book.localFileID(name, bytes)
+            val legacyFingerprint = File(booksDir, "${legacyID.take(12)}-$storedBase")
+                .takeIf { it.isFile }?.let { contentFingerprint(it) }
+            val id = resolveImportID(name, bytes, fingerprint, legacyFingerprint)
+            val storedName = "${id.take(12)}-$storedBase"
             val destination = File(booksDir, storedName)
             // 原子替换：重导失败时旧文件还在，不会出现「书没了」。
             Files.move(temp.toPath(), destination.toPath(), StandardCopyOption.REPLACE_EXISTING)
@@ -142,4 +155,79 @@ internal fun storedNameForImport(name: String, format: BookFormat): String {
     val sanitized = storableName(name)
     val ext = sanitized.substringAfterLast('.', "")
     return if (ext.isEmpty()) "$sanitized.${format.name}" else sanitized
+}
+
+// ---------------------------------------------------------------------------
+// 本机导入 id 的内容维度（`AND-P1-13`）
+// ---------------------------------------------------------------------------
+
+/** 抽样宽度：首 4KB + 尾 4KB，与 iOS `ImportService.contentFingerprint` 一致。 */
+private const val FINGERPRINT_SAMPLE_BYTES = 4096
+
+/**
+ * 内容抽样摘要：首 4KB + 尾 4KB 的 SHA-256（取前 16 字节转小写 hex）。
+ *
+ * 对齐 iOS `ImportService.contentFingerprint`。整本哈希对 100MB+ 的 PDF 太贵（导入路径
+ * 要读两遍全文），抽样已足够区分「同名同字节数的不同书」。读不到文件时返回空串，
+ * 调用方退回旧公式——宁可算成新旧两种 id 里已知的那种，也不要造出一个读不回来的 id。
+ */
+internal fun contentFingerprint(file: File): String {
+    if (!file.isFile) return ""
+    val sample = runCatching {
+        val size = file.length()
+        val buffer = java.io.ByteArrayOutputStream()
+        file.inputStream().use { input -> buffer.write(input.readNBytes(FINGERPRINT_SAMPLE_BYTES)) }
+        if (size > FINGERPRINT_SAMPLE_BYTES) {
+            java.io.RandomAccessFile(file, "r").use { raf ->
+                raf.seek(size - FINGERPRINT_SAMPLE_BYTES)
+                val tail = ByteArray(FINGERPRINT_SAMPLE_BYTES)
+                raf.readFully(tail)
+                buffer.write(tail)
+            }
+        }
+        buffer.toByteArray()
+    }.getOrNull() ?: return ""
+    if (sample.isEmpty()) return ""
+    val digest = MessageDigest.getInstance("SHA-256").digest(sample)
+    return digest.take(16).joinToString("") { "%02x".format(it) }
+}
+
+/**
+ * 带内容维度的本机书 id，与 iOS `Book.localFileID(fileName:byteCount:contentFingerprint:)`
+ * 同一公式（`SHA256("local|name|bytes|fingerprint")` 前 16 字节 → UUID 字符串），
+ * 因此同一本书两端算出同一个 id。
+ *
+ * 注：`Book.kt` 不属本次可改范围（WS-A 白名单只到 `ImportService.kt`），所以这里的
+ * UUID 格式化重复了 `Book.uuidFromPrefix` 的 16 字节 → UUID 逻辑，输出格式完全相同。
+ */
+internal fun localImportID(name: String, byteCount: Long, fingerprint: String): String {
+    val digest = MessageDigest.getInstance("SHA-256")
+        .digest("local|$name|$byteCount|$fingerprint".toByteArray(Charsets.UTF_8))
+    val buf = digest.copyOfRange(0, 16)
+    return UUID.fromString(
+        "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x".format(
+            buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+            buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+        )
+    ).toString()
+}
+
+/**
+ * 决定这次导入用的 id：
+ * 1. 抽不出指纹（权限 / 文件被清走）→ 旧公式，行为与升级前一致；
+ * 2. 书库里已存在旧公式命名的文件且**内容指纹一致** → 复用旧 id（老书的阅读进度、
+ *    页码、书签都不会断），文件路径也不变，等于原地更新；
+ * 3. 其余 → 带内容维度的新 id，同名同字节数的另一本书不会再覆盖第一本。
+ */
+internal fun resolveImportID(
+    name: String,
+    byteCount: Long,
+    fingerprint: String,
+    legacyStoredFingerprint: String?,
+): String {
+    if (fingerprint.isEmpty()) return Book.localFileID(name, byteCount)
+    if (legacyStoredFingerprint != null && legacyStoredFingerprint == fingerprint) {
+        return Book.localFileID(name, byteCount)
+    }
+    return localImportID(name, byteCount, fingerprint)
 }

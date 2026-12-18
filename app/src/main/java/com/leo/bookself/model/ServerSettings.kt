@@ -2,6 +2,9 @@ package com.leo.bookself.model
 
 import android.content.Context
 import android.content.SharedPreferences
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import com.leo.bookself.data.serverIdentityFor
@@ -104,6 +107,71 @@ object CacheLimitOption {
 }
 
 /**
+ * 加密字符串存储端口（只存服务器密码）。
+ *
+ * 读 / 写都可能抛异常：换机恢复、Keystore 主密钥损坏、系统安全存储不可用时，
+ * 密文还在却解不开（`AEADBadTagException` / `GeneralSecurityException`）。
+ * 调用方必须区分「根本没设过密码」与「读不出来」——见 [ServerSettingsStore.readPassword]。
+ */
+internal interface SecureStringStore {
+    fun get(key: String): String?
+    fun put(key: String, value: String)
+    fun remove(key: String)
+
+    /** 丢弃损坏的加密存储（含密文文件），下次访问重建一份空存储。 */
+    fun reset() = Unit
+}
+
+/** [SecureStringStore] 的 `EncryptedSharedPreferences` 实现。 */
+internal class EncryptedSecureStringStore(private val context: Context) : SecureStringStore {
+    private var cached: SharedPreferences? = null
+
+    private fun open(): SharedPreferences = synchronized(this) {
+        cached ?: run {
+            val masterKey = MasterKey.Builder(context)
+                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                .build()
+            EncryptedSharedPreferences.create(
+                context,
+                SECURE_PREF_NAME,
+                masterKey,
+                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
+            ).also { cached = it }
+        }
+    }
+
+    override fun get(key: String): String? = open().getString(key, null)
+
+    override fun put(key: String, value: String) {
+        open().edit().putString(key, value).apply()
+    }
+
+    override fun remove(key: String) {
+        open().edit().remove(key).apply()
+    }
+
+    /**
+     * 密钥失配后重建：旧密文已不可能解开，删掉整份偏好让下一次访问重新生成
+     * （与 `AND-P0-01` 的「安全重建损坏密钥文件」同一件事）。
+     */
+    override fun reset() {
+        synchronized(this) { cached = null }
+        runCatching { context.deleteSharedPreferences(SECURE_PREF_NAME) }
+    }
+
+    companion object {
+        const val SECURE_PREF_NAME = "bookself_secure"
+    }
+}
+
+/**
+ * 密码读取结果。[unavailable] 为 true 表示**加密存储读不出来**，不是「用户没设过密码」：
+ * 此时 [value] 一定是空串，但调用方不得据此把空密码写回去（`AND-P1-15`）。
+ */
+data class SecurePassword(val value: String, val unavailable: Boolean = false)
+
+/**
  * 多服务器配置仓库：`profiles` 多套共存，`settings` 指向当前服务器。
  *
  * - 老的单配置（`bookself.serverSettings`）自动迁成第一条（固定 id `legacy`），
@@ -111,50 +179,62 @@ object CacheLimitOption {
  * - 密码按 profile 分区存 EncryptedSharedPreferences；老密码会复制到新键。
  * - 仍然写一份老 `settings` 键，兼容 `BookCache` 与旧版本。
  */
-class ServerSettingsStore(context: Context) {
-    private val prefs: SharedPreferences = context.getSharedPreferences("bookself", Context.MODE_PRIVATE)
+class ServerSettingsStore internal constructor(
+    private val prefs: SharedPreferences,
+    private val secure: SecureStringStore,
+) {
+    /** App 入口：普通配置走 `bookself`，密码走 EncryptedSharedPreferences。 */
+    constructor(context: Context) : this(
+        prefs = context.getSharedPreferences(LEGACY_PREF_FILE, Context.MODE_PRIVATE),
+        secure = EncryptedSecureStringStore(context),
+    )
+
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true; explicitNulls = false }
     private val listSerializer = ListSerializer(ServerSettings.serializer())
-
-    private val securePrefs: SharedPreferences by lazy {
-        val masterKey = MasterKey.Builder(context)
-            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-            .build()
-        EncryptedSharedPreferences.create(
-            context,
-            "bookself_secure",
-            masterKey,
-            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
-        )
-    }
 
     private var cache: MutableList<ServerSettings>? = null
     private var cachedActiveID: String? = null
 
+    /** 最近一次加解密失败的原始异常（只作诊断用，不参与业务逻辑）。 */
+    @Volatile
+    var lastSecureError: Throwable? = null
+        private set
+
+    private val _revision = MutableStateFlow(0)
+
+    /**
+     * 配置代数（`AND-P2-06`）：任何一次真实写入（改当前配置、新增 / 编辑 / 删除 / 切换
+     * 服务器、写密码）后 +1。设置页订阅它刷新界面，替掉原来 800ms 一轮的无限轮询。
+     */
+    val revision: StateFlow<Int> = _revision.asStateFlow()
+
+    private fun bumpRevision() {
+        _revision.value = _revision.value + 1
+    }
+
     /** 全部服务器配置（副本）。 */
     val profiles: List<ServerSettings>
-        get() = ensureLoaded().toList()
+        @Synchronized get() = ensureLoaded().toList()
 
     val activeProfileID: String
-        get() {
+        @Synchronized get() {
             ensureLoaded()
             return cachedActiveID.orEmpty()
         }
 
     /** 当前服务器的配置。写入即更新当前 profile 并持久化。 */
     var settings: ServerSettings
-        get() {
+        @Synchronized get() {
             val list = ensureLoaded()
             val active = cachedActiveID
             return list.firstOrNull { it.profileID == active } ?: list.firstOrNull() ?: ServerSettings()
         }
-        set(value) {
+        @Synchronized set(value) {
+            val list = ensureLoaded()
             var next = value
             if (next.profileID.isBlank()) {
-                next = next.copy(profileID = activeProfileID.ifBlank { ServerSettings.LEGACY_PROFILE_ID })
+                next = next.copy(profileID = cachedActiveID ?: ServerSettings.LEGACY_PROFILE_ID)
             }
-            val list = ensureLoaded()
             val index = list.indexOfFirst { it.profileID == next.profileID }
             if (index >= 0) list[index] = next else list.add(next)
             if (cachedActiveID.isNullOrBlank() || cachedActiveID == next.profileID) {
@@ -163,23 +243,28 @@ class ServerSettingsStore(context: Context) {
             }
             persistProfiles(list)
             onChanged?.invoke(next)
+            bumpRevision()
         }
 
     var onChanged: ((ServerSettings) -> Unit)? = null
 
+    @Synchronized
     fun profile(id: String): ServerSettings? = ensureLoaded().firstOrNull { it.profileID == id }
 
     /** 切换当前服务器；不自动刷新书库，调用方负责触发。 */
+    @Synchronized
     fun activate(id: String) {
         val list = ensureLoaded()
         if (list.none { it.profileID == id }) return
         if (cachedActiveID == id) return
         setActive(id)
-        writeLegacyActive(profile(id) ?: return)
+        writeLegacyActive(list.first { it.profileID == id })
         onChanged?.invoke(settings)
+        bumpRevision()
     }
 
     /** 新增一台服务器（未配置），不自动切换当前服务器。 */
+    @Synchronized
     fun addProfile(name: String? = null): ServerSettings {
         val list = ensureLoaded()
         val profile = ServerSettings().copy(
@@ -189,10 +274,12 @@ class ServerSettingsStore(context: Context) {
         )
         list.add(profile)
         persistProfiles(list)
+        bumpRevision()
         return profile
     }
 
     /** 编辑页保存：替换整条配置。 */
+    @Synchronized
     fun updateProfile(profile: ServerSettings) {
         val list = ensureLoaded()
         val index = list.indexOfFirst { it.profileID == profile.profileID }
@@ -203,8 +290,11 @@ class ServerSettingsStore(context: Context) {
             onChanged?.invoke(profile)
         }
         persistProfiles(list)
+        bumpRevision()
     }
 
+    /** 删除一台服务器；至少保留一台。 */
+    @Synchronized
     fun deleteProfile(id: String) {
         val list = ensureLoaded()
         if (list.size <= 1) return
@@ -216,10 +306,11 @@ class ServerSettingsStore(context: Context) {
             onChanged?.invoke(next)
         }
         persistProfiles(list)
-        securePrefs.edit().remove(passwordKey(id)).apply()
-        if (id == ServerSettings.LEGACY_PROFILE_ID) {
-            securePrefs.edit().remove(KEY_LEGACY_PASSWORD).apply()
-        }
+        runCatching {
+            secure.remove(passwordKey(id))
+            if (id == ServerSettings.LEGACY_PROFILE_ID) secure.remove(KEY_LEGACY_PASSWORD)
+        }.onFailure { lastSecureError = it }
+        bumpRevision()
     }
 
     /** 作者栏的来源名（「本机」/ profile 显示名 / 「服务器」），按书的服务器身份匹配。 */
@@ -228,26 +319,58 @@ class ServerSettingsStore(context: Context) {
     // ---------------------------------------------------------------- password
 
     var password: String
-        get() = passwordFor(settings)
-        set(value) = setPassword(value, settings)
+        @Synchronized get() = passwordFor(settings)
+        @Synchronized set(value) = setPassword(value, settings)
 
-    fun passwordFor(profile: ServerSettings): String {
-        val scoped = securePrefs.getString(passwordKey(profile.profileID), "") ?: ""
-        if (scoped.isNotEmpty()) return scoped
-        if (profile.profileID.ifBlank { ServerSettings.LEGACY_PROFILE_ID } == ServerSettings.LEGACY_PROFILE_ID) {
-            return securePrefs.getString(KEY_LEGACY_PASSWORD, "") ?: ""
+    /**
+     * 读密码，并把「没设过密码」与「密文解不开」分开告诉调用方（`AND-P0-01` / `AND-P1-15`）。
+     *
+     * 以前这里直接访问 `EncryptedSharedPreferences`：换机恢复、Keystore 主密钥失效时
+     * `getString` 会抛 `AEADBadTagException`，在设置页 / 同步线程上直接崩。
+     */
+    @Synchronized
+    fun readPassword(profile: ServerSettings): SecurePassword {
+        return try {
+            val scoped = secure.get(passwordKey(profile.profileID)) ?: ""
+            if (scoped.isNotEmpty()) {
+                SecurePassword(scoped)
+            } else if (isLegacyProfile(profile)) {
+                SecurePassword(secure.get(KEY_LEGACY_PASSWORD) ?: "")
+            } else {
+                SecurePassword("")
+            }
+        } catch (e: Exception) {
+            // 解不开就不给密码，但明确标记 unavailable：调用方不能把空串当「用户清空」写回。
+            lastSecureError = e
+            SecurePassword("", unavailable = true)
         }
-        return ""
     }
 
+    fun passwordFor(profile: ServerSettings): String = readPassword(profile).value
+
+    /**
+     * 写密码。加密存储不可用时先重建一次（旧密文反正解不开），仍失败就只记录错误，
+     * 绝不把异常抛到 UI / 同步线程上（`AND-P0-01`）。
+     */
+    @Synchronized
     fun setPassword(value: String, profile: ServerSettings) {
         val id = profile.profileID.ifBlank { ServerSettings.LEGACY_PROFILE_ID }
-        securePrefs.edit().putString(passwordKey(id), value).apply()
-        if (id == ServerSettings.LEGACY_PROFILE_ID) {
+        val keys = buildList {
+            add(passwordKey(id))
             // 兼容仍读老键的 BookCache / 旧版本。
-            securePrefs.edit().putString(KEY_LEGACY_PASSWORD, value).apply()
+            if (id == ServerSettings.LEGACY_PROFILE_ID) add(KEY_LEGACY_PASSWORD)
         }
-        onChanged?.invoke(settings)
+        repeat(2) { attempt ->
+            try {
+                keys.forEach { secure.put(it, value) }
+                lastSecureError = null
+                onChanged?.invoke(settings)
+                return
+            } catch (e: Exception) {
+                lastSecureError = e
+                if (attempt == 0) runCatching { secure.reset() }
+            }
+        }
     }
 
     // ------------------------------------------------------------ persistence
@@ -263,12 +386,15 @@ class ServerSettingsStore(context: Context) {
                 name = legacy.name.trim().ifEmpty { "家庭服务器" },
             )
             list = mutableListOf(legacy)
-            val storedLegacy = securePrefs.getString(KEY_LEGACY_PASSWORD, "") ?: ""
-            if (storedLegacy.isNotEmpty() &&
-                (securePrefs.getString(passwordKey(legacy.profileID), "") ?: "").isEmpty()
-            ) {
-                securePrefs.edit().putString(passwordKey(legacy.profileID), storedLegacy).apply()
-            }
+            // 老密码复制到新键：加密存储不可用时静默跳过（首次加载不该因此崩）。
+            runCatching {
+                val storedLegacy = secure.get(KEY_LEGACY_PASSWORD) ?: ""
+                if (storedLegacy.isNotEmpty() &&
+                    (secure.get(passwordKey(legacy.profileID)) ?: "").isEmpty()
+                ) {
+                    secure.put(passwordKey(legacy.profileID), storedLegacy)
+                }
+            }.onFailure { lastSecureError = it }
             persistProfiles(list)
             setActive(legacy.profileID)
             writeLegacyActive(legacy)
@@ -310,7 +436,12 @@ class ServerSettingsStore(context: Context) {
     private fun passwordKey(profileID: String): String =
         "bookself.smbPassword.${profileID.ifBlank { ServerSettings.LEGACY_PROFILE_ID }}"
 
+    private fun isLegacyProfile(profile: ServerSettings): Boolean =
+        profile.profileID.ifBlank { ServerSettings.LEGACY_PROFILE_ID } == ServerSettings.LEGACY_PROFILE_ID
+
     companion object {
+        /** 普通配置的偏好文件名（与旧版本一致，迁移后才能读到老配置）。 */
+        private const val LEGACY_PREF_FILE = "bookself"
         private const val KEY_PROFILES = "bookself.serverProfiles"
         private const val KEY_ACTIVE_PROFILE = "bookself.activeServerProfileID"
         private const val KEY_LEGACY_SETTINGS = "bookself.serverSettings"

@@ -100,7 +100,6 @@ import com.leo.bookself.ui.components.AppIconSection
 import com.leo.bookself.ui.components.ScreenTitleRow
 import com.leo.bookself.ui.components.isWideLayout
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -140,7 +139,6 @@ fun SettingsScreen(
     var profiles by remember { mutableStateOf(settingsStore.profiles) }
     var activeProfileID by remember { mutableStateOf(settingsStore.activeProfileID) }
     var serverView by remember { mutableStateOf<ServerView>(ServerView.Main) }
-    var portText by remember { mutableStateOf(settings.port.toString()) }
     var appearance by remember { mutableStateOf(appearanceMode) }
     // 全局 E-Ink Mode：重启生效。这里只读「已保存」的偏好用于显示勾选状态，
     // 运行期行为由 Application 启动时的 EInkMode.isBootEnabled 快照决定。
@@ -245,21 +243,25 @@ fun SettingsScreen(
         usage = withContext(Dispatchers.IO) { cache.usage() }
     }
 
-    // Folder selection happens in the parent-owned browser; poll the shared
-    // store so the displayed path refreshes once the picker writes it.
+    // 文件夹选择器写在父级的 store 里，本页要跟着刷新。以前是每 800ms 无限轮询
+    // （`AND-P2-06`：耗电，墨水屏下还会持续白唤醒）；现在订阅 ServerSettingsStore.revision，
+    // 只在配置真的被写过时才更新状态。
     LaunchedEffect(settingsStore) {
-        while (true) {
-            delay(800)
+        settingsStore.revision.collect {
             val latest = settingsStore.settings
             val latestProfiles = settingsStore.profiles
             val latestActive = settingsStore.activeProfileID
-            if (latest != settings) {
-                if (latest.port != settings.port) portText = latest.port.toString()
-                settings = latest
-            }
+            if (latest != settings) settings = latest
             if (latestProfiles != profiles) profiles = latestProfiles
             if (latestActive != activeProfileID) activeProfileID = latestActive
         }
+    }
+
+    // `AND-P2-05`：切换 / 删除服务器会换到另一套 cacheLimitBytes，缓存上限必须立刻跟上，
+    // 否则旧配额一直生效到下次进设置页。
+    val syncCacheLimit = {
+        val limit = settingsStore.settings.cacheLimitBytes
+        if (cache.limitBytes != limit) scope.launch(Dispatchers.IO) { cache.setLimit(limit) }
     }
 
     val dark = MaterialTheme.colorScheme.background.luminance() < 0.5f
@@ -315,7 +317,14 @@ fun SettingsScreen(
                     serverView = ServerView.Edit(profile, "", isNew = true)
                 },
                 onEdit = { profile ->
-                    serverView = ServerView.Edit(profile, settingsStore.passwordFor(profile))
+                    // `AND-P1-15`：必须区分「本来就没设密码」和「密文解不开」，否则编辑页
+                    // 会把空串当成用户清空，静默覆盖掉还能用的密码；反过来也会挡住主动清空。
+                    val secure = settingsStore.readPassword(profile)
+                    serverView = ServerView.Edit(
+                        profile = profile,
+                        password = secure.value,
+                        passwordUnavailable = secure.unavailable,
+                    )
                 },
                 onActivate = { profile ->
                     settingsStore.activate(profile.profileID)
@@ -324,6 +333,7 @@ fun SettingsScreen(
                     profiles = settingsStore.profiles
                     activeProfileID = settingsStore.activeProfileID
                     settings = settingsStore.settings
+                    syncCacheLimit()
                 },
                 onDelete = { profile ->
                     settingsStore.deleteProfile(profile.profileID)
@@ -334,11 +344,13 @@ fun SettingsScreen(
                     profiles = settingsStore.profiles
                     activeProfileID = settingsStore.activeProfileID
                     settings = settingsStore.settings
+                    syncCacheLimit()
                 },
             )
             is ServerView.Edit -> ServerProfileEditorPane(
                 initial = view.profile,
                 initialPassword = view.password,
+                passwordUnavailable = view.passwordUnavailable,
                 isNew = view.isNew,
                 isActive = view.profile.profileID == activeProfileID,
                 smb = library.smb,
@@ -346,11 +358,12 @@ fun SettingsScreen(
                 onBrowse = { draft, secret ->
                     serverView = ServerView.Browse(draft, secret)
                 },
-                onSave = { draft, secret, makeActive ->
+                onSave = { draft, secret, makeActive, secretTouched ->
                     settingsStore.updateProfile(draft)
-                    // EncryptedSharedPreferences 读取失败时 passwordFor 返回空串；
-                    // 原配置本来有密码就别把空串写回去（否则等于静默清掉已存密码）。
-                    if (secret.isNotEmpty() || view.password.isEmpty()) {
+                    // `AND-P1-15`：只有「密文读不出来 且 用户没动过密码框」才跳过写入，
+                    // 免得把解不开的旧密文替换成空串；用户主动清空密码点保存必须真的落盘为空。
+                    val skipWrite = view.passwordUnavailable && !secretTouched
+                    if (!skipWrite) {
                         settingsStore.setPassword(secret, draft)
                     }
                     if (makeActive && settingsStore.activeProfileID != draft.profileID) {
@@ -555,7 +568,7 @@ fun SettingsScreen(
                     )
                 }
             }
-            SettingsFooter("立即同步会刷新服务器书库，并把阅读记录（进度 / 标注 / 书签）、阅读计划、首页记录与收藏夹一起推送和拉取。App 在前台时每约 3 分钟自动检查一次服务器：本机有未同步改动会先上传再拉取，失败只落本机待重试并显示图标，不会打断阅读。")
+            SettingsFooter("立即同步会刷新服务器书库，并把阅读记录（进度 / 标注 / 书签）、阅读计划、首页记录与收藏夹一起推送和拉取。App 在前台时每约 30 秒被动检查一次服务器：本机有未同步改动会先上传再拉取，失败只落本机待重试并显示图标，不会打断阅读。")
 
             // 服务器：主屏只显示每台配置的名称与地址摘要；用户名/密码在二级编辑页。
             SettingsSection(title = "服务器", cardColor = cardColor) {
@@ -1232,6 +1245,7 @@ fun SettingsScreen(
                         onClick = {
                             showClearConfirm = false
                             scope.launch {
+                                // CONTRACT-AND-P1-10: 待主代理接线 LibraryRepository.clearBookCache()
                                 withContext(Dispatchers.IO) { cache.clear() }
                                 usage = withContext(Dispatchers.IO) { cache.usage() }
                             }
@@ -1406,6 +1420,8 @@ private sealed interface ServerView {
         val profile: ServerSettings,
         val password: String,
         val isNew: Boolean = false,
+        /** 密文读不出来（Keystore / 密文损坏）：`password` 是空串，但不代表「用户没设过密码」。 */
+        val passwordUnavailable: Boolean = false,
     ) : ServerView
     data class Browse(val profile: ServerSettings, val password: String) : ServerView
 }
@@ -1551,12 +1567,13 @@ private fun ServerProfilesPane(
 private fun ServerProfileEditorPane(
     initial: ServerSettings,
     initialPassword: String,
+    passwordUnavailable: Boolean,
     isNew: Boolean,
     isActive: Boolean,
     smb: SmbClient,
     onBack: () -> Unit,
     onBrowse: (ServerSettings, String) -> Unit,
-    onSave: (ServerSettings, String, Boolean) -> Unit,
+    onSave: (ServerSettings, String, Boolean, Boolean) -> Unit,
 ) {
     var name by remember { mutableStateOf(initial.name) }
     var host by remember { mutableStateOf(initial.host) }
@@ -1565,6 +1582,8 @@ private fun ServerProfileEditorPane(
     var username by remember { mutableStateOf(initial.username) }
     var folderPath by remember { mutableStateOf(initial.folderPath) }
     var secret by remember { mutableStateOf(initialPassword) }
+    // 用户是否亲手动过密码框：只有「读不出密文 + 没动过」才不允许覆盖（`AND-P1-15`）。
+    var secretTouched by remember { mutableStateOf(false) }
     var makeActive by remember { mutableStateOf(isActive) }
     var isTesting by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf<String?>(null) }
@@ -1615,7 +1634,7 @@ private fun ServerProfileEditorPane(
             )
             TextButton(
                 enabled = !name.trim().isEmpty(),
-                onClick = { onSave(draft(), secret, makeActive) },
+                onClick = { onSave(draft(), secret, makeActive, secretTouched) },
             ) {
                 Text("保存", fontWeight = FontWeight.SemiBold)
             }
@@ -1670,7 +1689,7 @@ private fun ServerProfileEditorPane(
             SettingsFieldRow(
                 label = "密码",
                 value = secret,
-                onValueChange = { secret = it; status = null; statusIsError = false },
+                onValueChange = { secret = it; secretTouched = true; status = null; statusIsError = false },
                 placeholder = "未设置",
                 keyboardType = KeyboardType.Password,
                 isPassword = true,

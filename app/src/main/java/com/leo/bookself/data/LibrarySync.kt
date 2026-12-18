@@ -35,7 +35,11 @@ data class FullSyncReport(
 ) {
     val succeeded: Boolean
         get() = libraryError == null && planSynced && homeSynced &&
-            recordFailures == 0 && collectionsError == null
+            recordFailures == 0 && collectionsError == null &&
+            // AND-P2-04：还有待重试 / 有冲突时不算「同步成功」。旧实现只看 recordFailures，
+            // 首轮写失败但已落 pending（recordFailures=0、remaining>0）会显示成同步成功，
+            // 用户以为进度已上云，关掉 App 就再也没人重试。
+            recordsRemainingPending == 0 && recordConflicts == 0
 
     /** 与 iOS `FullSyncReport.summary` 同口径的一行摘要。 */
     val summary: String

@@ -51,3 +51,36 @@
        at ServerSettingsStoreTest.readFailureIsReportedAsUnavailableInsteadOfCrashing(ServerSettingsStoreTest.kt:71)
    ```
    三次回退均为 `5 tests completed, 2 failed` / `2 tests completed, 1 failed`；改回后 `tests="3" failures="0"` + `tests="2" failures="0"` 全绿。
+
+---
+
+## AND-P1-01 `ServerSettingsStore` 全量加锁（P1）
+
+**改动**（`app/src/main/java/com/leo/bookself/model/ServerSettings.kt`）
+
+| 行 | 内容 |
+| --- | --- |
+| 201-202 | `profiles` getter → `@Synchronized`，仍返回 `toList()` 快照 |
+| 205-209 | `activeProfileID` getter → `@Synchronized` |
+| 211-233 | `settings` getter / setter → `@Synchronized`（`ensureLoaded()` 提前到 setter 首行，保持原有「先加载再兜底 legacy id」语义） |
+| 235 / 239 / 250 / 264 / 278 | `profile()` / `activate()` / `addProfile()` / `updateProfile()` / `deleteProfile()` → `@Synchronized` |
+| 302-303 | `password` getter / setter → `@Synchronized` |
+| 311 / 335 / 358 | `readPassword()` / `setPassword()` / `ensureLoaded()`（原本已加）→ 同一把实例锁 |
+
+**为什么这样改**：之前只有 `ensureLoaded` 加锁，`profiles` / `settings` / `addProfile` 都直接迭代或修改同一个 `MutableList`。
+设置页读 `profiles` 的同时同步线程写 `settings` → `ConcurrentModificationException` 直接崩；`ArrayList.add` 并发还会丢写。
+现在所有读写都落在同一把 `@Synchronized` 实例锁上，`profiles` 仍返回 `toList()` 拷贝，外部迭代不会再被内部写入打断。
+
+**测试**：`ServerSettingsStoreTest.concurrentWritersKeepProfilesConsistent` —— 8 线程 × 100 次混合 `profiles` / `settings` 读、`settings` 写、`addProfile`，断言
+①无异常；②配置条数 == `1 + 8×(100/4) = 201`（丢写就少）；③profileID 无重复。
+
+**变异证据（回退即红）**：去掉 `profiles` getter、`settings` getter/setter、`addProfile` 的 `@Synchronized` 后重跑：
+```
+> Task :app:testDebugUnitTest FAILED
+ServerSettingsStoreTest > concurrentWritersKeepProfilesConsistent FAILED
+4 tests completed, 1 failed
+java.lang.AssertionError: 并发读写抛了异常：ConcurrentModificationException: null
+```
+改回后：`tests="4" skipped="0" failures="0" errors="0"`（BUILD SUCCESSFUL in 9s）。
+
+**未测项**：跨进程（多进程访问同一份偏好）无锁语义不在本次范围；`onChanged` 回调若在锁内回调 UI 层后再次重入 store，靠同一线程可重入锁保证不死锁，未构造该用例。

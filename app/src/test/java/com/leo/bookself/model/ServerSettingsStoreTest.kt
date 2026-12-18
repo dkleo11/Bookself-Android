@@ -90,4 +90,55 @@ class ServerSettingsStoreTest {
 
         assertEquals("重建后的第二次写入必须成功", "home-pass", store.passwordFor(store.settings))
     }
+
+    /**
+     * `AND-P1-01` 回归：多线程同时读 `profiles` / 写 `settings` / `addProfile`。
+     *
+     * 之前只有 `ensureLoaded` 加了锁，其余方法直接迭代 / 修改同一个 `MutableList`
+     * → `ConcurrentModificationException`、丢写、越界。变异点：去掉任一方法的
+     * `@Synchronized`，本用例要么抛异常，要么配置条数对不上。
+     */
+    @Test
+    fun concurrentWritersKeepProfilesConsistent() {
+        val store = store(FakeSecureStore())
+        store.settings // 触发首次加载，先建出 legacy 配置
+
+        val threads = 8
+        val iterations = 100
+        val errors = java.util.Collections.synchronizedList(mutableListOf<Throwable>())
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(threads)
+        val start = java.util.concurrent.CountDownLatch(1)
+        repeat(threads) { t ->
+            pool.submit {
+                start.await()
+                repeat(iterations) { i ->
+                    try {
+                        when ((t + i) % 4) {
+                            0 -> store.profiles
+                            1 -> store.settings
+                            2 -> store.addProfile("并发-$t-$i")
+                            else -> store.settings = store.settings.copy(
+                                cacheLimitBytes = 50L * 1024 * 1024 * (i + 1),
+                            )
+                        }
+                    } catch (e: Throwable) {
+                        errors.add(e)
+                    }
+                }
+            }
+        }
+        start.countDown()
+        pool.shutdown()
+        check(pool.awaitTermination(120, java.util.concurrent.TimeUnit.SECONDS)) { "压测线程未在 120s 内结束" }
+
+        assertTrue(
+            "并发读写抛了异常：" + (errors.firstOrNull()?.let { "${it::class.java.simpleName}: ${it.message}" } ?: ""),
+            errors.isEmpty(),
+        )
+        // 每线程 100 次里 (t+i)%4==2 有 25 次，8 线程共 200 次 addProfile，加 legacy 共 201 条。
+        val expected = 1 + threads * (iterations / 4)
+        val actual = store.profiles.size
+        assertEquals("并发 addProfile 丢了配置（丢写 = 没锁住）", expected, actual)
+        assertEquals("配置 id 必须唯一，不能出现同 id 双条", actual, store.profiles.map { it.profileID }.distinct().size)
+    }
 }

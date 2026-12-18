@@ -199,27 +199,27 @@ class ServerSettingsStore internal constructor(
 
     /** 全部服务器配置（副本）。 */
     val profiles: List<ServerSettings>
-        get() = ensureLoaded().toList()
+        @Synchronized get() = ensureLoaded().toList()
 
     val activeProfileID: String
-        get() {
+        @Synchronized get() {
             ensureLoaded()
             return cachedActiveID.orEmpty()
         }
 
     /** 当前服务器的配置。写入即更新当前 profile 并持久化。 */
     var settings: ServerSettings
-        get() {
+        @Synchronized get() {
             val list = ensureLoaded()
             val active = cachedActiveID
             return list.firstOrNull { it.profileID == active } ?: list.firstOrNull() ?: ServerSettings()
         }
-        set(value) {
+        @Synchronized set(value) {
+            val list = ensureLoaded()
             var next = value
             if (next.profileID.isBlank()) {
-                next = next.copy(profileID = activeProfileID.ifBlank { ServerSettings.LEGACY_PROFILE_ID })
+                next = next.copy(profileID = cachedActiveID ?: ServerSettings.LEGACY_PROFILE_ID)
             }
-            val list = ensureLoaded()
             val index = list.indexOfFirst { it.profileID == next.profileID }
             if (index >= 0) list[index] = next else list.add(next)
             if (cachedActiveID.isNullOrBlank() || cachedActiveID == next.profileID) {
@@ -232,19 +232,22 @@ class ServerSettingsStore internal constructor(
 
     var onChanged: ((ServerSettings) -> Unit)? = null
 
+    @Synchronized
     fun profile(id: String): ServerSettings? = ensureLoaded().firstOrNull { it.profileID == id }
 
     /** 切换当前服务器；不自动刷新书库，调用方负责触发。 */
+    @Synchronized
     fun activate(id: String) {
         val list = ensureLoaded()
         if (list.none { it.profileID == id }) return
         if (cachedActiveID == id) return
         setActive(id)
-        writeLegacyActive(profile(id) ?: return)
+        writeLegacyActive(list.first { it.profileID == id })
         onChanged?.invoke(settings)
     }
 
     /** 新增一台服务器（未配置），不自动切换当前服务器。 */
+    @Synchronized
     fun addProfile(name: String? = null): ServerSettings {
         val list = ensureLoaded()
         val profile = ServerSettings().copy(
@@ -258,6 +261,7 @@ class ServerSettingsStore internal constructor(
     }
 
     /** 编辑页保存：替换整条配置。 */
+    @Synchronized
     fun updateProfile(profile: ServerSettings) {
         val list = ensureLoaded()
         val index = list.indexOfFirst { it.profileID == profile.profileID }
@@ -270,6 +274,8 @@ class ServerSettingsStore internal constructor(
         persistProfiles(list)
     }
 
+    /** 删除一台服务器；至少保留一台。 */
+    @Synchronized
     fun deleteProfile(id: String) {
         val list = ensureLoaded()
         if (list.size <= 1) return
@@ -293,8 +299,8 @@ class ServerSettingsStore internal constructor(
     // ---------------------------------------------------------------- password
 
     var password: String
-        get() = passwordFor(settings)
-        set(value) = setPassword(value, settings)
+        @Synchronized get() = passwordFor(settings)
+        @Synchronized set(value) = setPassword(value, settings)
 
     /**
      * 读密码，并把「没设过密码」与「密文解不开」分开告诉调用方（`AND-P0-01` / `AND-P1-15`）。
@@ -302,6 +308,7 @@ class ServerSettingsStore internal constructor(
      * 以前这里直接访问 `EncryptedSharedPreferences`：换机恢复、Keystore 主密钥失效时
      * `getString` 会抛 `AEADBadTagException`，在设置页 / 同步线程上直接崩。
      */
+    @Synchronized
     fun readPassword(profile: ServerSettings): SecurePassword {
         return try {
             val scoped = secure.get(passwordKey(profile.profileID)) ?: ""
@@ -325,6 +332,7 @@ class ServerSettingsStore internal constructor(
      * 写密码。加密存储不可用时先重建一次（旧密文反正解不开），仍失败就只记录错误，
      * 绝不把异常抛到 UI / 同步线程上（`AND-P0-01`）。
      */
+    @Synchronized
     fun setPassword(value: String, profile: ServerSettings) {
         val id = profile.profileID.ifBlank { ServerSettings.LEGACY_PROFILE_ID }
         val keys = buildList {

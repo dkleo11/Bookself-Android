@@ -1501,10 +1501,13 @@ class RecordSyncCoordinatorChainTest {
         // 镜像与基线内容一致：本机没有待推送改动。
         seed(root, base, mirror = base)
         val remote = MemoryRemote(base)
-        // 服务器 mtime 比基线记录时间早 5 秒（跨设备时钟偏差）：仍满足
-        // `modified <= baselineMillis + 2s` → pull 跳过，不逐本读。
+        // 服务器 mtime 比基线记录时间早 5 秒（跨设备时钟偏差）：AND-P1-07 之后
+        // 判定只比上一轮枚举的 (modified, size)，与设备时钟无关。
         val modified = Instant.parse(base.updatedAt).toEpochMilli() - 5_000L
         val coordinator = coordinator(root, remote, modified)
+
+        // AND-P1-07：先用当前枚举种子上一轮指纹（服务器记录未变 → 本轮不该逐本读）。
+        coordinator.primeServerStampsForTests()
 
         val pull = coordinator.pullRecords(listOf(book()))
 
@@ -1536,6 +1539,9 @@ class RecordSyncCoordinatorChainTest {
             scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
         )
 
+        // AND-P1-07：先用当前枚举种子上一轮指纹（服务器记录未变 → 本轮不该逐本读）。
+        coordinator.primeServerStampsForTests()
+
         coordinator.seed(listOf(book()))
         assertEquals(BookSyncState.NOT_SYNCED, coordinator.stateOf("book-1")?.state)
 
@@ -1559,6 +1565,9 @@ class RecordSyncCoordinatorChainTest {
         val remote = MemoryRemote(base)
         val modified = Instant.parse(base.updatedAt).toEpochMilli() - 5_000L
         val coordinator = coordinator(root, remote, modified)
+
+        // AND-P1-07：先用当前枚举种子上一轮指纹（服务器记录未变 → 本轮不该逐本读）。
+        coordinator.primeServerStampsForTests()
 
         val pull = coordinator.pullRecords(listOf(book()))
 
@@ -1650,7 +1659,7 @@ class RecordSyncCoordinatorChainTest {
     }
 
     /**
-     * 指纹未变（服务器记录文件 mtime 不晚于 baseline+2s）也要防书架漂移：
+     * 指纹未变（本轮枚举的 modified/size 与上一轮相同）也要防书架漂移：
      * baseline 已经是服务器 66%，但 books 表停在 2% 时，不读远端、不写盘，
      * 直接把 baseline 交给 onPulled 回写书架，否则列表永远显示 2%。
      */
@@ -1662,6 +1671,9 @@ class RecordSyncCoordinatorChainTest {
         val remote = MemoryRemote(base)
         val modified = Instant.parse(base.updatedAt).toEpochMilli() + 1_000L
         val coordinator = coordinator(root, remote, modified)
+
+        // AND-P1-07：先用当前枚举种子上一轮指纹（服务器记录未变 → 本轮不该逐本读）。
+        coordinator.primeServerStampsForTests()
 
         var applied: BookRecord? = null
         val pull = coordinator.pullRecords(listOf(book().copy(progress = 0.02))) { _, record ->
@@ -1688,6 +1700,9 @@ class RecordSyncCoordinatorChainTest {
         val remote = MemoryRemote(base)
         val modified = Instant.parse(base.updatedAt).toEpochMilli() + 1_000L
         val coordinator = coordinator(root, remote, modified)
+
+        // AND-P1-07：先用当前枚举种子上一轮指纹（服务器记录未变 → 本轮不该逐本读）。
+        coordinator.primeServerStampsForTests()
 
         var applied: BookRecord? = null
         val pull = coordinator.pullRecords(listOf(book().copy(progress = 0.6553))) { _, record ->
@@ -2135,6 +2150,9 @@ class RecordSyncCoordinatorChainTest {
         val modified = Instant.parse(base.updatedAt).toEpochMilli()
         val remote = MemoryRemote(base)
         val coordinator = coordinator(root, remote, modified = modified)
+
+        // AND-P1-07：先用当前枚举种子上一轮指纹（服务器记录未变 → 本轮不该逐本读）。
+        coordinator.primeServerStampsForTests()
         val b = book().copy(progress = 0.66)
 
         forceUiState(coordinator, b.id, RecordSyncUi(BookSyncState.IN_PROGRESS))

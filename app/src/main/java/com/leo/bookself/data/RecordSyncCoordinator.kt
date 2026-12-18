@@ -1303,6 +1303,31 @@ class RecordSyncCoordinator internal constructor(
     }
 
     /**
+     * 测试用种子：把**当前服务器枚举**直接当作「上一轮指纹」写进本机。
+     *
+     * 用例要验证「服务器记录没变 → 不逐本读远端」，在 AND-P1-07 之后这需要一份
+     * 上一轮枚举的指纹（不再看 NAS mtime 与记录 updatedAt），所以由用例显式把
+     * 环境推进到「已按新口径同步过一轮」的状态，而不是依赖设备时钟比较。
+     */
+    internal suspend fun primeServerStampsForTests(): Int {
+        val settings = runtime.currentSettings()
+        if (!settings.isConfigured) return 0
+        val namespace = namespaceOf(settings) ?: return 0
+        val password = runtime.passwordFor(settings)
+        val recordsPath = SidecarStore.join(
+            SidecarStore.join(settings.normalizedFolderPath(), SidecarStore.CONTAINER),
+            SidecarStore.RECORDS,
+        )
+        val stamps = runtime.listEntries(settings, password, recordsPath)
+            .filter { !it.isDirectory && it.name.endsWith(".json") }
+            .associate {
+                it.name.removeSuffix(".json") to RecordStamp(modified = it.modified ?: 0L, size = it.size)
+            }
+        stamps.forEach { (key, stamp) -> writeStamp(namespace, key, stamp) }
+        return stamps.size
+    }
+
+    /**
      * 拉服务器上比本机基线更新的阅读记录（手动同步 / 前台被动同步）。
      *
      * 与 iOS `pullRecords` 同口径：

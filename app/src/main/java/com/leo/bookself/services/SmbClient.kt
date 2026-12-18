@@ -831,6 +831,38 @@ class SmbClient : SidecarFileSystem {
             runCatching { share.rm(smbPath(path)) }
             Unit
         }
+
+    /**
+     * AND-P1-08：独占创建目录（SMB 没有 CAS，用「同名目录不能重复创建」做跨设备互斥）。
+     *
+     * 返回 `true` 表示**本次**创建成功（= 抢到锁）；`false` 表示目录已存在（别人持有）。
+     * 与 iOS `SMBClient.createDirectoryIfAbsent` 同语义：先确保父目录存在，
+     * 再 `mkdir`；`mkdir` 失败后如果目录已存在就返回 false，否则照常抛出
+     * （网络 / 权限问题不能被当成「没抢到锁」，否则会把并发放行）。
+     */
+    suspend fun createDirectoryIfAbsent(settings: ServerSettings, password: String, path: String): Boolean =
+        withShare(settings, password) { share ->
+            val target = smbPath(path)
+            if (share.folderExists(target)) return@withShare false
+            mkdirsInternal(share, normalizePath(path).substringBeforeLast('/', ""))
+            try {
+                share.mkdir(target)
+                true
+            } catch (e: Exception) {
+                rethrowCancellation(e)
+                if (share.folderExists(target)) false else throw e
+            }
+        }
+
+    /** AND-P1-08：尽力删除锁目录（先删 owner.json 再 rmdir），失败不抛出。 */
+    suspend fun removeDirectoryIfPresent(settings: ServerSettings, password: String, path: String) {
+        withShare(settings, password) { share ->
+            val target = smbPath(path)
+            runCatching { share.rm("$target\\owner.json") }
+            runCatching { if (share.folderExists(target)) share.rmdir(target, false) }
+            Unit
+        }
+    }
 }
 
 /**

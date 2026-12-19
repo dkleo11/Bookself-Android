@@ -147,21 +147,83 @@ openssl enc -d -aes-256-cbc -pbkdf2 -iter 300000 -pass env:BPW \
 （sha256 `8a94326f…b60cf58`），用属性文件口令 `keytool -list` 打开成功（别名 `bookself`），
 临时解密目录已清除。**每半年抽查一次**归档与钥匙串口令是否仍可用。
 
-## 6. 未完成事项：开启 R8（`isMinifyEnabled = true`）前的 keep 规则草案
+## 6. R8（minify + 资源压缩）：已开启（2026-12-19 起）
 
-当前 `isMinifyEnabled = false` 是**有意保留**的：release 包约 34MB，但直接在未补 keep 规则的
-情况下打开 R8 会导致运行时崩溃或功能静默失效。开启前至少需要：
+`app/build.gradle.kts` 的 `release` buildType：
 
-| 依赖 | 风险 | 需要的规则方向 |
+```kotlin
+isMinifyEnabled = true
+isShrinkResources = true
+proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+```
+
+keep 规则的**事实源是 `app/proguard-rules.pro`**（每条规则旁都写了对应的反射点）。
+产物：
+
+| 文件 | 用途 |
+| --- | --- |
+| `app/build/outputs/apk/release/app-release.apk` | 发布产物 |
+| `app/build/outputs/mapping/release/mapping.txt` | 混淆映射，配 `retrace` 还原崩溃栈（已保留 `SourceFile,LineNumberTable`） |
+| `app/build/outputs/mapping/release/seeds.txt` | R8 实际 keep 的类/成员清单 |
+| `app/build/outputs/mapping/release/usage.txt` | R8 移除的类/成员清单（审计「是否误删」看它） |
+| `app/build/outputs/mapping/release/resources.txt` | 资源压缩器的保留/移除记录 |
+| `app/build/outputs/mapping/release/configuration.txt` | 最终生效的全部规则（含各 AAR 下发的 consumer rules） |
+
+### 6.1 规则清单（与 `proguard-rules.pro` 一一对应）
+
+| 库 / 目标 | 反射点（读字节码确认，非猜测） | 规则 |
 | --- | --- | --- |
-| `com.hierynomus:smbj:0.13.0` | 大量反射（`SecurityDescriptor`、`Packet` 解码、`Provider` 服务发现）、依赖 `org.bouncycastle` | keep SMBJ 全部类与成员；keep `bcprov` provider 类与其 `META-INF/services` |
-| `com.tom-roush:pdfbox-android:2.0.27.0` | JNI + 资源（字体、CMap）按类名加载 | keep pdfbox 类、`-keepclasseswithmembernames class * { native <methods>; }`、保留相关 assets |
-| `kotlinx-serialization-json` | `@Serializable` 生成的 `Companion.serializer()` 被剪掉后抛 `SerializationException` | 官方 consumer rules 已随库下发；额外 keep 应用内 `@Serializable` 数据类及其 `Companion` |
-| `slf4j-nop` / Compose | 服务加载与 Compose 运行时一般有 consumer rules，但需确认 | 走库自带规则，不额外手写 |
+| 排障 | 崩溃栈要落到文件:行 | `-keepattributes SourceFile,LineNumberTable` + `-renamesourcefileattribute SourceFile`；另保留 `Signature,InnerClasses,EnclosingMethod,*Annotation*,AnnotationDefault` |
+| `com.hierynomus:smbj:0.13.0` | `SmbConfig` 用 `Class.forName("com.hierynomus.smbj.auth.SpnegoAuthenticator$Factory")` 注册 authenticator；`getDefaultSecurityProvider()` 直接 `new BCSecurityProvider()`；`Packet`/`SecurityDescriptor` 解码靠包内静态表，异常消息参与断线判定 | `-keep class com.hierynomus.** { *; }`、`-dontwarn com.hierynomus.**` |
+| `net.engio:mbassador:1.3.0`（smbj 事件总线） | 扫描类上 `@Handler` 注解并反射 invoke 监听方法 | `-keep class net.engio.mbassy.** { *; }` + `-keepclassmembers class ** { @net.engio.mbassy.listener.Handler <methods>; }`；`-dontwarn javax.el.**`（EL 过滤器带 null 守卫，smbj 从不设 `condition`，分支不可达） |
+| `org.bouncycastle:bcprov-jdk18on` | PDFBox 的 `SecurityProvider` 用 `Class.forName("org.bouncycastle.jce.provider.BouncyCastleProvider").getDeclaredConstructor().newInstance()` 注册 JCA provider，`java.security.Provider` 再按类名字符串反射实例化算法实现 | `-keep class org.bouncycastle.jce.provider.** { *; }`、`-keep class org.bouncycastle.jcajce.provider.** { *; }`、`-dontwarn org.bouncycastle.**`（另 `-dontwarn javax.naming.**` / `java.awt.**`） |
+| `com.tom-roush:pdfbox-android:2.0.27.0`（含 shade 的 fontbox/harmony） | 字体、CMap、glyphlist 由 `PDFBoxResourceLoader` 从 assets 按路径+类名加载；AAR 自带 rules 只覆盖 `SecurityHandler` 与 `documentinterchange` | `-keep class com.tom_roush.pdfbox.**` / `fontbox.**` / `harmony.**` `{ *; }`，`-dontwarn`，另加 `-keepclasseswithmembernames class * { native <methods>; }` |
+| `kotlinx-serialization-json:1.8.0` | `@Serializable` 的 `Companion.serializer()` / `$serializer` 被剪掉后抛 `SerializationException` | 官方模板（`-if @kotlinx.serialization.Serializable class **` 两段）+ `-keep @kotlinx.serialization.Serializable class com.leo.bookself.** { *; }`（Book / BookRecord / ServerSettings / PdfMark / SidecarStore.* / ShelfCollectionStore.*） |
+| `org.slf4j:slf4j-nop:2.0.16` | `ServiceLoader` 按 `META-INF/services` 里的类名实例化 provider，名字丢了就静默降级 NOP | `-keep class org.slf4j.nop.** { *; }`、`org.slf4j.impl.**` |
+| `androidx.security:security-crypto` + Tink 1.8.0 | Tink 自带 `META-INF/proguard/protobuf.pro`（R8 自动读取）；`KmsClients` 走 `ServiceLoader` | `-keep class com.google.crypto.tink.integration.android.** { *; }`、`-dontwarn com.google.crypto.tink.**` |
+| Compose / coroutines / androidx / Coil | 各自 AAR 下发 consumer rules，无应用侧反射入口 | **不手写**，需要时从 `configuration.txt` 核对 |
 
-必须的真机回归（缺一不可）：SMB 连接/列目录/上传下载、SMB 路径下打开 EPUB 与 PDF、
-PDF 文本抽取、书架 JSON 与阅读计划读写、加密偏好设置读写（`EncryptedSharedPreferences`）、
-冷启动与进程恢复。回归未过之前保持 `isMinifyEnabled = false`。
+依赖变动（升级 smbj / pdfbox / serialization）后，先看 `missing_rules.txt` 与 `usage.txt`，再补规则，不要沿用旧结论。
+
+### 6.2 本轮验证事实（2026-12-19，模拟器 `bookself35` / Android 15）
+
+| 项 | 结果 |
+| --- | --- |
+| `:app:assembleRelease` | BUILD SUCCESSFUL；`minifyReleaseWithR8` 与资源压缩（`convertShrunkResourcesToBinaryRelease`）为 executed 而非 UP-TO-DATE |
+| R8 输出 | **0 missing class**（未生成 `missing_rules.txt`），无 R8 warning |
+| APK 字节数 | 34,421,591 B（`isMinifyEnabled = false` 基线）→ **22,363,222 B**，−12,058,369 B（**−35.03%**） |
+| 签名 | `apksigner verify --print-certs` = 正式证书 `c3329a05…58b3f3`（未变） |
+| 版本 | `aapt2 dump badging` = `versionCode=8` / `versionName=1.2.0`（未变） |
+| mapping 保留 | `com.hierynomus.*` 545、`net.engio.mbassy.*` 96、`org.bouncycastle.*` 1645、`com.tom_roush.pdfbox.*` 731、`com.tom_roush.fontbox.*` 158、`kotlinx.serialization.*` 149、`com.google.crypto.tink.*` 298、`com.leo.bookself.model.*` 59；`$serializer` 38 条 |
+| 模拟器烟雾 | 安装（旧 1.1.x debug 签名包先卸载）→ 冷启动 首页 → 书库 → 设置 → 管理服务器 → 服务器详情（写入并读回 `EncryptedSharedPreferences` 密码）→ 返回首页；`FATAL EXCEPTION / ClassNotFoundException / NoClassDefFoundError / NoSuchMethodError / VerifyError` **0 条**，pid 全程不变 |
+| 模拟器附带实测 | 导入本机 PDF（14 KB）→ 封面（PDFBox 渲染）→ 详情页 → PDF 阅读器正常显示「1 / 1」页；`library.json` 序列化读写正常 |
+| 全量单测 | `:app:testDebugUnitTest --rerun-tasks`：123 个 XML / **1037 tests / 0 failures / 0 errors / 1 skipped**（与基线一致） |
+
+### 6.3 回滚（真机发现某功能被剪坏时）
+
+- **整体回滚（1 分钟）**：把 `app/build.gradle.kts` 里 `isMinifyEnabled` 与 `isShrinkResources`
+  改回 `false`（`proguardFiles` 那行可留着），重新 `:app:assembleRelease`。签名与版本号不受影响，
+  包体积回到约 34.4 MB。**回滚后记得同步 §6 与 §7，别让文档写着「已开启」而代码已关。**
+- **单库回滚（首选）**：不要整体关 R8。崩溃日志用 `retrace` 还原栈后再定位（本机路径
+  `$ANDROID_HOME/cmdline-tools/latest/bin/retrace`）：
+  `$ANDROID_HOME/cmdline-tools/latest/bin/retrace app/build/outputs/mapping/release/mapping.txt crash.txt`
+  还原出是哪个库后，在 `app/proguard-rules.pro` 给该库补 `-keep`，单条改动即可，并在本节
+  6.1 的表格里补一行说明。
+- **禁止**用 `-keep class ** { *; }` 或 `-dontobfuscate` 之类「等于关掉 R8」的规则冒充修复。
+
+### 6.4 真机必测清单（本轮**未测**，发布前必须逐条过）
+
+模拟器没有 NAS，且能否长跑未知，以下场景只在真机 + 真实 SMB 服务器上才有意义：
+
+- SMB 服务器连接 / 列目录 / 上传下载 / 删除重命名（smbj + mbassador + BouncyCastle 默认 provider 路径）
+- SMB 路径下打开 EPUB 与 PDF（含封面、缓存、进度回写）
+- **PDF 文本抽取**（`PDFTextStripper`，经阅读计划/分页正文通路；模拟器没有触发到该 UI 入口）
+- 加密 PDF 打开（PDFBox 的 `SecurityProvider` 真正走 BouncyCastle JCA provider 的算法类名反射）
+- 书架 JSON、收藏夹、阅读计划的读写与跨设备同步（kotlinx-serialization 全量模型）
+- 加密偏好设置读写（`EncryptedSharedPreferences`，换机恢复 / 主密钥失效路径）
+- 冷启动、进程被杀后恢复、升级覆盖安装
+
+上述回归未过之前不要把 R8 包发给用户。
 
 ## 7. 变更记录
 
@@ -174,3 +236,9 @@ PDF 文本抽取、书架 JSON 与阅读计划读写、加密偏好设置读写�
   `isMinifyEnabled` 仍为 `false`，未开 R8。
 - 2026-12-18（发布前）：补 §5 密钥备份/恢复步骤与演练结果；版本升 1.2.0（versionCode 8），
   硬切新签名包，发布说明首行要求先卸载旧版。
+- 2026-12-19：开启 R8。`release` 的 `isMinifyEnabled` / `isShrinkResources` 置 `true`；
+  新增 `app/proguard-rules.pro`（smbj + mbassador + BouncyCastle provider + PDFBox-Android +
+  kotlinx-serialization + slf4j + Tink，另保留 `SourceFile,LineNumberTable`）。APK
+  34,421,591 B → 22,363,222 B（−35.03%）；正式证书与 versionCode 8 / 1.2.0 不变；
+  模拟器烟雾 0 崩溃、全量单测 1037/0 失败。§6 改写为「已开启」状态，含规则清单、
+  验证结果、回滚方式与真机必测清单（真机回归尚未做）。

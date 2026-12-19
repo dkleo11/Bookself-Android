@@ -122,7 +122,32 @@ Android 的覆盖安装要求新旧包签名证书完全一致。新证书与 1.
 - Secret 只在受保护分支 / 打 tag 的 workflow 中可见；PR 来自 fork 时不得暴露。
 - 轮换密钥等同于换签名，回到 §3 的迁移规划，不能当作普通运维操作。
 
-## 5. 未完成事项：开启 R8（`isMinifyEnabled = true`）前的 keep 规则草案
+## 5. 密钥备份与恢复（2026-12-18）
+
+签名资料**不进 git、不进聊天**。当前只有一份正式 keystore，丢失即永久无法更新已发布应用。
+
+| 项 | 位置 |
+| --- | --- |
+| 加密归档（本地） | `~/.bookself-release-backup/bookself-release-keystore-20261218-1139.tar.gz.enc`（目录 700 / 文件 600） |
+| 加密归档（异地） | iCloud Drive `Bookself/bookself-release-keystore-20261218-1139.tar.gz.enc`（同名同 sha256） |
+| 归档 sha256 | `7a1cb785…98e6f96`（两份一致，10,272 B） |
+| 加密方式 | `AES-256-CBC` + `PBKDF2`，300,000 迭代，带 salt |
+| 恢复口令 | 只存本机登录钥匙串：`service=bookself-keystore-backup` / `account=leo`（未开启 iCloud 钥匙串同步） |
+
+恢复步骤：
+
+```bash
+export BPW=$(security find-generic-password -s bookself-keystore-backup -w)
+openssl enc -d -aes-256-cbc -pbkdf2 -iter 300000 -pass env:BPW \
+  -in ~/.bookself-release-backup/bookself-release-keystore-20261218-1139.tar.gz.enc \
+  | tar -C "$DRILL" -xzf -
+```
+
+2026-12-18 已做完整恢复演练：解出的 `release.jks` 与原文件逐字节一致
+（sha256 `8a94326f…b60cf58`），用属性文件口令 `keytool -list` 打开成功（别名 `bookself`），
+临时解密目录已清除。**每半年抽查一次**归档与钥匙串口令是否仍可用。
+
+## 6. 未完成事项：开启 R8（`isMinifyEnabled = true`）前的 keep 规则草案
 
 当前 `isMinifyEnabled = false` 是**有意保留**的：release 包约 34MB，但直接在未补 keep 规则的
 情况下打开 R8 会导致运行时崩溃或功能静默失效。开启前至少需要：
@@ -138,7 +163,7 @@ Android 的覆盖安装要求新旧包签名证书完全一致。新证书与 1.
 PDF 文本抽取、书架 JSON 与阅读计划读写、加密偏好设置读写（`EncryptedSharedPreferences`）、
 冷启动与进程恢复。回归未过之前保持 `isMinifyEnabled = false`。
 
-## 6. 变更记录
+## 7. 变更记录
 
 - 2026-12-18：WS-F 修复波建立本文档，记录当时兼容签名（debug keystore）指纹与归档要求；
   未改动任何 `signingConfigs` / `isMinifyEnabled` 取值（仅补注释）。
@@ -147,3 +172,5 @@ PDF 文本抽取、书架 JSON 与阅读计划读写、加密偏好设置读写�
   `BOOKSELF_*` 环境变量）读取，移除写死的 `android` 口令；`.gitignore` 增补
   `keystore.properties`；新证书指纹、归档要求与迁移清单写入 §1/§2/§3。
   `isMinifyEnabled` 仍为 `false`，未开 R8。
+- 2026-12-18（发布前）：补 §5 密钥备份/恢复步骤与演练结果；版本升 1.2.0（versionCode 8），
+  硬切新签名包，发布说明首行要求先卸载旧版。

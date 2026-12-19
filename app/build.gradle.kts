@@ -44,8 +44,8 @@ android {
         applicationId = "com.leo.bookself"
         minSdk = 26
         targetSdk = 35
-        versionCode = 7
-        versionName = "1.1.3"
+        versionCode = 8
+        versionName = "1.2.0"
         vectorDrawables { useSupportLibrary = true }
     }
 

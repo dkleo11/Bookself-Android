@@ -72,12 +72,14 @@ android {
             //    已装 1.1.x 的用户无法覆盖升级（install 报
             //    INSTALL_FAILED_UPDATE_INCOMPATIBLE），必须卸载重装。
             //    迁移引导见 docs/SIGNING.md §3，未走完迁移流程前不要发正式版。
-            // 2) isMinifyEnabled = false 是刻意保留的，不要为了减体积直接改成 true：
-            //    开启 R8 之前必须先补齐 keep 规则并做真机回归，至少覆盖
-            //    SMBJ（0.13.0，反射 + org.bouncycastle）、PDFBox-Android（JNI/资源加载）、
-            //    kotlinx-serialization（@Serializable 生成的 serializer 会被剪掉），
-            //    以及阅读计划/书架 JSON 的读写通路。keep 规则草案见 docs/SIGNING.md。
-            isMinifyEnabled = false
+            // 2) 2026-12-19 起开启 R8（minify + 资源压缩），keep 规则在 app/proguard-rules.pro：
+            //    SMBJ（Class.forName 加载 authenticator + 默认 BCSecurityProvider）、
+            //    BouncyCastle（PDFBox 用 Class.forName 注册 JCA provider，算法实现按类名反射）、
+            //    PDFBox-Android（字体/CMap/glyphlist 按路径与类名加载）、
+            //    kotlinx-serialization（@Serializable 的 $serializer 会被剪掉）。
+            //    规则清单与回滚方式见 docs/SIGNING.md §6；真机回归未过前不要删规则。
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             if (hasReleaseKeystore) signingConfig = signingConfigs.getByName("release")
         }

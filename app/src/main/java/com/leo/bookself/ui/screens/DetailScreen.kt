@@ -113,6 +113,7 @@ fun DetailScreen(
     var pendingOpenAfterDownload by remember(current.id) { mutableStateOf(false) }
     // 下载状态放在仓库（长生命周期）：离开详情页不会取消，重进页面还能看到「正在下载」。
     val downloadStates by library.downloadStates.collectAsState()
+    val cacheGeneration by library.cache.generation.collectAsState()
     val downloadState = downloadStates[book.id] ?: LibraryRepository.DownloadState.IDLE
     val downloading = downloadState == LibraryRepository.DownloadState.RUNNING
     val actionTitle = detailActionTitle(current, downloading)
@@ -125,13 +126,14 @@ fun DetailScreen(
     // 缓存 LRU）；用 produceState 在 IO 上按书/封面/下载状态重算一次。
     // AND-P1-10：只认磁盘命中——旧实现在 downloadState == DONE 时直接短路成 false，
     // 缓存被「清除设备缓存」或 LRU 淘汰后按钮仍隐藏「下载到本机」，点阅读才报错。
-    // CONTRACT-AND-P1-10: 待主代理接线 cacheGeneration（缓存清除/淘汰后要触发重算）。
+    // CONTRACT 已接线：cacheGeneration 在缓存清除/淘汰后 +1，进 key 触发重算。
     val needsDownload by produceState(
         initialValue = false,
         current.id,
         current.remotePath,
         current.coverName,
         downloadState,
+        cacheGeneration,
     ) {
         value = if (current.originResolved != BookOrigin.server) {
             false

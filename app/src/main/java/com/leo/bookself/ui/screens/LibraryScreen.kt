@@ -457,8 +457,9 @@ fun LibraryScreen(
         )
     }
     // 下载状态只用来触发「未下载」角标的重算（WS-C 清掉陈旧 DONE 后磁盘命中会变）；
-    // 不再作为是否下载的判据。CONTRACT-AND-P1-10: 待主代理接线 cacheGeneration。
+    // 不再作为是否下载的判据。cacheGeneration 在清缓存/LRU 淘汰后 +1，同样要触发重算。
     val downloadStates by library.downloadStates.collectAsState()
+    val cacheGeneration by library.cache.generation.collectAsState()
     val failure = if (usingServer) (uiState.remote as? RemoteState.Failed)?.message else null
 
 
@@ -695,8 +696,14 @@ fun LibraryScreen(
                     // 只监听 id/path 时这个 cell 不会重查，icloud 角标会一直残留。
                     // AND-P1-10：角标只认磁盘命中（cachedFile == null）；下载状态变化
                     // （下完 / WS-C 清掉陈旧 DONE）也要重查，缓存被清后角标能自己回来。
-                    // CONTRACT-AND-P1-10: 待主代理接线 cacheGeneration（清缓存/淘汰后重算）。
-                    LaunchedEffect(book.id, book.remotePath, book.coverName, bookDownloadState) {
+                    // cacheGeneration 在清缓存/LRU 淘汰后 +1，同样进 key 触发重查。
+                    LaunchedEffect(
+                        book.id,
+                        book.remotePath,
+                        book.coverName,
+                        bookDownloadState,
+                        cacheGeneration,
+                    ) {
                         if (book.originResolved == BookOrigin.server) {
                             // touch = false：列表渲染只是探测，不能刷新缓存 LRU。
                             needsDownload = withContext(Dispatchers.IO) {

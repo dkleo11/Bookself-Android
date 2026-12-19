@@ -1245,8 +1245,9 @@ fun SettingsScreen(
                         onClick = {
                             showClearConfirm = false
                             scope.launch {
-                                // CONTRACT-AND-P1-10: 待主代理接线 LibraryRepository.clearBookCache()
-                                withContext(Dispatchers.IO) { cache.clear() }
+                                // AND-P1-10 接线：清缓存后同步把 DONE 下载态退回 IDLE，
+                                // 并等删完再刷新用量（否则读到清除前的数字）。
+                                library.clearBookCacheNow()
                                 usage = withContext(Dispatchers.IO) { cache.usage() }
                             }
                         }

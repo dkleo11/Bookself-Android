@@ -1843,20 +1843,26 @@ class LibraryRepository(val context: Context) {
      * 只使用 BookCache 现有 API（不依赖 WS-A 新增的 `BookCache.generation`）。
      */
     fun clearBookCache() {
-        scope.launch {
-            try {
-                cache.clear()
-            } catch (e: Exception) {
-                rethrowCancellation(e)
-                Log.e("Bookself", "清空图书缓存失败", e)
-                return@launch
-            }
-            // 磁盘文件已删除：DONE（含旧缓存命中）一律清掉，RUNNING 保持原状。
-            _downloadStates.update { states ->
-                states.mapValues { (_, state) ->
-                    if (state == DownloadState.DONE) DownloadState.IDLE else state
-                }.filterValues { it != DownloadState.IDLE }
-            }
+        scope.launch { clearBookCacheNow() }
+    }
+
+    /**
+     * 与 [clearBookCache] 相同，但由调用方等待清空完成 —— 设置页需要在删完之后
+     * 立刻刷新「已用空间」，否则读到的是清除前的用量。
+     */
+    suspend fun clearBookCacheNow() {
+        try {
+            withContext(Dispatchers.IO) { cache.clear() }
+        } catch (e: Exception) {
+            rethrowCancellation(e)
+            Log.e("Bookself", "清空图书缓存失败", e)
+            return
+        }
+        // 磁盘文件已删除：DONE（含旧缓存命中）一律清掉，RUNNING 保持原状。
+        _downloadStates.update { states ->
+            states.mapValues { (_, state) ->
+                if (state == DownloadState.DONE) DownloadState.IDLE else state
+            }.filterValues { it != DownloadState.IDLE }
         }
     }
 

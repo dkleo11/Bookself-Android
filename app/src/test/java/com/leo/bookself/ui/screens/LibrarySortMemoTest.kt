@@ -69,8 +69,12 @@ class LibrarySortMemoTest {
             block.contains("library.parser.cachedFile(current, touch = false) == null"),
         )
         assertTrue(
-            "需留跨线契约注释，待主代理接线 cacheGeneration",
-            detailScreen.contains("CONTRACT-AND-P1-10"),
+            "需订阅 cacheGeneration：清缓存/淘汰后 needsDownload 必须重算（主代理已接线）",
+            detailScreen.contains("val cacheGeneration by library.cache.generation.collectAsState()"),
+        )
+        assertTrue(
+            "produceState 的 key 必须带上 cacheGeneration",
+            block.contains("cacheGeneration,"),
         )
     }
 
@@ -85,15 +89,19 @@ class LibrarySortMemoTest {
         )
         assertTrue(
             "LaunchedEffect 的 key 必须带上仓库下载状态，WS-C 清陈旧 DONE 后角标才会重算",
-            cell.contains("LaunchedEffect(book.id, book.remotePath, book.coverName, bookDownloadState)"),
+            cell.contains("bookDownloadState,"),
+        )
+        assertTrue(
+            "LaunchedEffect 的 key 必须带上 cacheGeneration（主代理已接线）",
+            cell.contains("cacheGeneration,"),
         )
         assertTrue(
             "单元格需订阅 library.downloadStates",
             libraryScreen.contains("val downloadStates by library.downloadStates.collectAsState()"),
         )
         assertTrue(
-            "需留跨线契约注释，待主代理接线 cacheGeneration",
-            libraryScreen.contains("CONTRACT-AND-P1-10"),
+            "单元格需订阅 cache.generation",
+            libraryScreen.contains("val cacheGeneration by library.cache.generation.collectAsState()"),
         )
     }
 }

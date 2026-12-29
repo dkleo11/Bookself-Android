@@ -454,7 +454,7 @@ fun LibraryScreen(
                 key in collection.bookKeys
             },
             uiState.sortOrder,
-        )
+        ).distinctBy { it.id }
     }
     // 下载状态只用来触发「未下载」角标的重算（WS-C 清掉陈旧 DONE 后磁盘命中会变）；
     // 不再作为是否下载的判据。cacheGeneration 在清缓存/LRU 淘汰后 +1，同样要触发重算。

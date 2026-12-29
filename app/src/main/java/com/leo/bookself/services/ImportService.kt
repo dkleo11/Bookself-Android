@@ -44,8 +44,8 @@ class ImportService(
 
     private fun importOne(uri: Uri): Book {
         val name = displayName(uri) ?: "未命名书"
-        // 每次导入用独立临时文件：固定名 `import.tmp` 在两本书同时导入时会互相覆盖。
-        val temp = File(booksDir, "import-" + System.nanoTime() + ".tmp")
+        // 每次导入用系统保证唯一的临时文件：避免并发或同纳秒导入互相覆盖。
+        val temp = File.createTempFile("import-", ".tmp", booksDir)
         try {
             val bytes = context.contentResolver.openInputStream(uri)?.use { input ->
                 temp.outputStream().use { output -> input.copyTo(output) }

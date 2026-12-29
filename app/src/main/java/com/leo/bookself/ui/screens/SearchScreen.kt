@@ -190,8 +190,9 @@ fun SearchScreen(
     // 索引尚未建好（首次进入 / 刚切换书库）时给一个明确的加载态，而不是短暂的「没有找到」。
     val indexing = debouncedQuery.isNotEmpty() && searchable.isNotEmpty() && foldedIndex.size != searchable.size
     // 只渲染前 50 条；更多命中在列表尾部提示（避免一次组合几百行）。
-    val resultWindow = remember(results) { searchResultWindow(results.size) }
-    val shownResults = remember(results, resultWindow) { results.take(resultWindow.shownCount) }
+    val uniqueResults = remember(results) { results.distinctBy { it.id } }
+    val resultWindow = remember(uniqueResults) { searchResultWindow(uniqueResults.size) }
+    val shownResults = remember(uniqueResults, resultWindow) { uniqueResults.take(resultWindow.shownCount) }
     // 搜索结果里的服务器书按需补真实封面：去抖 + 限流，逐键输入不再每帧发 SMB 请求。
     LaunchedEffect(results, eInk) {
         if (results.isEmpty() || eInk) return@LaunchedEffect

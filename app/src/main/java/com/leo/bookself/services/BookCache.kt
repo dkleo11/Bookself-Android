@@ -6,6 +6,7 @@ import com.leo.bookself.model.ServerSettings
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import java.io.File
@@ -68,7 +69,7 @@ class BookCache private constructor(
     val generation: StateFlow<Int> = _generation.asStateFlow()
 
     private fun bumpGeneration() {
-        _generation.value = _generation.value + 1
+        _generation.update { it + 1 }
     }
 
     private val coverExtensions = setOf("jpg", "jpeg", "png", "heic", "heif", "webp", "gif", "bmp", "tif", "tiff")

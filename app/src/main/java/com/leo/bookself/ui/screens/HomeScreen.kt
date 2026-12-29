@@ -279,7 +279,7 @@ fun HomeScreen(
                             contentPadding = PaddingValues(horizontal = padding, vertical = 4.dp),
                             horizontalArrangement = Arrangement.spacedBy(16.dp),
                         ) {
-                            items(sections.continueReading, key = { it.id }) { book ->
+                            items(sections.continueReading.distinctBy { it.id }, key = { it.id }) { book ->
                                 ContinueReadingCard(
                                     book = book,
                                     authorText = authorTextOf(book),
@@ -367,7 +367,7 @@ private fun HomeCoverShelf(
         contentPadding = PaddingValues(horizontal = padding, vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        items(books, key = { it.id }) { book ->
+        items(books.distinctBy { it.id }, key = { it.id }) { book ->
             HomeShelfTile(
                 book = book,
                 authorText = authorTextOf(book),

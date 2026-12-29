@@ -111,3 +111,12 @@
 # 这里只补 Tink 内部按类名加载的 registry 入口（KmsClients 走 ServiceLoader）。
 -keep class com.google.crypto.tink.integration.android.** { *; }
 -dontwarn com.google.crypto.tink.**
+
+# ── 8) 应用内枚举（BookSortOrder / LibrarySource / ShelfFilter 等）─────────
+# 显式保留 Kotlin 2.x EnumEntries（getEntries()）与标准 values()/valueOf()，
+# 防止未来 AGP/R8 默认规则变化导致排序菜单遍历 BookSortOrder.entries 或恢复持久化枚举失败。
+-keepclassmembers enum com.leo.bookself.** {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
+    public static kotlin.enums.EnumEntries getEntries();
+}

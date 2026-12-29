@@ -362,8 +362,9 @@ object BookPaginator {
      *
      * v2：行内图高度改为 ≤ 58% 页高，并修正行距倍数把图片行高乘成 2 倍的问题。
      * v3：纯插图页（该页只有图 / 图注）的行内图放宽到 85%，与正文同页仍是 58%。
+     * v4：页底正文余量从 2 行收紧到 0.5 行（配合页脚紧凑化，避免页底过度留白）。
      */
-    internal const val PAGINATION_ALGORITHM_VERSION: Int = 3
+    internal const val PAGINATION_ALGORITHM_VERSION: Int = 4
 
     /** 字体度量指纹的探针（中文 + 西文 + 标点，覆盖不同字形的字宽与行高差异）。 */
     private val FONT_IDENTITY_PROBES = listOf("国国国国", "WWWW", "iiii", "MMM", "abc 123", "。（，）")
@@ -510,8 +511,8 @@ object BookPaginator {
     }
 
     /**
-     * [heightPx] 传正文可视高度；内部会先实测行高，再保留 2 行余量给页底，
-     * 保证翻 30 页时每页最后一行墨迹底边距可视区底边仍有 ≥ 2 行（远大于 8px）。
+     * [heightPx] 传正文可视高度；内部会按每页实测最高行保留 0.5 行余量给页底，
+     * 兼顾不裁切/不压页脚与紧凑的页底视觉留白。
      *
      * [imageSource] 不为空时，章内插图会按「单独成页」插进分页结果（书内插图以前
      * 被解析层直接丢掉，所以一页都看不到）。图片**不占正文字符**：文本页范围与
@@ -1013,8 +1014,8 @@ object BookPaginator {
         return estimateRanges(
             text = chapter.text,
             widthPx = width,
-            // 与 lastFittingLine 的 2 行余量同口径：估算也按扣掉 2 行后的高度算行容量。
-            heightPx = (height - lineHeight * 2).toInt().coerceAtLeast(1),
+            // 与 lastFittingLine 的 0.5 行余量同口径：估算也按扣掉 0.5 行后的高度算行容量。
+            heightPx = (height - bottomReservePx(lineHeight)).toInt().coerceAtLeast(1),
             lineHeightPx = lineHeight,
             style = style,
         )
@@ -1617,10 +1618,11 @@ object BookPaginator {
             if (layout.getLineBottom(line) <= height) last = line else break
         }
         if (last < 0) return 0
-        // 按这一页里「最高的那一行正文」留 2 行余量：纯汉字探针测不出西文/emoji 的更高
-        // 行高，只按探针估会让页底最后一行整体落到可视区之外（关掉滚动后就是裁字）。
+        // 按这一页里「最高的那一行正文」留 0.5 行余量：纯汉字探针测不出西文/emoji 的更高
+        // 行高，保留半行可避免末行墨迹贴边或被裁切，同时避免旧版 2 行余量在 1.8~2.0 行距下
+        // 造成过大页底留白。
         // 含插图占位符的行不参与：那些行的行高就是图片高度，拿它当文字行高会把
-        // 余量算成「2 张图的高度」，页高直接变负数、整页只剩一行。
+        // 余量算成半张图高。
         var maxLineHeight = 1
         var hasTextLine = false
         for (line in 0..last) {
@@ -1635,9 +1637,8 @@ object BookPaginator {
             if (h > maxLineHeight) maxLineHeight = h
         }
         // 这一页没有任何可见正文（纯插图页 / 只剩空白）时没有「最后一行」要保护：
-        // 余量取 0，整页高度都留给图。否则 85% 的整页图会被自己保留的 2 行空白顶出页外，
-        // 分页退化成「一个字符一页」。
-        val limit = if (hasTextLine) height - maxLineHeight * 2 else height
+        // 余量取 0，整页高度都留给图。
+        val limit = if (hasTextLine) height - bottomReservePx(maxLineHeight) else height
         var fitted = 0
         for (line in 0..last) {
             if (layout.getLineBottom(line) <= limit) fitted = line else break
@@ -2174,6 +2175,16 @@ internal const val PAGINATION_MAX_THREADS: Int = 3
  *
  * 汉字按 1 个字号宽估每行字数：西文更窄 → 估小，只会多一次翻倍重排，不会切错页。
  */
+/**
+ * 页底正文余量（从旧版 2 行收紧到 0.5 行）：避免末行墨迹/西文下沿贴边或被裁切，
+ * 同时避免在 1.8~2.0 行距下叠加页脚高度后造成过大留白。
+ */
+internal fun bottomReservePx(maxLineHeight: Int): Int =
+    maxOf(1, (maxLineHeight.coerceAtLeast(1) * 0.5f).toInt())
+
+internal fun bottomReservePx(lineHeight: Float): Float =
+    maxOf(1f, lineHeight.takeIf { it.isFinite() && it > 0f }?.times(0.5f) ?: 1f)
+
 internal fun initialPaginationWindow(
     widthPx: Int,
     heightPx: Int,
@@ -2185,8 +2196,8 @@ internal fun initialPaginationWindow(
     val textSize = textSizePx.takeIf { it.isFinite() && it > 0f } ?: 1f
     val lineHeight = lineHeightPx.takeIf { it.isFinite() && it > 1f } ?: textSize
     val charactersPerLine = maxOf(1, (width / textSize).toInt())
-    // 与 lastFittingLine 同口径：页底留 2 行正文余量，所以一页真正能用的行数要减 2。
-    val linesPerPage = maxOf(1, ((height - lineHeight * 2f) / lineHeight).toInt())
+    // 与 lastFittingLine 同口径：页底留 0.5 行正文余量。
+    val linesPerPage = maxOf(1, ((height - bottomReservePx(lineHeight)) / lineHeight).toInt())
     val pageChars = charactersPerLine.toLong() * linesPerPage.toLong()
     return (pageChars * 12L / 10L)
         .coerceIn(MIN_PAGE_WINDOW.toLong(), MAX_PAGE_WINDOW.toLong())

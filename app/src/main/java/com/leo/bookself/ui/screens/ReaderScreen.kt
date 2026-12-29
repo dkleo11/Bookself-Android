@@ -287,6 +287,39 @@ internal fun footerLeadingAction(hasJumpBack: Boolean, showRewind: Boolean): Foo
     }
 
 /**
+ * 阅读器页脚占用高度（纯函数，JVM 单测可直接验证）：
+ * - 按钮带保持 48dp（满足无障碍触控热区）；
+ * - 上下内边距由 8dp 收紧至 4dp；
+ * - 正文与页脚净距由 `max(8dp, fontPx * 1.2 * 0.4)`（14sp≈8dp / 20sp≈10dp / 32sp≈15dp）
+ *   收紧至 `max(2dp, fontPx * 1.2 * 0.15)`（14sp≈3dp / 20sp≈4dp / 32sp≈6dp）。
+ */
+internal data class ReaderFooterMetrics(
+    val buttonSizeDp: Float,
+    val verticalPaddingDp: Float,
+    val textToFooterGapPx: Int,
+    val footerSpacePx: Int,
+)
+
+internal fun readerFooterMetrics(density: Float, fontPx: Float): ReaderFooterMetrics {
+    val buttonSizeDp = 48f
+    val verticalPaddingDp = 4f
+    val safeDensity = density.coerceAtLeast(0.5f)
+    val buttonPx = (buttonSizeDp * safeDensity).roundToInt()
+    val verticalPaddingPx = (verticalPaddingDp * safeDensity).roundToInt()
+    val textToFooterGapPx = maxOf(
+        (2f * safeDensity).roundToInt(),
+        (fontPx.coerceAtLeast(1f) * 1.2f * 0.15f).roundToInt(),
+    )
+    val footerSpacePx = buttonPx + verticalPaddingPx * 2 + textToFooterGapPx
+    return ReaderFooterMetrics(
+        buttonSizeDp = buttonSizeDp,
+        verticalPaddingDp = verticalPaddingDp,
+        textToFooterGapPx = textToFooterGapPx,
+        footerSpacePx = footerSpacePx,
+    )
+}
+
+/**
  * 量出来的版心是否值得分页。
  *
  * 窗口过渡 / 键盘收起 / 旋转的中间帧里 `BoxWithConstraints` 可能先给出一个极小的尺寸
@@ -1029,24 +1062,18 @@ fun ReaderScreen(
                     with(density) { (48.dp + marginAdjustmentPx.toDp()).roundToPx() }
                 }
                 // 页脚占用固定空间，正文视图及翻页手势在页脚前结束。
-                val footerButtonSize = 48.dp
+                val fontPx = with(density) { fontSize.sp.toPx() }
+                val footerMetrics = readerFooterMetrics(density.density, fontPx)
+                val footerButtonSize = footerMetrics.buttonSizeDp.dp
                 val footerSidePadding = 18.dp
                 val footerControlSpacing = 12.dp
-                val footerVerticalPadding = 8.dp
+                val footerVerticalPadding = footerMetrics.verticalPaddingDp.dp
                 // 中央页码/进度条放在按钮同一带内（与 iOS 一致），带高 48dp。
                 val footerLabelHeight = with(density) { 18.sp.toDp() }
                 val footerProgressHeight = 26.dp
-                val fontPx = with(density) { fontSize.sp.toPx() }
-                // 正文自然行高（不含行距）≈ 字号 × 1.2；页脚间距按它缩放：
-                // 14sp ≈ 8dp、20sp ≈ 10dp、32sp ≈ 15dp，字号越大留白越大。
-                val textToFooterGapPx = maxOf(
-                    with(density) { 8.dp.roundToPx() },
-                    with(density) { (fontPx * 1.2f * 0.4f).roundToInt() },
-                )
-                // 按钮带 + 上下 padding 完全不压正文；正文底部再留一段随字号缩放的净距。
-                val footerSpacePx = with(density) {
-                    footerButtonSize.roundToPx() + footerVerticalPadding.roundToPx() * 2
-                } + textToFooterGapPx
+                // 按钮带 + 上下 padding 完全不压正文；正文底部再留一段随字号缩放的紧凑净距。
+                val textToFooterGapPx = footerMetrics.textToFooterGapPx
+                val footerSpacePx = footerMetrics.footerSpacePx
                 val footerSpace = with(density) { footerSpacePx.toDp() }
                 val topPadPx = with(density) { 52.dp.roundToPx() }
                 val textWidthPx = if (spread) {
